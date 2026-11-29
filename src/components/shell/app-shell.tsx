@@ -5,6 +5,7 @@ import { Bell, Menu, Moon, Phone, Search, Sun, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { notices } from "@/data/demo";
 import { formatDateLabel } from "@/lib/format";
+import { signOut as serverSignOut } from "@/lib/auth/client";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
 import { NAV } from "@/components/shell/nav";
@@ -50,17 +51,21 @@ export function AppShell({ children }: { children: ReactNode }) {
   const theme = useAppStore((state) => state.theme);
   const setTheme = useAppStore((state) => state.setTheme);
   const profile = useAppStore((state) => state.profile);
-  const signOut = useAppStore((state) => state.signOut);
+  // Local cache clear only — the real sign-out (revoking the Better Auth
+  // server session + bearer token) runs first via `serverSignOut`; the
+  // cache is cleared only if that succeeds, so a failed server sign-out
+  // leaves the visitor visibly still signed in instead of lying about it.
+  const clearLocalSession = useAppStore((state) => state.signOut);
   const readNoticeIds = useAppStore((state) => state.readNoticeIds);
   const markNoticeRead = useAppStore((state) => state.markNoticeRead);
   const resolved = useResolved(theme);
 
-  const displayName =
-    !profile.name || profile.name === "Rahim Ahmed" ? "Tahmid Anwar Mubin" : profile.name;
-  const displayStudentId =
-    !profile.studentId || profile.studentId === "DEMO-2022-0148"
-      ? "232-115-310"
-      : profile.studentId;
+  // The profile comes from the store (blank when demo data is off, and
+  // from the signed-in user's own record otherwise). It must NEVER fall
+  // back to a seed identity: with no real name available the header
+  // shows "Student" and no student ID, rather than inventing one.
+  const displayName = profile.name || "Student";
+  const displayStudentId = profile.studentId || "";
 
   const unreadNoticesList = notices.filter((notice) => !readNoticeIds.includes(notice.id));
   const topNavItems = NAV.filter((item) => TOP_BAR_ROUTES.has(item.to as string));
@@ -238,9 +243,11 @@ export function AppShell({ children }: { children: ReactNode }) {
                       className="z-50 w-60 border border-line bg-surface p-2 text-fg shadow-float r-md"
                     >
                       <p className="px-2 pt-2 pb-0.5 type-sm font-medium text-fg">{displayName}</p>
-                      <p className="mb-1 border-b border-line px-2 pb-2 type-xs tabular-nums text-muted">
-                        {displayStudentId}
-                      </p>
+                      {displayStudentId ? (
+                        <p className="mb-1 border-b border-line px-2 pb-2 type-xs tabular-nums text-muted">
+                          {displayStudentId}
+                        </p>
+                      ) : null}
 
                       <DropdownMenu.Item asChild>
                         <Link
@@ -290,7 +297,11 @@ export function AppShell({ children }: { children: ReactNode }) {
                       </DropdownMenu.Item>
                       <DropdownMenu.Item
                         className="block w-full cursor-pointer px-2 py-2 text-left type-sm text-danger r-sm outline-none data-[highlighted]:bg-sunken"
-                        onSelect={() => signOut()}
+                        onSelect={() => {
+                          void serverSignOut("/login")
+                            .then(() => clearLocalSession())
+                            .catch(() => undefined);
+                        }}
                       >
                         Sign out
                       </DropdownMenu.Item>

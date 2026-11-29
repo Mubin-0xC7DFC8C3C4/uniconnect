@@ -2,11 +2,13 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
   defaultProfile,
+  emptyProfile,
   seedComplaints,
   type Complaint,
   type ComplaintCategory,
   type DemoProfile,
 } from "@/data/demo";
+import { isDemoDataEnabled } from "@/lib/demo-data";
 import { THEME_STORAGE_KEY, type ThemeChoice } from "@/lib/theme";
 
 export type NotifPrefs = {
@@ -26,6 +28,15 @@ const defaultPrefs: NotifPrefs = {
 };
 
 type Content = {
+  /**
+   * In-memory cache ONLY: true after the backend has confirmed a session
+   * (login page, after Better Auth + the session gate) and false after
+   * sign-out. It is NEVER persisted (see `partialize` below) and NEVER an
+   * independent gate — route guards re-check the verified backend session
+   * on every navigation (`src/routes/_app.tsx`, `src/routes/admin/index.tsx`).
+   * A stale `true` restored from an older browser's storage is forced back
+   * to false on rehydrate (see `merge` below).
+   */
   signedIn: boolean;
   theme: ThemeChoice;
   profile: DemoProfile;
@@ -155,14 +166,26 @@ export const useAppStore = create<Store>()(
           persisted.profile?.name === "Rahim Ahmed" ||
           persisted.profile?.studentId === "DEMO-2022-0148";
 
+        // Stream C (demo gating): when demo data is OFF, a seed profile
+        // persisted in localStorage by an earlier dev session must NOT
+        // survive — the store starts blank instead.
+        if (!isDemoDataEnabled()) {
+          return { ...currentState, ...persisted, profile: emptyProfile, signedIn: false };
+        }
         return {
           ...currentState,
           ...persisted,
+          // `signedIn` is never persisted (see `partialize`): an older
+          // browser may still hold a stored `true` — never restore it, or
+          // a signed-out visitor would look signed in until a route guard
+          // bounced them. The session gate re-establishes it after login.
+          signedIn: false,
           profile: isLegacyProfile || !persisted.profile ? defaultProfile : persisted.profile,
         };
       },
       partialize: (state) => ({
-        signedIn: state.signedIn,
+        // NOTE: `signedIn` is deliberately NOT persisted — it is only an
+        // in-memory cache of a backend-confirmed session.
         theme: state.theme,
         profile: state.profile,
         readNoticeIds: state.readNoticeIds,

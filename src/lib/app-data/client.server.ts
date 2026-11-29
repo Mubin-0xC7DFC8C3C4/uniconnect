@@ -5,6 +5,7 @@ import {
   CrossSiteRequestError,
 } from "../auth/isolation.server.ts";
 import { env, isWorkspacePreview } from "../env.server.ts";
+import { isProductionEnvironment } from "../health.server.ts";
 import { assertAppDataServerOnly } from "./server-only.ts";
 import {
   CONNECTOR_TOKEN_HEADER,
@@ -62,10 +63,12 @@ function inboundContext(): InboundContext {
   const publicHost =
     (xf || req?.headers.get("host") || "").split(":")[0]?.trim() || null;
   const headerToken = req?.headers.get(CONNECTOR_TOKEN_HEADER)?.trim() || null;
-  const envToken =
-    process.env.NODE_ENV === "production"
-      ? null
-      : (env("GROK_CONNECTOR_ACCESS_TOKEN") ?? null);
+  // Shared predicate (G5): never a second, divergent `NODE_ENV` read here.
+  // The env token is a dev/preview convenience and must never be honoured
+  // in production.
+  const envToken = isProductionEnvironment(process.env)
+    ? null
+    : (env("GROK_CONNECTOR_ACCESS_TOKEN") ?? null);
   return {
     token: headerToken ?? envToken,
     publicHost,
@@ -278,7 +281,9 @@ function tokenIdentityKey(token: string): string {
             .digest("base64url");
         }
       }
-    } catch {}
+    } catch {
+      // Not a decodable JWT — fall through to hashing the raw token below.
+    }
   }
   return createHash("sha256").update(token).digest("base64url");
 }

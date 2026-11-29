@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SignJWT, exportJWK, type JWK } from "jose";
 import {
   gateIdentityEnabled,
@@ -208,19 +211,63 @@ describe("verifyGateIdentityToken", () => {
     assert.equal(second?.sub, "user-1");
     assert.equal(calls, 2);
   });
+
+  it("fetches the JWKS at most once per key resolution (Wave 1)", async () => {
+    // Cache miss AND key miss in the same call: the old resolver fetched
+    // twice (once for the miss, once for the unmatched kid). The token is
+    // for a kid the JWKS never serves, so the resolution fails — but the
+    // fetch must have happened exactly once.
+    const missing = await makeKey("k-missing");
+    const other = await makeKey("k-other");
+    const url = uniqueUrl();
+    let calls = 0;
+    const fetchImpl = async (): Promise<GateJwks> => {
+      calls += 1;
+      return { keys: [other.jwk] };
+    };
+    const getKey = gateKeyResolver(url, fetchImpl);
+    const result = await verifyGateIdentityToken(
+      await signToken(missing, { sub: "user-1" }),
+      { issuer: ISSUER, audience: AUDIENCE, getKey },
+    );
+    assert.equal(result, null);
+    assert.equal(calls, 1, "one cache miss must cost exactly one JWKS fetch");
+  });
+
+  it("the default JWKS fetch is time-boxed (Wave 1, source pin)", () => {
+    // defaultJwksFetch is not exported; pin the timeout in source. A hung
+    // gate fetch must not stall /get-session indefinitely.
+    const src = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "gate-identity.server.ts"),
+      "utf8",
+    );
+    assert.ok(
+      src.includes("signal: AbortSignal.timeout(5_000)"),
+      "defaultJwksFetch must pass AbortSignal.timeout(5_000) to fetch",
+    );
+  });
 });
 
 describe("gateIdentityFromHeaders", () => {
-  it("verifies the header token end to end and fails closed without it", async () => {
-    const key = await makeKey("k1");
+  it("verifies the header token end to end in preview and fails closed without it", async () => {
+    // Unique kid: the module-level JWKS cache is keyed by URL, and the
+    // preview tests below share this gate URL — reusing kid "k1" with
+    // different key material would make the later test read this test's
+    // cached key and fail its signature check.
+    const key = await makeKey("k-e2e");
     const { fetchImpl } = staticJwks([key.jwk]);
-    process.env.GROK_PROJECT_ID = "proj-123";
+    // Preview: no GROK_PROJECT_ID, so the gate is enabled.
+    delete process.env.GROK_PROJECT_ID;
     process.env.GROK_GATE_ORIGIN = ISSUER;
     try {
-      const token = await signToken(key, {
-        sub: "user-1",
-        email: "viewer@example.com",
-      });
+      const token = await signToken(
+        key,
+        {
+          sub: "user-1",
+          email: "viewer@example.com",
+        },
+        { audience: "preview" },
+      );
       const withToken = await gateIdentityFromHeaders(
         new Headers({ "x-grok-identity": token }),
         fetchImpl,
@@ -233,16 +280,42 @@ describe("gateIdentityFromHeaders", () => {
       );
       assert.equal(withoutToken, null);
     } finally {
+      delete process.env.GROK_GATE_ORIGIN;
+    }
+  });
+
+  it("refuses the header token when deployed (GROK_PROJECT_ID set) — the gate is preview-only", async () => {
+    const key = await makeKey("k-deployed");
+    let calls = 0;
+    const fetchImpl = async (): Promise<GateJwks> => {
+      calls += 1;
+      return { keys: [key.jwk] };
+    };
+    process.env.GROK_PROJECT_ID = "proj-123";
+    process.env.GROK_GATE_ORIGIN = ISSUER;
+    try {
+      const token = await signToken(key, {
+        sub: "user-1",
+        email: "viewer@example.com",
+      });
+      const identity = await gateIdentityFromHeaders(
+        new Headers({ "x-grok-identity": token }),
+        fetchImpl,
+      );
+      assert.equal(identity, null);
+      assert.equal(calls, 0, "a deployed gate token must not even fetch the JWKS");
+    } finally {
       delete process.env.GROK_PROJECT_ID;
       delete process.env.GROK_GATE_ORIGIN;
     }
   });
 
-  it("activates on a deployed-shaped request without GROK_GATE_ORIGIN", async () => {
+  it("refuses a deployed-shaped request without GROK_GATE_ORIGIN", async () => {
     const key = await makeKey("k-deployed");
-    const fetchedFrom: string[] = [];
+    let calls = 0;
     const fetchImpl = async (url: string): Promise<GateJwks> => {
-      fetchedFrom.push(url);
+      calls += 1;
+      void url;
       return { keys: [key.jwk] };
     };
     process.env.GROK_PROJECT_ID = "proj-123";
@@ -259,11 +332,8 @@ describe("gateIdentityFromHeaders", () => {
         }),
         fetchImpl,
       );
-      assert.equal(identity?.sub, "user-1");
-      assert.equal(
-        fetchedFrom[0],
-        "https://gate.app-builder-testing.com/__gate/identity-key",
-      );
+      assert.equal(identity, null);
+      assert.equal(calls, 0, "a deployed gate token must not even fetch the JWKS");
     } finally {
       delete process.env.GROK_PROJECT_ID;
     }
@@ -377,18 +447,39 @@ describe("gateIdentityFromHeaders", () => {
   });
 });
 
-describe("gateIdentityEnabled", () => {
-  it("is enabled by default with no gate env vars", () => {
+describe("gateIdentityEnabled (Wave 1: preview-only)", () => {
+  it("is enabled in the workspace preview (no GROK_PROJECT_ID)", () => {
     delete process.env.GROK_PROJECT_ID;
     delete process.env.GROK_GATE_ORIGIN;
     assert.equal(gateIdentityEnabled(), true);
   });
 
-  it("is disabled when VITE_AUTH_ENABLED is false", () => {
-    process.env.VITE_AUTH_ENABLED = "false";
+  it("is disabled when deployed (GROK_PROJECT_ID set), even with auth on", () => {
+    process.env.GROK_PROJECT_ID = "proj-123";
+    delete process.env.VITE_AUTH_ENABLED;
     try {
       assert.equal(gateIdentityEnabled(), false);
     } finally {
+      delete process.env.GROK_PROJECT_ID;
+    }
+  });
+
+  it("is NOT keyed off VITE_AUTH_ENABLED: false does not disable it in preview, true does not enable it deployed", () => {
+    // Preview + auth explicitly off -> gate still on (preview viewer path).
+    delete process.env.GROK_PROJECT_ID;
+    process.env.VITE_AUTH_ENABLED = "false";
+    try {
+      assert.equal(gateIdentityEnabled(), true);
+    } finally {
+      delete process.env.VITE_AUTH_ENABLED;
+    }
+    // Deployed + auth explicitly on -> gate still off.
+    process.env.GROK_PROJECT_ID = "proj-123";
+    process.env.VITE_AUTH_ENABLED = "true";
+    try {
+      assert.equal(gateIdentityEnabled(), false);
+    } finally {
+      delete process.env.GROK_PROJECT_ID;
       delete process.env.VITE_AUTH_ENABLED;
     }
   });

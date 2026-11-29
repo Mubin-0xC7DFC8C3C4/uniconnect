@@ -1,10 +1,26 @@
 {
   "name": "uniconnect",
-  "main": "./.output/server/index.mjs",
+  // OPTION 3 (owner decision 2026-11-29): this Worker is a THIN REVERSE
+  // PROXY to the Render web service — it serves NO app code itself.
+  // `main` is the proxy script (proxy/worker.ts); the full TanStack
+  // Start app runs on Render Free (see render.yaml) because Workers
+  // Free cannot run scrypt auth (10 ms CPU budget vs 66–112 ms).
+  // The previous full-stack config (main ./.output/server/index.mjs +
+  // assets binding) is preserved in git history — recover it with
+  // `git show 9d61a6c:wrangler.jsonc` if the app ever returns to
+  // Workers. Do NOT point `main` back at the app build
+  // while the app still needs scrypt: it will fail on Workers Free.
+  "main": "./proxy/worker.ts",
   "compatibility_date": "2026-11-15",
-  "compatibility_flags": ["nodejs_compat"],
-  "assets": {
-    "directory": "./.output/public",
-    "binding": "ASSETS"
+  "compatibility_flags": ["nodejs_compat", "nodejs_compat_populate_process_env"],
+  // Plain (non-secret) vars shipped with every deploy.
+  // RENDER_ORIGIN is the upstream web-service origin (public URL, not a
+  // secret). The app's own vars (NODE_ENV, DATABASE_URL, BETTER_AUTH_*,
+  // SUPABASE_*, GEMINI_API_KEY, EMAIL_*) live in RENDER env vars now —
+  // NOT here: the proxy never reads them, and putting them here would
+  // ship secrets to a Worker that does not need them. Secrets must
+  // NEVER go in this file.
+  "vars": {
+    "RENDER_ORIGIN": "https://uniconnect-ur0m.onrender.com"
   }
 }

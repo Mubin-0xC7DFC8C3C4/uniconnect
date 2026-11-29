@@ -33,7 +33,7 @@ export function EventsPage({ eventId }: { eventId?: string }) {
     if (!open || open.registration === "closed") return;
     const willJoin = !registrations.includes(open.id);
     toggleRegistration(open.id);
-    toast(willJoin ? "RSVP confirmed. Event added to your schedule." : "Registration removed.");
+    toast(willJoin ? "Saved on this browser only — not a real registration." : "Registration removed.");
   }
 
   return (

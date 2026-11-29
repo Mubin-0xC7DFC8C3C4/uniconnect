@@ -29,3 +29,12 @@ export function initials(name: string) {
 export function isEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
+
+/**
+ * Bangladeshi mobile number, matching the backend registration schema
+ * (`src/lib/registration/register.server.ts` phoneSchema): `01XXXXXXXXX`
+ * or `+8801XXXXXXXXX`.
+ */
+export function isBangladeshiMobileNumber(value: string) {
+  return /^(\+8801|01)[3-9]\d{8}$/.test(value);
+}

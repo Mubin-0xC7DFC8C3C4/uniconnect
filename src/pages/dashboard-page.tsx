@@ -6,7 +6,6 @@ import {
   Bell,
   Check,
   ChevronRight,
-  Clock,
   Contrast,
   Download,
   ExternalLink,
@@ -41,15 +40,6 @@ import { useAppStore } from "@/lib/store";
 import { ClassLine } from "@/components/class-line";
 import { EmptyState } from "@/components/empty-state";
 
-interface ScheduleRow {
-  time: string;
-  sun?: { code: string; room: string };
-  mon?: { code: string; room: string };
-  tue?: { code: string; room: string };
-  wed?: { code: string; room: string };
-  thu?: { code: string; room: string };
-}
-
 type SettingsSectionId =
   | "account"
   | "appearance"
@@ -68,16 +58,9 @@ interface WorkspacePrefs {
   defaultLanding: "/dashboard" | "/academics" | "/routine";
   show24HourTime: boolean;
   confirmBeforeReset: boolean;
-  classReminders: boolean;
-  attendanceWarnings: boolean;
   noticeBadges: boolean;
   hideCgpaOnDashboard: boolean;
   autoMarkNoticeRead: boolean;
-  connectedApps: {
-    googleCalendar: boolean;
-    githubStudent: boolean;
-    universityLms: boolean;
-  };
 }
 
 const SETTINGS_STORAGE_KEY = "uniconnect-workspace-settings-v1";
@@ -89,16 +72,9 @@ const DEFAULT_PREFS: WorkspacePrefs = {
   defaultLanding: "/dashboard",
   show24HourTime: true,
   confirmBeforeReset: true,
-  classReminders: true,
-  attendanceWarnings: true,
   noticeBadges: true,
   hideCgpaOnDashboard: false,
   autoMarkNoticeRead: true,
-  connectedApps: {
-    googleCalendar: true,
-    githubStudent: true,
-    universityLms: false,
-  },
 };
 
 const SETTINGS_NAV_ITEMS: { id: SettingsSectionId; label: string; icon: typeof User }[] = [
@@ -134,63 +110,6 @@ function applyThemeToDocument(mode: ThemeMode) {
     // Ignore storage quota restrictions
   }
 }
-
-const WEEKLY_SCHEDULE: ScheduleRow[] = [
-  {
-    time: "09:00 - 10:30",
-    sun: { code: "SESDP", room: "507" },
-    thu: { code: "SE&DP Lab", room: "310" },
-  },
-  {
-    time: "10:30 - 12:00",
-    sun: { code: "AI", room: "507" },
-    mon: { code: "SE&DP", room: "506" },
-    thu: { code: "SE&DP Lab", room: "310" },
-  },
-  {
-    time: "12:00 - 01:30",
-    sun: { code: "TOC", room: "506" },
-    mon: { code: "Web Project Lab", room: "309" },
-    thu: { code: "AI", room: "506" },
-  },
-  {
-    time: "01:30 - 03:00",
-    thu: { code: "TOC", room: "507" },
-  },
-  {
-    time: "03:00 - 04:30",
-    tue: { code: "AI Lab", room: "311" },
-  },
-  {
-    time: "04:30 - 06:00",
-    tue: { code: "AI Lab", room: "311" },
-  },
-];
-
-const FACULTY_LEGEND = [
-  {
-    name: "Tahsin Jahan Mim",
-    courses: [
-      "CSE 417 · Software Engineering & Design Pattern (SE&DP)",
-      "CSE 418 · Software Engineering & Design Pattern Lab (SE&DP Lab)",
-    ],
-  },
-  {
-    name: "Golam Mostofa Naeem Sir",
-    courses: ["CSE 323 · Web Programming Lab", "CSE 300 · Project"],
-  },
-  {
-    name: "Bushra Kamal Hussaina Ma'am",
-    courses: [
-      "CSE 421 · Artificial Intelligence (AI)",
-      "CSE 422 · Artificial Intelligence Lab (AI Lab)",
-    ],
-  },
-  {
-    name: "Raisa Fairuz Ma'am",
-    courses: ["CSE 325 · Theory of Computation (TOC)"],
-  },
-];
 
 const NOTICE_CARD_COVERS = [
   {
@@ -240,27 +159,20 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
   const readNoticeIds = useAppStore((state) => state.readNoticeIds);
   const markNoticeRead = useAppStore((state) => state.markNoticeRead);
 
-  const displayName =
-    !profile.name || profile.name === "Rahim Ahmed" ? "Tahmid Anwar Mubin" : profile.name;
-  const displayStudentId =
-    !profile.studentId || profile.studentId === "DEMO-2022-0148"
-      ? "232-115-310"
-      : profile.studentId;
-  const displayBatch = !profile.batch ? "45" : profile.batch;
-  const displaySection = !profile.section ? "A" : profile.section;
+  // The profile comes from the store (blank when demo data is off). It
+  // must NEVER fall back to a seed identity: with no real name available
+  // the page shows "Student" and leaves ID / batch / section blank,
+  // rather than inventing one.
+  const displayName = profile.name || "Student";
+  const displayStudentId = profile.studentId || "";
+  const displayBatch = profile.batch || "";
+  const displaySection = profile.section || "";
 
   const [routineModalOpen, setRoutineModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(defaultSettingsOpen);
   const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsSectionId>("account");
   const [settingsSearch, setSettingsSearch] = useState("");
   const [completedReminderIds, setCompletedReminderIds] = useState<string[]>([]);
-
-  const [browserPermission, setBrowserPermission] = useState<NotificationPermission | "unsupported">(
-    () => {
-      if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
-      return Notification.permission;
-    },
-  );
 
   const [prefs, setPrefs] = useState<WorkspacePrefs>(() => {
     if (typeof window === "undefined") return DEFAULT_PREFS;
@@ -275,10 +187,6 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
           ...DEFAULT_PREFS,
           ...parsed,
           theme: isCurrentlyDark ? "dark" : "light",
-          connectedApps: {
-            ...DEFAULT_PREFS.connectedApps,
-            ...(parsed.connectedApps ?? {}),
-          },
         };
       }
     } catch {
@@ -316,32 +224,6 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
     toast(`Theme set to ${mode === "system" ? "System default" : mode === "dark" ? "Dark" : "Light"}.`);
   }
 
-  function toggleConnectedApp(appKey: keyof WorkspacePrefs["connectedApps"], label: string) {
-    const nextValue = !prefs.connectedApps[appKey];
-    setPrefs((prev) => ({
-      ...prev,
-      connectedApps: {
-        ...prev.connectedApps,
-        [appKey]: nextValue,
-      },
-    }));
-    toast(nextValue ? `${label} connected.` : `${label} disconnected.`);
-  }
-
-  async function requestSystemNotifications() {
-    if (typeof window === "undefined" || !("Notification" in window)) {
-      toast("Browser desktop notifications are not supported on this device.");
-      return;
-    }
-    const result = await Notification.requestPermission();
-    setBrowserPermission(result);
-    if (result === "granted") {
-      toast("Desktop notifications enabled for class and exam alerts.");
-    } else {
-      toast("Notification permission was not granted by the browser.");
-    }
-  }
-
   function handleMarkAllNoticesRead() {
     notices.forEach((notice) => markNoticeRead(notice.id));
     toast(`Marked all ${notices.length} notices as read.`);
@@ -366,40 +248,10 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${displayStudentId}-workspace-backup.json`;
+    link.download = `${displayStudentId || "student"}-workspace-backup.json`;
     link.click();
     URL.revokeObjectURL(url);
     toast("Workspace backup downloaded as JSON.");
-  }
-
-  function handleExportCalendarIcs() {
-    const icsLines = [
-      "BEGIN:VCALENDAR",
-      "VERSION:2.0",
-      "PRODID:-//Metropolitan University//Student Workspace//EN",
-      ...courses.map(
-        (course, idx) =>
-          [
-            "BEGIN:VEVENT",
-            `UID:${course.id}@metrouni.edu.bd`,
-            `SUMMARY:${course.code} - ${course.title}`,
-            `DESCRIPTION:Instructor: ${course.instructor} (${CURRENT_SEMESTER})`,
-            `DTSTART:20261116T0${(idx % 4) + 9}0000`,
-            `DTEND:20261116T0${(idx % 4) + 10}3000`,
-            "END:VEVENT",
-          ].join("\r\n"),
-      ),
-      "END:VCALENDAR",
-    ].join("\r\n");
-
-    const blob = new Blob([icsLines], { type: "text/calendar;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${CURRENT_SEMESTER.toLowerCase().replace(/\s+/g, "-")}-schedule.ics`;
-    link.click();
-    URL.revokeObjectURL(url);
-    toast("Course schedule exported (.ics) for Google/Apple Calendar.");
   }
 
   function handleResetBrowserStorage() {
@@ -475,8 +327,8 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       id: "s-notif",
       section: "Notifications",
       tabId: "notifications",
-      title: "Desktop Alerts & Attendance Warnings",
-      description: "Class reminders and 75% minimum attendance notifications",
+      title: "Notifications — nothing wired up yet",
+      description: "No class reminders or attendance alerts exist yet; nothing here sends a notification",
     },
     {
       id: "s-privacy",
@@ -489,8 +341,8 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       id: "s-apps",
       section: "Connected Apps",
       tabId: "apps",
-      title: "Google Calendar (.ics), GitHub Student & University LMS",
-      description: "Manage external academic tool connections",
+      title: "Connected Apps — none connected",
+      description: "Google Calendar, GitHub Student and the University LMS are not wired up yet",
     },
     {
       id: "s-data",
@@ -520,7 +372,14 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
             Academic Overview
           </h1>
           <p className="mt-3 type-base text-muted">
-            {displayName} · ID: {displayStudentId} · {CURRENT_SEMESTER} ({profile.department || "CSE"}) · {termCredits()} credits enrolled
+            {[
+              displayName,
+              displayStudentId ? `ID: ${displayStudentId}` : null,
+              `${CURRENT_SEMESTER} (${profile.department || "CSE"})`,
+              `${termCredits()} credits enrolled`,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
             {now ? ` · ${format(now, "EEEE, d MMMM yyyy")}` : ""}.
           </p>
         </div>
@@ -1006,7 +865,8 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                           <div>
                             <p className="type-sm font-medium text-fg">Registrar Student ID</p>
                             <p className="type-xs text-muted">
-                              {displayStudentId} · Batch {displayBatch} (Sec {displaySection})
+                              {displayStudentId || "No student ID on file"} · Batch{" "}
+                              {displayBatch || "—"} (Sec {displaySection || "—"})
                             </p>
                           </div>
                           <span className={HOVER_BLACK_PILL}>
@@ -1169,40 +1029,14 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                 {/* 4. NOTIFICATIONS TAB */}
                 {!normalizedQuery && activeSettingsTab === "notifications" ? (
                   <div className="mt-5 space-y-5">
-                    <div>
-                      <p className="mb-2 type-xs font-medium text-muted">System Access</p>
-                      <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-bg/50">
-                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                          <div>
-                            <p className="type-sm font-medium text-fg">Desktop notifications</p>
-                            <p className="type-xs text-muted">
-                              Permission: <span className="capitalize text-fg">{browserPermission}</span>
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={requestSystemNotifications}
-                            className={HOVER_BLACK_PILL}
-                          >
-                            {browserPermission === "granted" ? "Enabled" : "Allow Access"}
-                          </button>
-                        </div>
-
-                        <ModalToggleRow
-                          title="Upcoming class reminders"
-                          description="Alert 15 minutes before scheduled classes"
-                          checked={prefs.classReminders}
-                          onChange={(checked) => updatePref("classReminders", checked)}
-                        />
-
-                        <ModalToggleRow
-                          title="75% attendance warnings"
-                          description="Highlight courses below minimum exam eligibility"
-                          checked={prefs.attendanceWarnings}
-                          onChange={(checked) => updatePref("attendanceWarnings", checked)}
-                        />
-                      </div>
-                    </div>
+                    {/* No reminders are wired up: the class-reminder /
+                        attendance-warning toggles and the browser
+                        notification prompt were removed 2026-11-28 —
+                        they implied alerts this app never sends. */}
+                    <EmptyState
+                      title="No reminders yet."
+                      body="Nothing in this app sends class or attendance alerts yet, so there is nothing to turn on here. Notices on this device are still marked read from the Notices page."
+                    />
                   </div>
                 ) : null}
 
@@ -1233,64 +1067,16 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                 {/* 6. CONNECTED APPS TAB */}
                 {!normalizedQuery && activeSettingsTab === "apps" ? (
                   <div className="mt-5 space-y-5">
-                    <div>
-                      <p className="mb-2 type-xs font-medium text-muted">External Tools</p>
-                      <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-bg/50">
-                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                          <div>
-                            <p className="type-sm font-medium text-fg">Calendar Schedule (.ics)</p>
-                            <p className="type-xs text-muted">
-                              Download {CURRENT_SEMESTER} timetable for Google/Apple Calendar
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={handleExportCalendarIcs}
-                              className={HOVER_BLACK_PILL}
-                            >
-                              <Download size={12} className={LIGHT_ONLY_ICON_HOVER} />
-                              <span>Export .ics</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => toggleConnectedApp("googleCalendar", "Google Calendar")}
-                              className={HOVER_BLACK_PILL}
-                            >
-                              {prefs.connectedApps.googleCalendar ? "Connected" : "Connect"}
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                          <div>
-                            <p className="type-sm font-medium text-fg">GitHub Student</p>
-                            <p className="type-xs text-muted">Sync lab repositories and project links</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => toggleConnectedApp("githubStudent", "GitHub Student")}
-                            className={HOVER_BLACK_PILL}
-                          >
-                            {prefs.connectedApps.githubStudent ? "Connected" : "Connect"}
-                          </button>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                          <div>
-                            <p className="type-sm font-medium text-fg">University LMS</p>
-                            <p className="type-xs text-muted">Sync admit cards and official routines</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => toggleConnectedApp("universityLms", "University LMS")}
-                            className={HOVER_BLACK_PILL}
-                          >
-                            {prefs.connectedApps.universityLms ? "Connected" : "Connect"}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                    {/* The Google Calendar / GitHub Student / LMS
+                        toggles were removed 2026-11-28 — they defaulted
+                        to "Connected" with no integration behind them.
+                        The .ics export went with them: it was built
+                        from the sample timetable, which no longer
+                        exists as a routine. */}
+                    <EmptyState
+                      title="No apps connected."
+                      body="Google Calendar, GitHub Student, and the University LMS are not connected — no integration exists yet. Nothing here syncs your schedule anywhere."
+                    />
                   </div>
                 ) : null}
 
@@ -1386,7 +1172,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
               <div>
                 <p className="type-label text-muted">Metropolitan University · Department of CSE</p>
                 <Dialog.Title className="mt-1.5 type-xl font-medium text-fg">
-                  CSE 45th (A) — Class Schedule
+                  Class Schedule
                 </Dialog.Title>
               </div>
 
@@ -1408,79 +1194,14 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
               </div>
             </div>
 
-            <div className="mt-6 overflow-x-auto border border-line bg-bg r-md">
-              <table className="w-full min-w-[42rem] border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-line bg-sunken">
-                    <th className="w-36 border-r border-line px-3.5 py-3 type-xs font-medium text-fg">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Clock size={13} className="text-muted" />
-                        Time
-                      </span>
-                    </th>
-                    <th className="border-r border-line px-3.5 py-3 text-center type-xs font-medium text-fg">
-                      Sunday
-                    </th>
-                    <th className="border-r border-line px-3.5 py-3 text-center type-xs font-medium text-fg">
-                      Monday
-                    </th>
-                    <th className="border-r border-line px-3.5 py-3 text-center type-xs font-medium text-fg">
-                      Tuesday
-                    </th>
-                    <th className="border-r border-line px-3.5 py-3 text-center type-xs font-medium text-fg">
-                      Wednesday
-                    </th>
-                    <th className="px-3.5 py-3 text-center type-xs font-medium text-fg">
-                      Thursday
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {WEEKLY_SCHEDULE.map((row) => (
-                    <tr key={row.time} className="transition-ui hover:bg-sunken/40">
-                      <td className="border-r border-line bg-sunken/40 px-3.5 py-3 type-xs font-medium tabular-nums text-muted">
-                        {row.time}
-                      </td>
-                      {(["sun", "mon", "tue", "wed", "thu"] as const).map((dayKey, index) => {
-                        const slot = row[dayKey];
-                        return (
-                          <td
-                            key={dayKey}
-                            className={`px-3 py-3 text-center ${index < 4 ? "border-r border-line" : ""}`}
-                          >
-                            {slot ? (
-                              <div className="inline-flex flex-col items-center rounded border border-line bg-surface px-2.5 py-1">
-                                <span className="type-xs font-medium text-fg">{slot.code}</span>
-                                <span className="text-[11px] tabular-nums text-muted">Room {slot.room}</span>
-                              </div>
-                            ) : (
-                              <span className="type-xs text-faint">—</span>
-                            )}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
+            {/* The sample weekly timetable and faculty directory were
+                removed 2026-11-28: they were hardcoded demo data, not a
+                real routine. The routine page shows the same empty state. */}
             <div className="mt-6">
-              <p className="type-label text-muted">Course &amp; Faculty Directory</p>
-              <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                {FACULTY_LEGEND.map((faculty) => (
-                  <div key={faculty.name} className="border border-line bg-bg p-3.5 r-md">
-                    <p className="type-sm font-medium text-fg">{faculty.name}</p>
-                    <ul className="mt-1.5 space-y-1">
-                      {faculty.courses.map((courseLine) => (
-                        <li key={courseLine} className="type-xs text-muted">
-                          {courseLine}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </div>
+              <EmptyState
+                title="No routine connected yet."
+                body="Your class timetable is not connected yet. Once the registrar publishes a routine, it will appear here and on the Routine page."
+              />
             </div>
           </Dialog.Content>
         </Dialog.Portal>

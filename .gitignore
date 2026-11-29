@@ -38,3 +38,14 @@ jspm_packages/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Local dev storage for private ID card images (see src/lib/storage.server.ts).
+# Never committed: ID images must never enter the repository.
+.data/
+uploads/
+
+# Local secrets + build artefacts (Wave 1 fix 14): .dev.vars holds real
+# secrets for `wrangler dev`; .output/ and .wrangler/ are build output.
+.dev.vars
+.output/
+.wrangler/

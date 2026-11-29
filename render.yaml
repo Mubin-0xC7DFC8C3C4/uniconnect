@@ -1,0 +1,151 @@
+# Render Free — PRIMARY deployment (Option 3, owner decision 2026-11-29).
+# The whole UniConnect app (static + server, single origin) runs here as
+# one Node process; a thin Cloudflare Worker reverse-proxies the public
+# https://uniconnect.tahmidanwarmubin.workers.dev/ origin to it (see
+# proxy/worker.ts + wrangler.jsonc). Auth runs on Render, so scrypt
+# (66–112 ms) never hits the Workers Free 10 ms CPU budget.
+#
+# The service `uniconnect` already exists in the Render dashboard
+# (created 2026-11-08, free, branch main, auto-deploy on) but with
+# abandoned build/start commands (`cd server && npm install` /
+# `node server/app.js`) and all deploys failed 2026-11-08/09. Applying
+# this file (dashboard: service Settings → "Use render.yaml", or
+# re-create the service from it) replaces those commands with the ones
+# below. The Render API key Muse holds was UPDATED 2026-11-29 ~11:59
+# (owner-supplied, full-access): GET env-vars now returns 200, which
+# is the full-access signature. Write scope is INDICATED but NOT yet
+# proven — no write has been attempted; the FIRST write (applying this
+# file / setting an env var) is the proof. Do not claim write access is
+# proven until that first write succeeds.
+#
+# The live service currently holds 16 env vars, ALL from the old
+# abandoned setup (old SMTP/JWT/MySQL-style vars). NONE of the new vars
+# below is set. Applying this file must therefore do TWO things:
+#   (a) REMOVE those 16 old vars, and (b) SET the new set below.
+# Leaving the old vars in place risks the app reading a stale
+# credential/config (e.g. an old SMTP or JWT value) instead of failing
+# closed on a missing one.
+#
+# How to apply:
+#   1. In the Render dashboard, open the `uniconnect` web service.
+#   2. Settings → Build Command: `npm run build`
+#      Settings → Start Command: `node .output/server/index.mjs`
+#      Settings → Health Check Path: `/api/health`
+#      (or connect this file as the Blueprint — same values.)
+#   3. Environment: FIRST remove the 16 old vars, THEN set every env
+#      var below. Values marked sync:false are secrets — set them in
+#      the dashboard, never in this file, never in chat, never in the
+#      repo. Secret VALUES stay owner-dashboard-only; this file names
+#      only which vars to set.
+#   4. Set DATABASE_URL BEFORE the first build runs: push to `main`
+#      (auto-deploy) only after the env vars are in place. `npm run
+#      build` runs `vite build` AND `db:migrate`, so a first build
+#      without DATABASE_URL fails closed on migrations 0001–0005
+#      (they apply against the Supabase Postgres database).
+#
+# Free-plan behaviour to expect: the service SLEEPS after 15 min idle
+# and takes ~1 min to wake; the first registration/login after any
+# quiet 15 minutes pays that. 750 free instance hours/month per
+# workspace: an always-awake service uses nearly the whole allowance,
+# so a keep-warm pinger trades uptime for hours — see
+# docs/HEALTH_MONITORING.md. Render says free instances are not for
+# production applications. There is no free cron on Render (cron jobs
+# are billed compute) — the opportunistic outbox drain (GET /api/health
+# trigger) is the only drain mechanism, plus the admin's manual "Send
+# queued emails". Do not add a Render Cron.
+# No `crons` section is defined here on purpose (see above).
+services:
+  - type: web
+    name: uniconnect
+    env: node
+    plan: free
+    region: oregon
+    branch: main
+    buildCommand: npm run build
+    startCommand: node .output/server/index.mjs
+    healthCheckPath: /api/health
+    envVars:
+      # Values are set in the Render dashboard, never in this file.
+      # Listed here only so the dashboard setup cannot miss one.
+      - key: NODE_ENV
+        value: production
+      # ONE Supabase Postgres database (project bvpejiepcxbmapgjyoyu).
+      # Use the SESSION POOLER string from the Supabase dashboard
+      # (Connect → "Session pooler", port 5432:
+      # postgres://postgres.<ref>:<password>
+      #   @aws-<region>.pooler.supabase.com:5432/postgres — username
+      # postgres.bvpejiepcxbmapgjyoyu for this project; copy the
+      # region/host exactly from the dashboard, never guess it).
+      # Session mode is IPv4 on every plan, supports prepared
+      # statements, and Supabase documents it for persistent backends
+      # on IPv4-only networks and for migrations. Render is IPv4-only
+      # and Supabase Direct Connection is IPv6-only on Free, so the
+      # DIRECT string (db.<ref>.supabase.co) is FORBIDDEN for this
+      # service. The Transaction pooler (6543) is NOT used unless
+      # independently proven. The migration runner needs no code
+      # change for session mode (real Postgres session: one held
+      # client, per-file BEGIN/COMMIT, simple-protocol apply, one
+      # parameterized INSERT — all supported); live proof arrives at
+      # the first deploy's db:migrate step, which fails closed
+      # (build fails, nothing deploys) if the connection ever fails.
+      # Set DATABASE_URL BEFORE the first build runs: `npm run build`
+      # runs db:migrate, which needs the database to exist.
+      - key: DATABASE_URL
+        sync: false
+      - key: BETTER_AUTH_SECRET
+        sync: false
+      # PUBLIC ORIGIN — the workers.dev URL, NOT the Render URL. The
+      # proxy keeps the browser on workers.dev, so Better Auth's
+      # baseURL, trustedOrigins and email links must name workers.dev.
+      # A Render URL here would break sessions (cookie origin mismatch)
+      # and send users to the onrender.com origin.
+      - key: BETTER_AUTH_URL
+        value: https://uniconnect.tahmidanwarmubin.workers.dev
+      - key: APP_BASE_URL
+        value: https://uniconnect.tahmidanwarmubin.workers.dev
+      - key: VITE_AUTH_ENABLED
+        value: "true"
+      - key: VITE_DEMO_DATA
+        value: "false"
+      # Only these two VITE_* vars are required at build time
+      # (with-app-env.mjs passes dashboard env through to Vite).
+      # VITE_DEV_ADMIN must stay UNSET in production (default off,
+      # dev-admin opt-in — setting it true would enable a dev admin
+      # path). VITE_PUBLIC_HOSTNAME / VITE_GROK_EXTENSIONS are
+      # build-script leftovers with defaults, not required.
+      # Automated Gemini ID verification is OFF in production (2026-11-29,
+      # owner decision): real student ID verification is MANUAL university
+      # review, because Google's Free Tier terms prohibit submitting
+      # sensitive/personal information to the Unpaid Services and a
+      # student's consent does not waive Google's terms. The flag below
+      # must stay "false" unless an appropriately authorized
+      # data-protection arrangement exists (a paid tier or a university
+      # arrangement — an owner/university decision, never assumed).
+      # GEMINI_API_KEY is therefore NOT a production secret and has NO
+      # entry in this file: do NOT set it on this service. It is needed
+      # only in synthetic test environments (non-personal test data)
+      # together with the flag on.
+      - key: GEMINI_ID_VERIFICATION_ENABLED
+        value: "false"
+      # Email minimum: EMAIL_PROVIDER=brevo (recommended, 300/day free)
+      # + BREVO_API_KEY + EMAIL_FROM (verified sender, supplied by the
+      # owner — never invent one). getEmail throws when unconfigured
+      # and refuses the log provider in production. RESEND_API_KEY is
+      # the alternative provider the code supports; set only the key
+      # for the provider actually chosen.
+      - key: EMAIL_PROVIDER
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        value: https://bvpejiepcxbmapgjyoyu.supabase.co
+      - key: SUPABASE_STORAGE_BUCKET
+        value: student-id-images
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: STORAGE_DRIVER
+        value: supabase

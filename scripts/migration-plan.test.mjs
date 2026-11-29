@@ -56,9 +56,17 @@ test("non-.sql entries are dropped (readdir also yields the auth/ directory)", (
   assert.deepEqual(pendingMigrations(["auth", "README.md"], []), []);
 });
 
-test("the auth schema ships outside the globbed directory", () => {
+test("the auth schema is turned on: top-level migrations are pending by design", () => {
+  // Deliberate change 2026-11-27: sign-in was turned on by the code's own
+  // documented mechanism — migrations/auth/0001_auth.sql was copied
+  // byte-identical to migrations/0001_auth.sql — so the top-level
+  // migrations directory is now the source of truth and its files ARE
+  // pending on a fresh database. The old assertion (empty top-level dir)
+  // described the shipped demo state and is stale.
   const migrationsDir = join(projectRoot(), "migrations");
-  assert.deepEqual(pendingMigrations(readdirSync(migrationsDir), []), []);
+  const pending = pendingMigrations(readdirSync(migrationsDir), []);
+  assert.ok(pending.some((m) => m.name === "0001_auth.sql"));
+  assert.ok(pending.some((m) => m.name === "0002_registration.sql"));
   assert.ok(readdirSync(join(migrationsDir, "auth")).includes("0001_auth.sql"));
 });
 

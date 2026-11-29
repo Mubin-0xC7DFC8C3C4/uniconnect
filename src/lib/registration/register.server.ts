@@ -1,0 +1,626 @@
+/**
+ * Registration core (server-only).
+ *
+ * `registerStudent()` validates the two frontend steps, creates the Better
+ * Auth credential user + `student_profiles` + `verification_requests` rows in
+ * ONE transaction, and writes an `audit_logs` row. `uploadIdDocuments()`
+ * validates and stores the two ID images and inserts `id_documents` rows.
+ *
+ * NEVER trust a client-supplied userId: the user id always comes from the
+ * user just created here (registration) or from the verified session (see
+ * `requireUserId` in `@/lib/auth/verify.server`) for uploads.
+ *
+ * PASSWORD HASHING: credential passwords are hashed with Better Auth's own
+ * `hashPassword` (`better-auth/crypto`, scrypt) and stored on the `account`
+ * row (`providerId = 'credential'`), so Better Auth sign-in verifies them.
+ * Do NOT substitute another hasher here without also changing Better Auth's
+ * password verification — see the owner-ruling note in the report
+ * (Argon2 vs scrypt).
+ *
+ * SCHEMA ASSUMPTIONS — verified against `migrations/0002_registration.sql`
+ * (DB stream, present in this working copy):
+ * - "user"(id, name, email, "emailVerified", "createdAt", "updatedAt")
+ * - "account"(id, "accountId", "providerId", "userId", password,
+ *   "createdAt", "updatedAt") — Better Auth tables, camelCase quoted.
+ * - student_profiles(user_id, full_name, phone, personal_email, university,
+ *   department, batch, student_id, address, status, created_at, updated_at);
+ *   status CHECK is ('pending_review','active','rejected','suspended') —
+ *   a verified student is 'active'. `student_id` is stored NORMALISED
+ *   (see `normalizeStudentId`); the DB also enforces a case-insensitive
+ *   unique index on upper(btrim(student_id)).
+ * - verification_requests(id, user_id, status, decision_reason, ocr_json,
+ *   confidence, submitted_at, decided_at, decided_by); status CHECK is
+ *   ('pending_review','manual_review','auto_verified','verification_failed',
+ *   'rejected','approved'). NO created_at / updated_at columns.
+ * - id_documents(id, user_id, verification_request_id, side, storage_key,
+ *   content_type, byte_size, sha256_hex, uploaded_at); side 'front'|'back'.
+ * - audit_logs(id, actor_user_id, action, target_user_id, target_type,
+ *   target_id, metadata jsonb, ip_address, user_agent, created_at).
+ *
+ * NOTE — department/batch: the briefed Step 1/2 field list (fullName,
+ * studentId / phone, personalEmail, password) does not include department or
+ * batch. They are accepted as OPTIONAL inputs and stored when the frontend
+ * sends them; when absent, verification treats them as unconfirmed (never as
+ * a conflict). If the owner wants them collected at registration, the
+ * frontend step must be extended — see the report.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { hashPassword } from "better-auth/crypto";
+import { z } from "zod";
+import { validatePostgresConnectionString } from "../db.ts";
+import { normalizeStudentId } from "../verification/verify-id.server.ts";
+import { MAX_PASSWORD_LENGTH } from "./registration-inputs.ts";
+
+/** Max ID image size: 5 MB each. */
+export const MAX_ID_IMAGE_BYTES = 5 * 1024 * 1024;
+
+export const STUDENT_ID_TAKEN = "STUDENT_ID_TAKEN";
+export const ID_CARD_SAME_IMAGE = "ID_CARD_SAME_IMAGE";
+
+/**
+ * SEC-29 — the ONLY duplicate code first registration returns. The old
+ * distinct 409s (`EMAIL_TAKEN` vs `STUDENT_ID_TAKEN`) let anyone probe
+ * whether an email / MU student ID is registered; both cases now return
+ * this one code, one status and one message, so the response cannot tell
+ * the caller which field collided. `STUDENT_ID_TAKEN` is still exported
+ * (and still used) by the resubmit / document-recovery flows, where the
+ * caller is an authenticated applicant checking their OWN corrected ID
+ * against another verified student — a different flow, not a
+ * registration probe — so those keep their single distinct code.
+ */
+export const DUPLICATE_REGISTRATION = "DUPLICATE_REGISTRATION";
+export const DUPLICATE_REGISTRATION_MESSAGE =
+  "An account with this email or student ID is already registered";
+
+/** Error carrying a stable machine-readable code + HTTP status. */
+export class RegistrationError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(code: string, status: number, message: string) {
+    super(message);
+    this.name = "RegistrationError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+// ── Validation (Zod) ────────────────────────────────────────────────────────
+
+/** Bangladesh mobile: 01XXXXXXXXX or +8801XXXXXXXXX. */
+export const phoneSchema = z
+  .string()
+  .trim()
+  .regex(/^(\+8801|01)[3-9]\d{8}$/, "Enter a valid Bangladeshi mobile number");
+
+export const step1Schema = z.object({
+  fullName: z.string().trim().min(2, "Enter your full name").max(120),
+  studentId: z.string().trim().min(3, "Enter your student ID").max(32),
+  /** Optional: stored when the frontend collects it (see header note). */
+  department: z.string().trim().max(120).optional(),
+  batch: z.string().trim().max(32).optional(),
+  /**
+   * Explicit Gemini consent (2026-11-29): the registration form's
+   * opt-in checkbox. Arrives as the string "true"/"false" from
+   * FormData (`registration-inputs.ts`); absent means false.
+   * Optional — a student who does not consent can still register;
+   * verification is then manual. Consent is NECESSARY but NOT
+   * sufficient for a Gemini send (the GEMINI_ID_VERIFICATION_ENABLED
+   * flag must also be on — see the verification runner).
+   */
+  geminiConsent: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .optional()
+    .transform((v) => v === true || v === "true")
+    .default(false),
+});
+
+export const step2Schema = z
+  .object({
+    phone: phoneSchema,
+    personalEmail: z.string().trim().toLowerCase().email("Enter a valid email address"),
+    // Max length mirrors MAX_PASSWORD_LENGTH enforced in
+    // `parseRegistrationFormData` (registration-inputs.ts) — the schema
+    // is a second layer, not the only one (S-12, coordinator 2026-11-28).
+    password: z
+      .string()
+      .min(8, "Password must be at least 8 characters")
+      .max(MAX_PASSWORD_LENGTH, "Password must be at most 128 characters"),
+    confirmPassword: z.string(),
+  })
+  .refine((v) => v.password === v.confirmPassword, {
+    message: "Passwords do not match",
+    path: ["confirmPassword"],
+  });
+
+export const registrationSchema = step1Schema.and(step2Schema);
+export type RegistrationInput = z.infer<typeof registrationSchema>;
+
+/** Normalised registration data (email lowercased/trimmed, ID normalised). */
+export function normalizeRegistrationInput(input: RegistrationInput): RegistrationInput {
+  return {
+    ...input,
+    fullName: input.fullName.trim(),
+    studentId: normalizeStudentId(input.studentId),
+    personalEmail: input.personalEmail.trim().toLowerCase(),
+    phone: input.phone.trim(),
+    department: input.department?.trim() || undefined,
+    batch: input.batch?.trim() || undefined,
+  };
+}
+
+// ── Transaction helper ──────────────────────────────────────────────────────
+
+/** Minimal query port: one method, satisfied by both backends below. */
+export type DbPort = {
+  query: (text: string, params?: unknown[]) => Promise<Record<string, unknown>[]>;
+};
+
+/**
+ * G6 — validate the `DATABASE_URL` for the registration transaction pool.
+ * Returns the trimmed URL, or `undefined` when unset/blank (PGLite path).
+ *
+ * This is the SAME fail-closed validation as the Postgres path
+ * (`validatePostgresConnectionString` in `../db.ts`): a malformed URL
+ * is refused before any pool is created or memoised. Both Supabase
+ * endpoints are accepted by validation — Session Pooler and direct —
+ * because Render runs long-lived Node with a bounded pool (max 2
+ * connections), not per-request Workers isolates; the Supabase
+ * pooler bounds the total across instances. The DEPLOY value is the
+ * Session Pooler (port 5432) — Direct is forbidden for this service
+ * (IPv6-only on Free vs IPv4-only Render; see render.yaml).
+ * Exported so tests can prove the validation without opening a real
+ * connection.
+ */
+export function resolveTransactionDatabaseUrl(
+  rawUrl: string | undefined,
+): string | undefined {
+  const url = rawUrl?.trim();
+  if (!url) return undefined;
+  validatePostgresConnectionString(url);
+  return url;
+}
+
+/**
+ * Run `fn` inside ONE database transaction and return its result.
+ *
+ * - Real Postgres (`DATABASE_URL` set): a dedicated `pg` client with
+ *   BEGIN / COMMIT / ROLLBACK (a pool is memoised on `globalThis` so repeated
+ *   calls do not leak pools). The URL is validated by
+ *   `resolveTransactionDatabaseUrl` FIRST — a non-pooled endpoint fails
+ *   closed before any pool is created or memoised, even if an earlier call
+ *   already memoised a pool for a different URL.
+ * - Otherwise (preview / no `DATABASE_URL`): the embedded PGLite instance's
+ *   `transaction()` — same DB Better Auth persists to in preview.
+ *
+ * The duplicate checks in `registerStudent` and the duplicate-verified-ID
+ * guard in `verify-id.server.ts` rely on this: check + write in one
+ * transaction is what makes them atomic.
+ */
+export async function withTransaction<T>(fn: (db: DbPort) => Promise<T>): Promise<T> {
+  const databaseUrl = resolveTransactionDatabaseUrl(process.env.DATABASE_URL);
+  if (databaseUrl) {
+    const g = globalThis as typeof globalThis & { __uniconnectTxPool__?: unknown };
+    if (!g.__uniconnectTxPool__) {
+      const { Pool } = await import("pg");
+      const { pgConnectionOptions } = await import("../db.ts");
+      // Bounded per instance (2026-11-28 final verification, kept
+      // 2026-11-29): previously node-postgres defaults (max 10, no
+      // timeouts). At most 2 connections per instance, 5 s to wait for a
+      // free connection, idle clients closed after 10 s, 5 s statement
+      // timeout. A transaction holds one client; concurrent requests
+      // queue behind the limit instead of opening unbounded connections.
+      g.__uniconnectTxPool__ = new Pool({
+        ...pgConnectionOptions(databaseUrl),
+        max: 2,
+        connectionTimeoutMillis: 5_000,
+        idleTimeoutMillis: 10_000,
+        statement_timeout: 5000,
+      });
+    }
+    const pool = g.__uniconnectTxPool__ as import("pg").Pool;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await fn({
+        query: async (text, params = []) => (await client.query(text, params)).rows,
+      });
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const { getPglite } = await import("../db.ts");
+  const pg = await getPglite();
+  return pg.transaction(async (tx) => {
+    const db: DbPort = {
+      query: async (text, params = []) =>
+        (await tx.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(db);
+  });
+}
+
+// ── Registration ────────────────────────────────────────────────────────────
+
+export type RegisterStudentResult = {
+  userId: string;
+  verificationRequestId: string;
+  status: "pending_review";
+};
+
+/**
+ * Validate + create the account. Runs entirely in one transaction:
+ * duplicate email / duplicate student-ID checks, Better Auth `user` +
+ * credential `account` rows, `student_profiles`, `verification_requests`,
+ * and the audit row either all commit or all roll back.
+ *
+ * @throws {RegistrationError} 409 `DUPLICATE_REGISTRATION` (same code,
+ *   status and message whether the email or the student ID collided —
+ *   SEC-29), or a `z.ZodError` for invalid input (callers map it to 400).
+ */
+export async function registerStudent(
+  rawInput: unknown,
+  deps: { db?: (fn: (db: DbPort) => Promise<RegisterStudentResult>) => Promise<RegisterStudentResult> } = {},
+): Promise<RegisterStudentResult> {
+  const parsed = registrationSchema.parse(rawInput);
+  const input = normalizeRegistrationInput(parsed);
+  // Hash OUTSIDE the transaction: scrypt is CPU-heavy (~tens of ms) and
+  // must not hold a pooled client while it runs (Wave 1 fix 4). Hashing
+  // before the duplicate checks wastes one hash on a duplicate attempt;
+  // that is the cheaper side of the trade.
+  const passwordHash = await hashPassword(input.password);
+  const run = deps.db ?? withTransaction;
+  return run(async (db) => {
+    const emailTaken = await db.query(
+      `select id from "user" where lower(email) = $1 limit 1`,
+      [input.personalEmail],
+    );
+    if (emailTaken.length > 0) {
+      // SEC-29: same generic response as a taken student ID below.
+      throw new RegistrationError(
+        DUPLICATE_REGISTRATION,
+        409,
+        DUPLICATE_REGISTRATION_MESSAGE,
+      );
+    }
+    const idTaken = await db.query(
+      `select user_id from student_profiles where student_id = $1 limit 1`,
+      [input.studentId],
+    );
+    if (idTaken.length > 0) {
+      throw new RegistrationError(
+        DUPLICATE_REGISTRATION,
+        409,
+        DUPLICATE_REGISTRATION_MESSAGE,
+      );
+    }
+    const userId = randomUUID();
+    const verificationRequestId = randomUUID();
+    const now = new Date().toISOString();
+    try {
+      await db.query(
+        `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
+         values ($1, $2, $3, false, $4, $4)`,
+        [userId, input.fullName, input.personalEmail, now],
+      );
+      await db.query(
+        `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
+         values ($1, $2, 'credential', $3, $4, $5, $5)`,
+        [randomUUID(), userId, userId, passwordHash, now],
+      );
+      // Inside the same try as the user/account inserts: a concurrent
+      // registration with the same student ID can pass the check above
+      // and collide here. The unique index on student_profiles is the
+      // backstop, and a 23505 on it maps to DUPLICATE_REGISTRATION (409),
+      // not a raw 500 (Wave 1 fix 1; SEC-29 generic response).
+      await db.query(
+        `insert into student_profiles
+           (user_id, full_name, phone, personal_email, university, department, batch,
+            student_id, status, created_at, updated_at)
+         values ($1, $2, $3, $4, 'Metropolitan University', $5, $6, $7, 'pending_review', $8, $8)`,
+        [
+          userId,
+          input.fullName,
+          input.phone,
+          input.personalEmail,
+          input.department ?? null,
+          input.batch ?? null,
+          input.studentId,
+          now,
+        ],
+      );
+    } catch (err) {
+      // Race: a concurrent registration with the same email or student ID
+      // passed the checks above. The unique indexes are the backstop.
+      // SEC-29: whichever index collided, the response is the same
+      // generic duplicate — the violated constraint name is never
+      // surfaced, so the race path cannot leak which field collided
+      // either (the old code mapped the two indexes to distinct codes).
+      if (err instanceof Error && /duplicate key|unique/i.test(err.message)) {
+        throw new RegistrationError(
+          DUPLICATE_REGISTRATION,
+          409,
+          DUPLICATE_REGISTRATION_MESSAGE,
+        );
+      }
+      throw err;
+    }
+    // Consent is recorded with the request (flag + timestamp when
+    // given, false/null when not). It is read back by document
+    // recovery before any Gemini retry, and by the verification
+    // runner's gate together with GEMINI_ID_VERIFICATION_ENABLED.
+    const consentGiven = input.geminiConsent === true;
+    await db.query(
+      `insert into verification_requests (id, user_id, status, submitted_at, gemini_consent, gemini_consent_at)
+       values ($1, $2, 'pending_review', $3, $4, $5)`,
+      [verificationRequestId, userId, now, consentGiven, consentGiven ? now : null],
+    );
+    await db.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, metadata, created_at)
+       values ($1, 'registration.submitted', $1, 'verification_request', $2::jsonb, $3)`,
+      [
+        userId,
+        JSON.stringify({ verificationRequestId, studentId: input.studentId }),
+        now,
+      ],
+    );
+    return { userId, verificationRequestId, status: "pending_review" as const };
+  });
+}
+
+// ── ID image validation + upload ────────────────────────────────────────────
+
+export type IdImageInput = {
+  bytes: Buffer;
+  mimeType: string;
+};
+
+/** SHA-256 hex of raw image bytes (stored on the id_documents row). */
+export function sha256Bytes(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function detectImageType(bytes: Buffer): "image/jpeg" | "image/png" | "image/webp" | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.toString("ascii", 0, 4) === "RIFF" &&
+    bytes.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+/**
+ * Server-side image validation: magic-byte type sniffing (the declared
+ * `mimeType` is NOT trusted), <= 5 MB each. Returns the detected type +
+ * SHA-256. Throws `RegistrationError` 400 on any violation.
+ */
+export function validateIdImage(image: IdImageInput): {
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+  sha256: string;
+  sizeBytes: number;
+} {
+  if (image.bytes.length === 0) {
+    throw new RegistrationError("ID_CARD_EMPTY", 400, "The ID card image is empty");
+  }
+  if (image.bytes.length > MAX_ID_IMAGE_BYTES) {
+    throw new RegistrationError(
+      "ID_CARD_TOO_LARGE",
+      400,
+      "Each ID card image must be 5 MB or smaller",
+    );
+  }
+  const detected = detectImageType(image.bytes);
+  if (!detected) {
+    throw new RegistrationError(
+      "ID_CARD_INVALID_TYPE",
+      400,
+      "ID card images must be JPEG, PNG or WebP",
+    );
+  }
+  return { mimeType: detected, sha256: sha256Bytes(image.bytes), sizeBytes: image.bytes.length };
+}
+
+/**
+ * Storage port (the storage stream owns the real provider —
+ * `src/lib/storage.server.ts`, `getStorage()` + `StorageAdapter.put`).
+ * This module's narrow `save()` shape keeps the upload code independent of
+ * the adapter's method name; the default wiring below adapts the real one.
+ */
+export type StoragePort = {
+  save: (input: {
+    key: string;
+    bytes: Buffer;
+    mimeType: string;
+  }) => Promise<{ key: string }>;
+  /**
+   * Best-effort delete of a just-uploaded object, used for orphan cleanup
+   * when the `id_documents` insert fails after the upload (see
+   * `uploadIdDocuments`). Optional so test fakes without it still work;
+   * callers must tolerate its absence (the object is then orphaned and
+   * converges on the next upload of the same deterministic key).
+   */
+  delete?: (key: string) => Promise<void>;
+};
+
+function adaptStorage(adapter: import("../storage.server.ts").StorageAdapter): StoragePort {
+  return {
+    save: async (input) => {
+      const saved = await adapter.put(input.key, input.bytes, input.mimeType);
+      return { key: saved.key };
+    },
+    delete: async (key) => {
+      await adapter.delete(key);
+    },
+  };
+}
+
+/**
+ * Load the storage provider (owned by the storage stream). Returns `null`
+ * when the provider is unconfigured — `getStorage()` throws in that case —
+ * so callers fail closed with 503 instead of pretending the images were
+ * stored.
+ */
+export async function loadStorage(): Promise<StoragePort | null> {
+  try {
+    const { getStorage: resolveStorage } = await import("../storage.server.ts");
+    return adaptStorage(resolveStorage());
+  } catch {
+    return null;
+  }
+}
+
+export type UploadIdDocumentsResult = {
+  front: { storageKey: string; sha256: string };
+  back: { storageKey: string; sha256: string };
+};
+
+/**
+ * Validate, store and record both ID images.
+ *
+ * `userId` / `verificationRequestId` MUST come from the just-created
+ * registration (or the verified session) — never from client input. Same
+ * bytes for front and back -> 400 `ID_CARD_SAME_IMAGE`.
+ *
+ * ORDER (Wave 1 fix 4): BOTH objects are uploaded to storage BEFORE the
+ * database transaction opens, and the transaction then only inserts the
+ * two `id_documents` rows. Storage writes inside the transaction could
+ * orphan objects when the transaction rolled back; now a transaction
+ * failure best-effort deletes the just-uploaded keys (logged, never
+ * fatal — a delete failure leaves an orphan under a deterministic key
+ * that the next upload of the same key overwrites). The same cleanup
+ * runs when the second upload itself fails after the first succeeded.
+ * The row write is an UPSERT on `(verification_request_id, side)` (Wave
+ * 1 fix 11), so a retry after a partial insert converges instead of
+ * 500ing on the unique pair.
+ *
+ * @throws {RegistrationError} 400 on invalid/duplicate images, 503
+ *   `STORAGE_NOT_CONFIGURED` when no storage provider is available.
+ */
+export async function uploadIdDocuments(
+  input: {
+    userId: string;
+    verificationRequestId: string;
+    front: IdImageInput;
+    back: IdImageInput;
+  },
+  deps: {
+    storage?: StoragePort | null;
+    db?: (fn: (db: DbPort) => Promise<UploadIdDocumentsResult>) => Promise<UploadIdDocumentsResult>;
+  } = {},
+): Promise<UploadIdDocumentsResult> {
+  const front = validateIdImage(input.front);
+  const back = validateIdImage(input.back);
+  if (front.sha256 === back.sha256) {
+    throw new RegistrationError(
+      ID_CARD_SAME_IMAGE,
+      400,
+      "The front and back images must be different photos",
+    );
+  }
+  const storage = deps.storage !== undefined ? deps.storage : await loadStorage();
+  if (!storage) {
+    throw new RegistrationError(
+      "STORAGE_NOT_CONFIGURED",
+      503,
+      "ID document storage is not configured yet",
+    );
+  }
+  // 1. Upload BOTH objects before any database write.
+  const uploaded: {
+    side: "front" | "back";
+    key: string;
+    checked: { mimeType: "image/jpeg" | "image/png" | "image/webp"; sha256: string; sizeBytes: number };
+  }[] = [];
+  const deleteUploadedBestEffort = async (): Promise<void> => {
+    for (const item of uploaded) {
+      try {
+        await storage.delete?.(item.key);
+      } catch {
+        // Best-effort only: the orphan stays under its deterministic key
+        // and is overwritten by the next upload; never mask the real error.
+      }
+    }
+  };
+  try {
+    for (const [side, checked, image] of [
+      ["front", front, input.front],
+      ["back", back, input.back],
+    ] as const) {
+      const key = `id-documents/${input.userId}/${input.verificationRequestId}/${side}`;
+      const saved = await storage.save({
+        key,
+        bytes: image.bytes,
+        mimeType: checked.mimeType,
+      });
+      uploaded.push({ side, key: saved.key, checked });
+    }
+  } catch (err) {
+    await deleteUploadedBestEffort();
+    throw err;
+  }
+  // 2. Record both rows in ONE transaction (upsert — a retry after a
+  // partial insert converges instead of 500ing).
+  const run = deps.db ?? withTransaction;
+  let stored: UploadIdDocumentsResult;
+  try {
+    stored = await run(async (db) => {
+      const result: UploadIdDocumentsResult = {
+        front: { storageKey: "", sha256: "" },
+        back: { storageKey: "", sha256: "" },
+      };
+      for (const item of uploaded) {
+        const now = new Date().toISOString();
+        await db.query(
+          `insert into id_documents
+             (id, user_id, verification_request_id, side, storage_key, content_type,
+              byte_size, sha256_hex, uploaded_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           on conflict (verification_request_id, side) do update set
+             storage_key = excluded.storage_key,
+             content_type = excluded.content_type,
+             byte_size = excluded.byte_size,
+             sha256_hex = excluded.sha256_hex,
+             uploaded_at = excluded.uploaded_at`,
+          [
+            randomUUID(),
+            input.userId,
+            input.verificationRequestId,
+            item.side,
+            item.key,
+            item.checked.mimeType,
+            item.checked.sizeBytes,
+            item.checked.sha256,
+            now,
+          ],
+        );
+        result[item.side] = { storageKey: item.key, sha256: item.checked.sha256 };
+      }
+      return result;
+    });
+  } catch (err) {
+    await deleteUploadedBestEffort();
+    console.error(
+      "[registration] id_documents insert failed for request",
+      input.verificationRequestId,
+      "— uploaded objects deleted best-effort; registration can be resumed via document recovery",
+    );
+    throw err;
+  }
+  return stored;
+}

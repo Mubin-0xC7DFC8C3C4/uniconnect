@@ -1,39 +1,17 @@
 import { Link } from "@tanstack/react-router";
-import {
-  ArrowUpRight,
-  Bell,
-  BookOpen,
-  Calendar,
-  CalendarDays,
-  CheckCircle2,
-  Database,
-  GraduationCap,
-  LayoutDashboard,
-  LineChart,
-  Megaphone,
-  MessageSquareWarning,
-  RotateCcw,
-  ShieldCheck,
-  Users,
-} from "lucide-react";
-import { useState } from "react";
-import { toast } from "sonner";
-import { Modal } from "@/components/ui/modal";
+import { ArrowUpRight, LayoutDashboard, LogOut, ShieldCheck, UserCheck } from "lucide-react";
+import { signOut } from "@/lib/auth/client";
 import { Button } from "@/components/ui/button";
-import { resetAdminDataToDefaults } from "@/data/demo";
-import { useAppStore } from "@/lib/store";
 
-export type AdminTab =
-  | "overview"
-  | "courses"
-  | "notices"
-  | "students"
-  | "routine"
-  | "results"
-  | "events"
-  | "complaints"
-  | "notifications"
-  | "backup";
+// Admin tabs, 2026-11-28: only Overview and Applications (Review)
+// remain. The nine demo-only CRUD tabs (Courses, Notices, Students,
+// Routines, Results, Events, Complaints, Broadcasts, Data & System)
+// were removed — their edits only ever touched sample data in this
+// browser and could never reach a real registrar record, while their
+// copy ("Register New Student", "updated successfully", "Database
+// restored successfully") claimed real operations. The Review tab and
+// its outbox drain are untouched.
+export type AdminTab = "overview" | "review";
 
 export interface TabItem {
   id: AdminTab;
@@ -45,54 +23,19 @@ export interface TabItem {
 interface AdminHeaderProps {
   currentTab: AdminTab;
   onTabChange: (tab: AdminTab) => void;
-  coursesCount: number;
-  noticesCount: number;
-  studentsCount: number;
-  sessionsCount: number;
-  eventsCount: number;
-  complaintsCount: number;
-  onDataReset: () => void;
+  pendingReviewCount: number;
 }
 
-export function AdminHeader({
-  currentTab,
-  onTabChange,
-  coursesCount,
-  noticesCount,
-  studentsCount,
-  sessionsCount,
-  eventsCount,
-  complaintsCount,
-  onDataReset,
-}: AdminHeaderProps) {
-  const [resetModalOpen, setResetModalOpen] = useState(false);
-  const resetDemo = useAppStore((state) => state.resetDemo);
-
+export function AdminHeader({ currentTab, onTabChange, pendingReviewCount }: AdminHeaderProps) {
   const tabs: TabItem[] = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
-    { id: "courses", label: "Courses", icon: BookOpen, badge: coursesCount },
-    { id: "notices", label: "Notices", icon: Megaphone, badge: noticesCount },
-    { id: "students", label: "Students", icon: Users, badge: studentsCount },
-    { id: "routine", label: "Routines", icon: CalendarDays, badge: sessionsCount },
-    { id: "results", label: "Results", icon: LineChart },
-    { id: "events", label: "Events", icon: Calendar, badge: eventsCount },
     {
-      id: "complaints",
-      label: "Complaints",
-      icon: MessageSquareWarning,
-      badge: complaintsCount > 0 ? complaintsCount : undefined,
+      id: "review",
+      label: "Applications",
+      icon: UserCheck,
+      badge: pendingReviewCount > 0 ? pendingReviewCount : undefined,
     },
-    { id: "notifications", label: "Broadcasts", icon: Bell },
-    { id: "backup", label: "Data & System", icon: Database },
   ];
-
-  function handleResetConfirm() {
-    resetAdminDataToDefaults();
-    resetDemo();
-    onDataReset();
-    setResetModalOpen(false);
-    toast.success("All modules reset to initial factory defaults.");
-  }
 
   return (
     <header className="border-b border-line bg-surface">
@@ -108,39 +51,35 @@ export function AdminHeader({
                 UniConnect Control Center
               </h1>
               <span className="inline-flex items-center rounded-full border border-line bg-sunken px-2 py-0.5 text-[11px] font-medium text-muted">
-                Registrar Console
+                Demo admin
               </span>
             </div>
             <p className="type-xs text-muted">
-              Direct access only · Changes instantly synchronize with student portal
+              Applications are real. Everything else here is sample data in this browser — no
+              admin change here reaches a real registrar record.
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2.5">
-          <div className="hidden items-center gap-2 rounded-full border border-line bg-bg px-3 py-1.5 text-xs text-muted sm:inline-flex">
-            <span className="relative flex size-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex size-2 rounded-full bg-emerald-500"></span>
-            </span>
-            <span>Live Data Sync Active</span>
-          </div>
-
-          <Button
-            variant="secondary"
-            onClick={() => setResetModalOpen(true)}
-            className="h-9 gap-1.5 px-3 text-xs"
-            title="Reset demo data to initial seeds"
-          >
-            <RotateCcw size={14} className="text-muted" />
-            <span className="hidden sm:inline">Reset Defaults</span>
-          </Button>
-
           <Button asChild variant="secondary" className="h-9 gap-1.5 px-3.5 text-xs font-medium">
             <Link to="/dashboard">
               <span>Student Portal</span>
               <ArrowUpRight size={14} className="text-muted" />
             </Link>
+          </Button>
+          {/* Admin log out (2026-11-29): revokes the session server-side
+              (Better Auth sign-out deletes the session row; the session
+              cache is disabled, so the next request already fails) and
+              returns to the dedicated admin sign-in page. */}
+          <Button
+            type="button"
+            variant="secondary"
+            className="h-9 gap-1.5 px-3.5 text-xs font-medium"
+            onClick={() => void signOut("/admin/login")}
+          >
+            <LogOut size={14} className="text-muted" />
+            <span>Log out</span>
           </Button>
         </div>
       </div>
@@ -186,28 +125,6 @@ export function AdminHeader({
           })}
         </nav>
       </div>
-
-      {/* Safety Reset Confirmation Modal */}
-      <Modal
-        open={resetModalOpen}
-        onOpenChange={setResetModalOpen}
-        title="Reset All Admin & Student Data"
-        description="Are you sure you want to reset all courses, notices, routines, results, events, and student profiles to original factory seeds?"
-      >
-        <div className="flex flex-col gap-4">
-          <p className="type-sm text-muted">
-            This will clear custom courses, modified class schedules, announcements, student directory edits, and complaint history stored in this browser.
-          </p>
-          <div className="flex justify-end gap-3 pt-2">
-            <Button variant="secondary" onClick={() => setResetModalOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="danger" onClick={handleResetConfirm}>
-              Confirm Reset
-            </Button>
-          </div>
-        </div>
-      </Modal>
     </header>
   );
 }

@@ -168,11 +168,37 @@ export default defineConfig(({ command, isPreview }) => ({
     ...(command === "build" || isPreview
       ? [
           nitro({
-            preset: "cloudflare_module",
+            // DEPLOYMENT TARGET (2026-11-29, Option 3 — owner decision):
+            // Render Free ($0), single origin. The app (static + server)
+            // runs as one Node process on Render; a thin Cloudflare
+            // Worker reverse-proxies the public workers.dev origin to it
+            // (see proxy/worker.ts + wrangler.jsonc). The Workers preset
+            // (`cloudflare_module`) was replaced 2026-11-28 because
+            // Workers Free cannot run scrypt auth (10 ms CPU budget);
+            // the Vercel preset was replaced 2026-11-29 because the
+            // owner chose the Render + Workers-proxy architecture. Both
+            // old configs are preserved in git history. `npm run deploy`
+            // deploys the PROXY (wrangler), not this app — the app
+            // deploys via Render's Git integration (see render.yaml).
+            preset: "node-server",
             // Auto-registers server/middleware/* (the PWA install page +
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // No maxDuration here: Render Free has no per-request CPU
+            // wall, and the old Vercel `functions.maxDuration: 300`
+            // block is Vercel-only. A registration request can still
+            // run long in the worst case (Gemini 30 s × 3 attempts with
+            // up-to-60 s Retry-After sleeps ≈ 210 s) — Render's HTTP
+            // timeouts, not a function ceiling, are the bound.
+            // NO scheduledTasks / experimental.tasks / tasks here — on
+            // purpose. There is no free cron on Render (cron jobs are
+            // billed compute). The opportunistic outbox drain (GET
+            // /api/health trigger) is the primary mechanism, plus the
+            // admin's manual "Send queued emails". `tasks/outbox-drain.ts`
+            // is kept (unused on Render) for a Workers return.
+            // `vercel.json` (once-daily /api/health cron) is inert on
+            // Render — it only applies if the app ever returns to Vercel.
           }),
         ]
       : []),

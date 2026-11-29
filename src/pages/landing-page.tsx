@@ -248,7 +248,7 @@ export function LandingPage() {
                 Log in
               </Link>
               <Link
-                to="/login"
+                to="/register"
                 className="inline-flex h-10 items-center justify-center bg-fg px-4 type-sm font-medium text-bg r-md transition-ui hover:opacity-90"
               >
                 Sign up
@@ -307,7 +307,7 @@ export function LandingPage() {
                     Log in
                   </Link>
                   <Link
-                    to="/login"
+                    to="/register"
                     className="inline-flex h-10 flex-1 items-center justify-center bg-fg px-4 type-sm font-medium text-bg r-md"
                   >
                     Sign up
@@ -336,7 +336,7 @@ export function LandingPage() {
                 Log in
               </Link>
               <Link
-                to="/login"
+                to="/register"
                 className="inline-flex h-11 items-center justify-center border border-line bg-surface/85 px-6 type-sm font-medium text-fg backdrop-blur-sm r-md transition-ui hover:bg-sunken"
               >
                 Sign up

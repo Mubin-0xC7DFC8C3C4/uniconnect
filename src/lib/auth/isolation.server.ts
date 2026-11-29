@@ -1,4 +1,5 @@
 import { getRequest } from "@tanstack/react-start/server";
+import { env } from "../env.server.ts";
 
 /**
  * Fetch-Metadata sibling isolation — **server-only** (`.server.ts` suffix).
@@ -18,9 +19,26 @@ import { getRequest } from "@tanstack/react-start/server";
  * requests (SSR / server-to-server, which send no `Sec-Fetch-Site`), and
  * top-level GET navigations (how the OAuth callback and normal page loads
  * arrive). Every cross-site / same-site *scripted* request is rejected.
+ * Defence in depth: when `Origin` or `Referer` IS present it must also
+ * match this app's own origin — a request that omits `Sec-Fetch-Site`
+ * but carries a foreign `Origin` is still rejected (only callers that
+ * omit both headers pass that check).
  * Together with `__Host-` cookies and Better Auth's `trustedOrigins`, this
  * closes the sibling-tenant attack surface. Enforced at the `authMiddleware`
  * chokepoint (see `middleware.ts`).
+ *
+ * REVERSE-PROXY ORIGINS (Option 3, 2026-11-29): the app runs behind a
+ * Cloudflare Workers reverse proxy, so the browser talks to the PUBLIC
+ * origin (workers.dev) while the app's own `request.url` names the
+ * UPSTREAM origin (Render) — the Fetch spec forbids a proxy from
+ * overriding the `Host` header, so the two legitimately differ. The
+ * guard therefore accepts an `Origin`/`Referer` that matches EITHER
+ * `request.url`'s origin OR the deployer-configured public origin
+ * (`APP_BASE_URL`, else `BETTER_AUTH_URL`). Both are deployer-controlled
+ * config, never attacker-controlled: an attacker's page cannot make the
+ * browser send an `Origin` naming either of them, and a scripted request
+ * that forges one carries no victim session. A request whose `Origin`
+ * names NEITHER is still rejected.
  */
 export class CrossSiteRequestError extends Error {
   readonly status = 403;
@@ -30,23 +48,110 @@ export class CrossSiteRequestError extends Error {
   }
 }
 
-/** Throw `CrossSiteRequestError` for a scripted cross-site/sibling request. */
-export function assertSameSiteRequest(): void {
-  const request = getRequest();
-  if (!request) return; // no request context (e.g. build) — nothing to guard
-  const h = request.headers;
-  const site = h.get("sec-fetch-site");
+/** Origin of a URL string, or `null` when it does not parse. */
+function originOf(value: string): string | null {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The deployer-configured public origin (`APP_BASE_URL` wins,
+ * `BETTER_AUTH_URL` is the fallback — the same precedence as the
+ * email-outbox link builder), or `null` when neither is set. Exported
+ * for tests (it reads `process.env`, so tests set the vars).
+ */
+export function configuredPublicOrigin(): string | null {
+  return originOf(env("APP_BASE_URL") ?? env("BETTER_AUTH_URL") ?? "");
+}
+
+export interface SameSiteRequestInput {
+  /** The app's own request URL (built from the Host header). */
+  requestUrl: string;
+  method: string;
+  origin?: string | null;
+  referer?: string | null;
+  secFetchSite?: string | null;
+  secFetchMode?: string | null;
+  secFetchDest?: string | null;
+  /** The deployer-configured public origin, or `null` when unset. */
+  configuredOrigin?: string | null;
+}
+
+/**
+ * Pure same-site decision — the whole guard, minus the request-context
+ * lookup, so it is directly unit-testable (see `isolation.test.ts`).
+ * Throws `CrossSiteRequestError` for a scripted cross-site/sibling
+ * request; returns normally for same-origin, non-browser and top-level
+ * GET navigation requests.
+ */
+export function checkSameSiteRequest(input: SameSiteRequestInput): void {
+  const appOrigin = originOf(input.requestUrl);
+  // Own origins: the URL the app itself sees, PLUS the deployer-configured
+  // public origin (reverse-proxy deployments — see the header comment).
+  const ownOrigins = new Set(
+    [appOrigin, input.configuredOrigin ?? null].filter(
+      (o): o is string => o !== null,
+    ),
+  );
+  const isTopLevelGet =
+    input.secFetchMode === "navigate" &&
+    input.method === "GET" &&
+    input.secFetchDest !== "object" &&
+    input.secFetchDest !== "embed";
+
+  // Defence in depth (Wave 1): `Sec-Fetch-Site` is absent on non-browser
+  // requests, so the check below passes anything that omits it — including
+  // a scripted request that DOES send Origin/Referer. When either header
+  // IS present it must match one of this app's own origins. Callers that
+  // omit both headers (tests, server-to-server) are unaffected — only a
+  // present, mismatched header rejects. A present but unparseable header
+  // fails closed; when no own origin can be determined, the checks are
+  // skipped and only the Sec-Fetch-Site check below applies.
+  //
+  // Origin is never sent on a top-level GET navigation, so a mismatched
+  // Origin always rejects. Referer IS sent on navigations, so a top-level
+  // GET navigation keeps its exemption (below) — a user clicking a link
+  // into the app is not a scripted request.
+  const origin = input.origin ?? null;
+  if (origin && ownOrigins.size > 0 && !ownOrigins.has(originOf(origin) ?? "")) {
+    throw new CrossSiteRequestError();
+  }
+  const referer = input.referer ?? null;
+  if (
+    referer &&
+    ownOrigins.size > 0 &&
+    !isTopLevelGet &&
+    !ownOrigins.has(originOf(referer) ?? "")
+  ) {
+    throw new CrossSiteRequestError();
+  }
+
+  const site = input.secFetchSite ?? null;
   // Non-browser client (no header), the app's own origin, or a direct
   // (address-bar/bookmark) load are all fine.
   if (!site || site === "same-origin" || site === "none") return;
   // A top-level GET navigation (e.g. the broker's OAuth callback redirect) is
   // fine even when it's cross-site; scripted requests never set navigate mode.
-  const dest = h.get("sec-fetch-dest");
-  const isTopLevelGet =
-    h.get("sec-fetch-mode") === "navigate" &&
-    request.method === "GET" &&
-    dest !== "object" &&
-    dest !== "embed";
   if (isTopLevelGet) return;
   throw new CrossSiteRequestError();
+}
+
+/** Throw `CrossSiteRequestError` for a scripted cross-site/sibling request. */
+export function assertSameSiteRequest(): void {
+  const request = getRequest();
+  if (!request) return; // no request context (e.g. build) — nothing to guard
+  const h = request.headers;
+  checkSameSiteRequest({
+    requestUrl: request.url,
+    method: request.method,
+    origin: h.get("origin"),
+    referer: h.get("referer"),
+    secFetchSite: h.get("sec-fetch-site"),
+    secFetchMode: h.get("sec-fetch-mode"),
+    secFetchDest: h.get("sec-fetch-dest"),
+    configuredOrigin: configuredPublicOrigin(),
+  });
 }

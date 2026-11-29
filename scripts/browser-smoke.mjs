@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+/* global document -- only inside page.evaluate() callbacks, which run in the
+   browser (Playwright); the rest of this file is Node. */
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { chromium } from "playwright";

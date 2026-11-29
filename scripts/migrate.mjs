@@ -2,15 +2,29 @@
 /**
  * Deploy-time database migrator (node-postgres, `pg`).
  *
- * Runs during `npm run build` — on every Vercel deploy — applying pending files
+ * Runs during `npm run build` (deploy-time), applying pending files
  * in ../migrations to DATABASE_URL. Each file is applied in one transaction and
  * recorded in a `_migrations` table, so it runs once and is safe to re-run.
  *
- * The read is non-recursive, so the opt-in auth schema under migrations/auth/
- * is not applied to an app that never asked for sign-in.
+ * The read is non-recursive, so the dormant source copy under
+ * migrations/auth/ is not applied — the live auth schema is the copy at
+ * migrations/0001_auth.sql (see migrations/0002_registration.sql header).
  *
- * No DATABASE_URL (local / preview builds) -> skip; the PGLite fallback applies
- * the same files at startup instead (see src/lib/db.ts).
+ * No DATABASE_URL (local / preview builds) -> FAIL CLOSED (non-zero
+ * exit) unless the deployer explicitly opts out with `--allow-skip` or
+ * `MIGRATE_SKIP=1`. A silent skip used to let `npm run deploy` succeed
+ * against an empty schema (Wave 1 fix 3): the build-time migration step
+ * is the only thing standing between a deploy and an unmigrated
+ * database, so skipping it must be a deliberate, visible choice, never
+ * the default. NOTE: on Render, DATABASE_URL must be set as a service
+ * env var BEFORE the first build — `npm run build` runs `vite build`
+ * and then this script, and Render exposes env vars to the build.
+ *
+ * TLS: the `sslmode` parameter is stripped from the URL and TLS is set
+ * explicitly (see `pgConnectionOptions` in src/lib/db.ts for why:
+ * `pg` lets the URL override explicit Pool config, and
+ * `sslmode=require` means verify-full in the installed pg version,
+ * which fails against Supabase's pooler certificate chain).
  */
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -20,8 +34,19 @@ import { pendingMigrations } from "./migration-plan.mjs";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
+  const explicitSkip =
+    process.argv.includes("--allow-skip") || process.env.MIGRATE_SKIP === "1";
+  if (!explicitSkip) {
+    console.error(
+      "[migrate] DATABASE_URL is not set — refusing to skip migrations. " +
+        "Set DATABASE_URL as a Render service env var before building, " +
+        "or pass --allow-skip / MIGRATE_SKIP=1 to " +
+        "skip explicitly (local / preview builds only).",
+    );
+    process.exit(1);
+  }
   console.log(
-    "[migrate] DATABASE_URL not set — skipping (the PGLite fallback migrates itself).",
+    "[migrate] DATABASE_URL not set — skipping by explicit opt-out (--allow-skip / MIGRATE_SKIP=1).",
   );
   process.exit(0);
 }
@@ -42,7 +67,18 @@ async function main() {
     return;
   }
 
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  const dbUrl = new URL(databaseUrl);
+  const isLoopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(
+    dbUrl.hostname,
+  );
+  // Strip sslmode (see header): pg lets the URL override explicit Pool
+  // config, and sslmode=require means verify-full here.
+  dbUrl.searchParams.delete("sslmode");
+  const pool = new pg.Pool({
+    connectionString: dbUrl.toString(),
+    max: 1,
+    ...(isLoopback ? {} : { ssl: { rejectUnauthorized: false } }),
+  });
   const client = await pool.connect();
   try {
     await client.query(

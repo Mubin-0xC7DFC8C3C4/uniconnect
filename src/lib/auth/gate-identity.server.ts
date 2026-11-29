@@ -26,8 +26,17 @@ export type GateJwks = { keys: JWK[] };
 
 export type JwksFetch = (url: string) => Promise<GateJwks | null>;
 
+/**
+ * The gate is preview-only: it materialises a session for the workspace
+ * preview viewer, and for nothing else. Outside the workspace preview
+ * (deployed apps, where the deployer sets GROK_PROJECT_ID) it is always
+ * off — a gate token must never be able to mint or link a session against
+ * the production database. Keyed off isWorkspacePreview(), NOT
+ * VITE_AUTH_ENABLED: auth being on in production must not re-enable the
+ * gate there.
+ */
 export function gateIdentityEnabled(): boolean {
-  return env("VITE_AUTH_ENABLED") !== "false";
+  return isWorkspacePreview();
 }
 
 export function gateTokenAudience(): string {
@@ -40,6 +49,9 @@ async function defaultJwksFetch(url: string): Promise<GateJwks | null> {
     const res = await fetch(url, {
       headers: { accept: "application/json" },
       redirect: "manual",
+      // 5 s ceiling: the gate is a local/platform endpoint; a hung fetch
+      // must not stall /get-session (and the request) indefinitely.
+      signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) return null;
     const body = (await res.json()) as GateJwks;
@@ -64,8 +76,14 @@ export function gateKeyResolver(
           k.kty === "OKP" && k.crv === "Ed25519" && (!kid || k.kid === kid),
       );
 
+    // At most ONE fetch per call: a stale/missing cache entry fetches
+    // once, and a fresh cache that lacks the key (kid rotation) refreshes
+    // once — never both. The old shape fetched on a cache miss and then
+    // fetched AGAIN when the key still did not match, doubling gate
+    // round-trips on every rotation/miss.
     let entry = jwksCache.get(url);
-    if (!entry || Date.now() - entry.fetchedAt > JWKS_CACHE_TTL_MS) {
+    const stale = !entry || Date.now() - entry.fetchedAt > JWKS_CACHE_TTL_MS;
+    if (stale) {
       const jwks = await jwksFetch(url);
       if (jwks) {
         entry = { jwks, fetchedAt: Date.now() };
@@ -74,7 +92,7 @@ export function gateKeyResolver(
     }
 
     let key = entry ? findKey(entry.jwks) : undefined;
-    if (!key) {
+    if (!key && !stale) {
       const jwks = await jwksFetch(url);
       if (jwks) {
         entry = { jwks, fetchedAt: Date.now() };

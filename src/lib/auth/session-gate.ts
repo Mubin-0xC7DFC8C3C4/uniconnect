@@ -1,0 +1,84 @@
+/**
+ * Pure route-gate decisions (dependency-free).
+ *
+ * `SessionGate` is what the server resolves for the current visitor (see
+ * `./session.server.ts`); `classifyGate` turns it into the single decision
+ * a route's `beforeLoad` acts on. Pure so the matrix is unit-testable
+ * without a session, a database, or the router.
+ *
+ * Rules:
+ * - dev mode (auth disabled AND no DATABASE_URL): the student/demo pages
+ *   render exactly as before, with the shared dev user — but the admin
+ *   area is NEVER opened on devMode alone. It additionally requires the
+ *   explicit opt-in `VITE_DEV_ADMIN=true` (default off, resolved
+ *   server-side in `./session.server.ts` into `devAdminAllowed`); without
+ *   it a dev-mode admin request redirects to `/login`. A deployment with
+ *   DATABASE_URL unset must not be public: dev mode serves the shared dev
+ *   user with no authentication at all, so it is for local development
+ *   only.
+ * - auth misconfigured (auth disabled BUT a DATABASE_URL is set): deny —
+ *   fail closed, never share one dev user on a real database.
+ * - signed out -> `/login`.
+ * - student routes (`/_app/*`): an admin may look around; a student needs
+ *   profile status `active`. `pending_review` / `rejected` / `suspended`
+ *   -> `/verification` (the page explains the state); signed in but no
+ *   student profile at all (e.g. an OAuth-only account) -> `/register`.
+ * - admin route (`/admin`): needs a verified session AND an `admin_roles`
+ *   row. A signed-in non-admin goes to `/dashboard` (which re-gates them);
+ *   a signed-out visitor goes to `/admin/login` (the dedicated admin
+ *   sign-in page — routes redirect the "login" decision there, never to
+ *   the student `/login`).
+ */
+export type SessionGate = {
+  /** `dev` = auth off + no database (demo); `live` = everything else. */
+  mode: "dev" | "live";
+  /** True only in dev mode — the one case where the gate allows without a session. */
+  devMode: boolean;
+  /**
+   * True only when the deployer explicitly opted the dev-mode admin shell
+   * in with `VITE_DEV_ADMIN=true` (server-resolved, default off). The
+   * admin area requires this AND `devMode`; devMode alone never opens it.
+   */
+  devAdminAllowed?: boolean;
+  signedIn: boolean;
+  userId: string | null;
+  /** `student_profiles.status`, or null when the user has no student profile. */
+  studentStatus: string | null;
+  /** True when the user holds an `admin_roles` row. */
+  isAdmin: boolean;
+  /** True when auth is disabled while a real database is configured. */
+  authMisconfigured?: boolean;
+};
+
+export type GateArea = "student" | "admin";
+
+export type GateDecision =
+  | "allow"
+  | "login"
+  | "verification"
+  | "register"
+  | "dashboard";
+
+export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
+  if (gate.devMode) {
+    // Dev mode alone never opens the admin area: the demo admin shell
+    // would otherwise be reachable by anyone on any deployment running
+    // with auth off and no DATABASE_URL. It additionally requires the
+    // explicit opt-in `VITE_DEV_ADMIN=true` (default off). Without the
+    // flag a dev-mode admin request redirects to /login, like a
+    // signed-out visitor. (Any deployment with DATABASE_URL unset must
+    // not be public — dev mode serves the shared dev user with no
+    // authentication, so it is for local development only.)
+    if (area === "admin") return gate.devAdminAllowed ? "allow" : "login";
+    return "allow";
+  }
+  if (gate.authMisconfigured) return "login";
+  if (!gate.signedIn) return "login";
+  if (area === "admin") {
+    return gate.isAdmin ? "allow" : "dashboard";
+  }
+  if (gate.isAdmin) return "allow";
+  if (gate.studentStatus === "active") return "allow";
+  if (gate.studentStatus === null) return "register";
+  return "verification";
+}

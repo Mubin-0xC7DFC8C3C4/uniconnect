@@ -1,5 +1,32 @@
+// ---------------------------------------------------------------------------
+// DEMO / SEED DATA — NOT REAL STUDENT INFORMATION (Stream C).
+//
+// Everything in this file is sample data for the local dev preview only:
+// five invented students (incl. the seed identity "Tahmid Anwar Mubin"),
+// sample courses, routine, notices, events, transcript rows, notifications
+// and sample complaints, plus the old demo sign-in credentials below.
+//
+// GATING: the LIVE arrays (`courses`, `sessions`, `notices`, `events`,
+// `notifications`, `transcript`, `semesterGpas`, `students`), `defaultProfile`
+// and `seedComplaints` are EMPTY / BLANK unless `isDemoDataEnabled()` is
+// true — see `src/lib/demo-data.ts`. `VITE_DEMO_DATA` defaults to OFF in a
+// production build, so production renders empty states, never seed people.
+// The `INITIAL_*` constants below stay exported: they are the demo dataset
+// definitions (used by the demo admin test + the demo-only reset helper),
+// not live data. Seed records are NEVER written to the database and NEVER
+// returned by any server function — server code must not import this file.
+//
+// DEMO CREDENTIALS: `DEMO_EMAIL` is kept here ONLY as the seed profile's
+// contact value. It is NOT used by any auth flow: no file outside this one
+// imports it for auth (verified 2026-11-27 — `login-page.tsx` uses real
+// Better Auth sign-in). The former `DEMO_PASSWORD` export was deleted
+// 2026-11-28 (Stream D, S-09): it was committed in source, shipped in the
+// client bundle, and verified unused by every auth flow — grep confirms no
+// importer. Do NOT reintroduce a demo password into login/registration.
+// ---------------------------------------------------------------------------
+import { isDemoDataEnabled } from "../lib/demo-data.ts";
+
 export const DEMO_EMAIL = "student@metrouni.edu.bd";
-export const DEMO_PASSWORD = "12345678";
 
 export type Course = {
   id: string;
@@ -608,7 +635,8 @@ export type Complaint = {
   source: "sample" | "you";
 };
 
-export const seedComplaints: Complaint[] = [
+export const seedComplaints: Complaint[] = isDemoDataEnabled()
+  ? [
   {
     id: "sample-1",
     category: "Campus facility",
@@ -629,7 +657,8 @@ export const seedComplaints: Complaint[] = [
     status: "resolved",
     source: "sample",
   },
-];
+]
+  : [];
 
 export type DemoProfile = {
   name: string;
@@ -646,7 +675,29 @@ export type DemoProfile = {
   photoDataUrl: string | null;
 };
 
-export const defaultProfile: DemoProfile = {
+/** Blank profile used when demo data is OFF — no seed identity leaks. */
+export const emptyProfile: DemoProfile = {
+  name: "",
+  email: "",
+  studentId: "",
+  department: "",
+  batch: "",
+  semesterLabel: "",
+  program: "",
+  section: "",
+  phone: "",
+  altEmail: "",
+  bio: "",
+  photoDataUrl: null,
+};
+
+/**
+ * Seed identity. GATED: the sample student below is only used when
+ * `VITE_DEMO_DATA` enables demo data; otherwise `emptyProfile` (blank).
+ * Nothing in the real auth/registration flow reads this profile.
+ */
+export const defaultProfile: DemoProfile = isDemoDataEnabled()
+  ? {
   name: "Tahmid Anwar Mubin",
   email: DEMO_EMAIL,
   studentId: "232-115-310",
@@ -656,10 +707,11 @@ export const defaultProfile: DemoProfile = {
   program: "B.Sc. in Computer Science & Engineering",
   section: "A",
   phone: "+880 1712-345678",
-  altEmail: "mubin.personal@gmail.com",
+  altEmail: "student-01@example.invalid",
   bio: "Undergraduate student majoring in Computer Science & Engineering at Metropolitan University with interests in Machine Learning, Data Science, and full-stack software systems.",
   photoDataUrl: null,
-};
+}
+  : emptyProfile;
 
 export type StudentRecord = DemoProfile & {
   id: string;
@@ -681,7 +733,7 @@ export const INITIAL_STUDENTS: StudentRecord[] = [
     program: "B.Sc. in Computer Science & Engineering",
     section: "A",
     phone: "+880 1712-345678",
-    altEmail: "mubin.personal@gmail.com",
+    altEmail: "student-01@example.invalid",
     bio: "Undergraduate student majoring in Computer Science & Engineering at Metropolitan University with interests in Machine Learning, Data Science, and full-stack software systems.",
     photoDataUrl: null,
     cgpa: 3.35,
@@ -700,7 +752,7 @@ export const INITIAL_STUDENTS: StudentRecord[] = [
     program: "B.Sc. in Computer Science & Engineering",
     section: "A",
     phone: "+880 1819-234567",
-    altEmail: "nusrat.j@gmail.com",
+    altEmail: "student-02@example.invalid",
     bio: "Dean's list scholar interested in machine learning and distributed systems.",
     photoDataUrl: null,
     cgpa: 3.82,
@@ -719,7 +771,7 @@ export const INITIAL_STUDENTS: StudentRecord[] = [
     program: "B.Sc. in Computer Science & Engineering",
     section: "A",
     phone: "+880 1911-987654",
-    altEmail: "farhan.t@gmail.com",
+    altEmail: "student-03@example.invalid",
     bio: "Web and systems developer actively participating in programming contests.",
     photoDataUrl: null,
     cgpa: 3.45,
@@ -738,7 +790,7 @@ export const INITIAL_STUDENTS: StudentRecord[] = [
     program: "B.Sc. in Computer Science & Engineering",
     section: "A",
     phone: "+880 1612-876543",
-    altEmail: "sadia.afrin@gmail.com",
+    altEmail: "student-04@example.invalid",
     bio: "Senior year student preparing final year capstone project on AI safety.",
     photoDataUrl: null,
     cgpa: 3.91,
@@ -757,7 +809,7 @@ export const INITIAL_STUDENTS: StudentRecord[] = [
     program: "B.Sc. in Computer Science & Engineering",
     section: "B",
     phone: "+880 1515-432109",
-    altEmail: "tanvir.hasan@gmail.com",
+    altEmail: "student-05@example.invalid",
     bio: "Undergraduate student passionate about competitive programming.",
     photoDataUrl: null,
     cgpa: 3.15,
@@ -784,6 +836,11 @@ export const ADMIN_STORAGE_KEYS = {
 } as const;
 
 function loadStoredArray<T>(key: string, initial: T[]): T[] {
+  // GATED (Stream C): when demo data is off, live collections are EMPTY —
+  // no seed records, and no seed-derived rows persisted in localStorage
+  // from an earlier dev session are re-surfaced either. Pages render their
+  // empty state until real API data exists.
+  if (!isDemoDataEnabled()) return [];
   if (typeof window === "undefined") return [...initial];
   try {
     const raw = localStorage.getItem(key);
