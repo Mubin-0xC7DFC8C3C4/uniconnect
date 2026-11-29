@@ -575,13 +575,22 @@ export class SupabaseStorageAdapter implements StorageAdapter {
     if (typeof data.signedURL !== "string" || !data.signedURL) {
       throw new Error("Supabase signed URL response did not contain a signedURL");
     }
-    // The returned signedURL is a path ("/storage/v1/object/sign/...?token=...");
-    // — the signed URL itself needs NO headers to use. Prepend the project
-    // URL to make it a full URL; tolerate an already-absolute value.
+    // The raw sign endpoint returns signedURL as a path WITHOUT the
+    // /storage/v1 prefix ("/object/sign/<bucket>/<path>?token=...") —
+    // the SDKs prepend their storage base URL (project URL +
+    // /storage/v1). Prepending only the project URL produced a URL
+    // missing /storage/v1, which Supabase rejects with
+    // {"error":"requested path is invalid"} — so every signed ID-photo
+    // link was broken for every viewer. Prepend this.baseUrl (project
+    // URL + /storage/v1); tolerate a signedURL that already carries
+    // the prefix (or is absolute).
     if (/^https?:\/\//i.test(data.signedURL)) {
       return data.signedURL;
     }
-    return `${this.config.url}${data.signedURL}`;
+    if (data.signedURL.startsWith("/storage/v1/")) {
+      return `${this.config.url}${data.signedURL}`;
+    }
+    return `${this.baseUrl}${data.signedURL}`;
   }
 
   async delete(key: string): Promise<void> {

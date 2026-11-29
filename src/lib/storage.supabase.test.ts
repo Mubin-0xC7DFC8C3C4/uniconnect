@@ -127,7 +127,12 @@ describe("SupabaseStorageAdapter — auth header pin", () => {
       () =>
         new Response(
           JSON.stringify({
-            signedURL: `/storage/v1/object/sign/${BUCKET}/${KEY}?token=test-token-123`,
+            // The raw sign endpoint returns the path WITHOUT the
+            // /storage/v1 prefix — the adapter must add it (see the
+            // getSignedUrl fix: prepending only the project URL
+            // produced a URL Supabase rejects as "requested path is
+            // invalid").
+            signedURL: `/object/sign/${BUCKET}/${KEY}?token=test-token-123`,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         ),
@@ -138,6 +143,26 @@ describe("SupabaseStorageAdapter — auth header pin", () => {
         assert.equal(seen.length, 1);
         assert.equal(seen[0].init.method, "POST");
         assertApikeyOnly(seen[0].headers);
+      },
+    );
+  });
+
+  it("getSignedUrl tolerates a signedURL that already carries the /storage/v1 prefix", async () => {
+    await withStubbedFetch(
+      () =>
+        new Response(
+          JSON.stringify({
+            signedURL: `/storage/v1/object/sign/${BUCKET}/${KEY}?token=test-token-123`,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      async () => {
+        const url = await adapter().getSignedUrl(KEY);
+        assert.equal(
+          url,
+          `${SUPABASE_URL}/storage/v1/object/sign/${BUCKET}/${KEY}?token=test-token-123`,
+        );
+        assert.doesNotMatch(url, /storage\/v1\/storage\/v1/);
       },
     );
   });
@@ -253,7 +278,8 @@ describe("SupabaseStorageAdapter — behaviour", () => {
         assert.match(url, /\/object\/sign\//);
         return new Response(
           JSON.stringify({
-            signedURL: `/storage/v1/object/sign/${BUCKET}/${KEY}?token=test-token-123`,
+            // Real API shape: the path has NO /storage/v1 prefix.
+            signedURL: `/object/sign/${BUCKET}/${KEY}?token=test-token-123`,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
