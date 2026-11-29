@@ -129,15 +129,13 @@ export type RegisterFnResult =
     });
 
 /**
- * Submit Step 1 + Step 2 as ONE multipart FormData (fields + both ID
- * images). Creates the account, stores both images, runs the Gemini
- * verification attempt, then issues the status token — in that order.
- * If the token issue fails, the registration still succeeds with
- * `statusToken: null` (session fallback). If Gemini cannot run, the
- * registration still succeeds with `status: "pending_review"` and
- * `verification.outcome: "unavailable"` — the admin queue owns the
- * request and document recovery can retry verification later. A Gemini
- * outage never fails a completed registration and never auto-verifies.
+ * Submit the registration as ONE multipart FormData (all fields + both
+ * ID images). The ordering-sensitive core lives in
+ * `./submit-registration.server.ts` (`processRegistrationSubmission`) —
+ * images are validated before the account is created, and the signup
+ * OTP is issued only after both images are stored, so a genuine
+ * image-validation failure creates no account and sends no OTP. See
+ * that module for the full order + testability note.
  */
 export const submitRegistration = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseRegistrationFormData(data))
@@ -173,133 +171,20 @@ export const submitRegistration = createServerFn({ method: "POST" })
       if (err instanceof rateLimit.RateLimitError) return toFailure(err);
       throw err;
     }
-    const { registerStudent, uploadIdDocuments } = await import("./register.server");
-    const { issueVerificationStatusToken } = await import(
-      "./verification-status.server"
-    );
     const frontBytes = Buffer.from(await data.front.arrayBuffer());
     const backBytes = Buffer.from(await data.back.arrayBuffer());
-    let registered: { userId: string; verificationRequestId: string };
-    try {
-      registered = await registerStudent(data.fields);
-    } catch (err) {
-      return toFailure(err);
-    }
-    // Signup email OTP (G1): issue best-effort right after the account
-    // exists, so the applicant can verify from /verification. Email
-    // down / unconfigured must NEVER fail a registration — log
-    // server-side and continue; the applicant stays unverified and can
-    // request a code later, which then fails honestly with 503.
-    try {
-      const { issueSignupOtp } = await import("./signup-otp.server");
-      await issueSignupOtp(
-        {
-          userId: registered.userId,
-          email: data.fields.personalEmail,
-        },
-        { ip },
-      );
-    } catch (err) {
-      console.error(
-        "[registration] signup OTP could not be issued for user",
-        registered.userId,
-        err,
-      );
-    }
-    let uploaded: {
-      front: { storageKey: string; sha256: string };
-      back: { storageKey: string; sha256: string };
-    };
-    try {
-      uploaded = await uploadIdDocuments({
-        userId: registered.userId,
-        verificationRequestId: registered.verificationRequestId,
-        front: { bytes: frontBytes, mimeType: data.front.type },
-        back: { bytes: backBytes, mimeType: data.back.type },
-      });
-    } catch (err) {
-      const failure = toFailure(err);
-      return {
-        ...failure,
-        partialRegistration: {
-          userId: registered.userId,
-          verificationRequestId: registered.verificationRequestId,
-        },
-      };
-    }
-    let statusToken: string | null = null;
-    // Gemini verification attempt, AFTER the documents are stored —
-    // the same fail-closed attempt recovery and resubmission run (one
-    // policy, one runner). Synchronous by design: the applicant waits
-    // for the verdict and the response carries it, exactly as the
-    // recovery/resubmit handlers do. A failure here is reported as
-    // `verification.outcome: "unavailable"`; the request stays
-    // `pending_review` and is retryable via document recovery.
-    // The decision layer normalises the identity (student ID / name)
-    // itself — see `decideVerification` — so the raw fields are passed.
-    // GATE (2026-11-29, owner decision): Gemini runs ONLY when the
-    // GEMINI_ID_VERIFICATION_ENABLED flag is on AND the student
-    // consented (`data.fields.geminiConsent`). Otherwise the runner is
-    // `null` and the attempt reports `not_attempted` — the request
-    // stays `pending_review` for MANUAL university review and no image
-    // is sent to Gemini. Consent is necessary but NOT sufficient.
-    const { attemptVerification, resolveVerificationRunner, runVerificationWithImages } = await import(
-      "./verification-runner.server"
+    const { processRegistrationSubmission } = await import(
+      "./submit-registration.server.ts"
     );
-    const verification = await attemptVerification(
+    return processRegistrationSubmission(
       {
-        verificationRequestId: registered.verificationRequestId,
-        userId: registered.userId,
-        registration: {
-          fullName: data.fields.fullName.trim(),
-          studentId: data.fields.studentId,
-          department: data.fields.department,
-          batch: data.fields.batch,
-        },
+        fields: data.fields,
         front: { bytes: frontBytes, mimeType: data.front.type },
         back: { bytes: backBytes, mimeType: data.back.type },
-        frontSha256: uploaded.front.sha256,
-        backSha256: uploaded.back.sha256,
+        ip,
       },
-      resolveVerificationRunner(data.fields.geminiConsent === "true", runVerificationWithImages),
+      {},
     );
-    const status =
-      verification.outcome === "decided" ? verification.requestStatus : "pending_review";
-    try {
-      statusToken = await issueVerificationStatusToken(
-        registered.verificationRequestId,
-      );
-    } catch (err) {
-      // Token unavailable (e.g. migration 0004 not applied yet): do not
-      // fail a completed registration — log server-side, return null, and
-      // let the status page fall back to the signed-in session lookup.
-      console.error(
-        "[registration] status token could not be issued for request",
-        registered.verificationRequestId,
-        err,
-      );
-    }
-    return {
-      ok: true,
-      userId: registered.userId,
-      verificationRequestId: registered.verificationRequestId,
-      status,
-      verification,
-      statusToken,
-      statusTokenUnavailable: statusToken === null,
-      documents: [
-        {
-          side: "front" as const,
-          byteSize: frontBytes.length,
-          sha256Hex: uploaded.front.sha256,
-        },
-        {
-          side: "back" as const,
-          byteSize: backBytes.length,
-          sha256Hex: uploaded.back.sha256,
-        },
-      ],
-    };
   });
 
 export type VerificationStatusFnResult =

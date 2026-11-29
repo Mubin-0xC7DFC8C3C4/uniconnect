@@ -749,17 +749,28 @@ describe("signup-otp.functions.ts wiring pins", () => {
 
 describe("registration.functions.ts — registration-issued OTP passes the client IP", () => {
   it("submitRegistration resolves the IP once and passes it to issueSignupOtp (per-IP bucket applies on the registration path too)", () => {
-    const src = readFileSync(
+    // The handler resolves the IP once (rate limit) and hands it to the
+    // submission core; the core (submit-registration.server.ts) passes
+    // it through to issueSignupOtp. The OTP call moved with the core in
+    // the 2026-11-29 registration-flow fix, so the assertion spans both
+    // files — the chain (resolve once -> pass to core -> pass to OTP)
+    // is what the per-IP bucket depends on.
+    const fnSrc = readFileSync(
       new URL("./registration.functions.ts", import.meta.url),
       "utf8",
     );
-    const start = src.indexOf("export const submitRegistration");
+    const start = fnSrc.indexOf("export const submitRegistration");
     assert.ok(start >= 0, "submitRegistration handler not found");
-    const block = src.slice(start, src.indexOf("export const getVerificationStatusByToken"));
+    const block = fnSrc.slice(start, fnSrc.indexOf("export const getVerificationStatusByToken"));
     // The IP is resolved before the registration limiter and reused for
     // the OTP issue — it must NOT be re-resolved (or dropped) between them.
     assert.match(block, /const ip = \(await rateLimit\.getClientIp\(\)\) \?\? "unknown"/);
     assert.match(block, /checkRateLimit\(\s*`registration:ip:\$\{ip\}`/);
-    assert.match(block, /await issueSignupOtp\(\s*\{[^}]*userId: registered\.userId,[^}]*\},\s*\{ ip \},?\s*\)/s);
+    assert.match(block, /processRegistrationSubmission\(\s*\{[\s\S]*?ip,\s*\}/s);
+    const coreSrc = readFileSync(
+      new URL("./submit-registration.server.ts", import.meta.url),
+      "utf8",
+    );
+    assert.match(coreSrc, /await issueSignupOtp\(\s*\{[^}]*userId: registered\.userId,[^}]*\},\s*\{ ip: input\.ip \},?\s*\)/s);
   });
 });

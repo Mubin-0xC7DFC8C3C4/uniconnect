@@ -1,4 +1,4 @@
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link } from "@tanstack/react-router";
 import { CheckCircle2, Clock, RefreshCw, XCircle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -7,11 +7,7 @@ import {
   STATUS_TOKEN_STORAGE_KEY,
   fetchMyVerificationStatus,
   fetchVerificationStatusByToken,
-  resendSignupOtpBySession,
-  resendSignupOtpByToken,
   toVerificationState,
-  verifySignupOtpBySession,
-  verifySignupOtpByToken,
   type VerificationState,
   type VerificationStatusResponse,
 } from "@/lib/registration-api";
@@ -20,8 +16,6 @@ import {
   getRecoveryStateByToken as getRecoveryStateByTokenFn,
   recoverDocumentsByToken as recoverDocumentsByTokenFn,
   recoverMyDocuments as recoverMyDocumentsFn,
-  retryMyVerification as retryMyVerificationFn,
-  retryVerificationByToken as retryVerificationByTokenFn,
   type RecoveryStateResult,
 } from "@/lib/registration/document-recovery.functions";
 import {
@@ -36,7 +30,6 @@ import { formatElapsed, useElapsedSeconds } from "@/lib/use-elapsed";
 import { Button } from "@/components/ui/button";
 import { Field, TextInput } from "@/components/ui/field";
 import { FileUpload } from "@/components/ui/file-upload";
-import { OtpInput } from "@/components/ui/otp-input";
 
 /**
  * Verification tracker.
@@ -53,25 +46,36 @@ import { OtpInput } from "@/components/ui/otp-input";
  * already consumed delivering a terminal decision), the page falls
  * back to the signed-in session lookup — sign in to check the status.
  *
- * Polls every 5s while pending. Shows the elapsed time since submission,
- * reassurance once the expected 15–30s window passes, and terminal states
- * only when the backend confirms them: approved -> link to /login;
- * rejected -> reason + resubmit to /register; suspended -> the account
- * state, with a contact-admin note. An unknown/expired token (backend 404)
- * gets a recovery path, not a blank screen. Nothing here claims success
- * before the backend does.
+ * Polls every 5s while pending. Shows the elapsed time since submission
+ * and terminal states only when the backend confirms them: approved ->
+ * link to /login; rejected -> reason + resubmit to /register; suspended ->
+ * the account state, with a contact-admin note. An unknown/expired token
+ * (backend 404) gets a recovery path, not a blank screen. Nothing here
+ * claims success before the backend does.
+ *
+ * VERIFICATION IN PROGRESS (2026-11-29 registration-flow fix): this page
+ * shows the application's real backend state and nothing else. It does
+ * NOT show an OTP input (email verification lives on the separate
+ * /verify-email page), it does NOT show a sign-up success message before
+ * OTP verification, and it does NOT ask the student to upload ID photos
+ * again. The ID check is MANUAL university review — no automated check
+ * of the card's contents (name, student ID, university, clarity,
+ * authenticity) runs, because Gemini is disabled by owner decision — so
+ * the copy here says the photos are awaiting manual review and never
+ * promises a 15–30 second automated check.
  *
  * DOCUMENT RECOVERY (Stream A): when the backend reports the application
- * is missing its ID photos (the registration upload failed halfway) or a
- * verification attempt failed retryably, this page also loads the recovery
- * state (same status token or signed-in session — never the application id
- * alone) and offers the fix in place: re-upload front/back, or retry the
- * verification when the photos are already there. A recovery read failure
- * never hides the status card — the panel simply stays hidden.
+ * is missing its ID photos (the registration upload failed halfway), this
+ * page offers the fix in place: re-upload front/back. That is the ONLY
+ * case where an upload appears here — a storage failure that left the
+ * account with no photos at all. When the photos ARE saved, no upload
+ * and no "try verification again" is offered: there is no automated
+ * check to retry (Gemini disabled) and the application is with an admin.
+ * A recovery read failure never hides the status card — the panel simply
+ * stays hidden.
  */
 
 const POLL_INTERVAL_MS = 5000;
-const EXPECTED_WINDOW_SECONDS = 30;
 
 type LoadState =
   | { kind: "no-token" }
@@ -85,7 +89,6 @@ type LoadState =
     };
 
 export function VerificationPage({ applicationId }: { applicationId?: string }) {
-  const navigate = useNavigate();
   const [storedId, setStoredId] = useState<string | null>(null);
   const [statusToken, setStatusToken] = useState<string | null>(null);
   // True once the stored token has been read: the first status load must
@@ -247,7 +250,6 @@ export function VerificationPage({ applicationId }: { applicationId?: string }) 
   const elapsedSeconds = useElapsedSeconds(
     Number.isNaN(submittedAtMs ?? NaN) ? null : submittedAtMs,
   );
-  const overtime = elapsedSeconds > EXPECTED_WINDOW_SECONDS;
 
   return (
     <div className="flex min-h-dvh flex-col bg-bg text-fg">
@@ -381,17 +383,8 @@ export function VerificationPage({ applicationId }: { applicationId?: string }) 
             title="Verification in progress"
             body={
               submittedAtMs !== null && !Number.isNaN(submittedAtMs)
-                ? `Submitted ${formatElapsed(elapsedSeconds)} ago. We are checking your student ID card — this usually takes 15–30 seconds.`
-                : "We are checking your student ID card — this usually takes 15–30 seconds."
-            }
-            footer={
-              overtime ? (
-                <p className="type-sm text-muted">
-                  Taking longer than usual — your application is still being reviewed. There is
-                  nothing you need to do; this page keeps checking automatically. If it is still
-                  pending after a few minutes, you can come back later — your application is saved.
-                </p>
-              ) : null
+                ? `Submitted ${formatElapsed(elapsedSeconds)} ago. Your ID photos are saved and are awaiting manual review by the university. We will update this page when a decision is made.`
+                : "Your ID photos are saved and are awaiting manual review by the university. We will update this page when a decision is made."
             }
             actions={
               <Button
@@ -406,7 +399,12 @@ export function VerificationPage({ applicationId }: { applicationId?: string }) 
           />
         )}
 
-        {loadState.kind === "ready" && recovery ? (
+        {/* Document recovery — ONLY when the photos are genuinely missing
+            (PENDING_DOCUMENTS, a storage failure at registration). When
+            the photos ARE saved, no upload and no retry is offered here:
+            the application is awaiting manual review and there is no
+            automated check to re-run. */}
+        {loadState.kind === "ready" && recovery && recovery.state === "PENDING_DOCUMENTS" ? (
           <RecoverySection
             recovery={recovery}
             statusToken={statusToken}
@@ -414,16 +412,24 @@ export function VerificationPage({ applicationId }: { applicationId?: string }) 
           />
         ) : null}
 
-        {/* G1 — email verification. Shown only while the status response
-            says the email is unverified; a verified email gets no card.
-            On success the student leaves for the standalone
-            /verification-success page (a clear success message + a link
-            back to Login), instead of an inline notice on this page. */}
+        {/* Email verification lives on its own page (/verify-email) — this
+            page never shows an OTP input. Shown only while the status
+            response says the email is unverified. */}
         {loadState.kind === "ready" && !loadState.response.emailVerified ? (
-          <EmailVerificationSection
-            statusToken={statusToken}
-            onVerified={() => void navigate({ to: "/verification-success" })}
-          />
+          <div className="mt-4 border border-line bg-surface p-6 r-md">
+            <h2 className="type-lg font-semibold text-fg">Verify your email</h2>
+            <p className="mt-2 type-sm leading-relaxed text-muted">
+              We sent a 6-digit code to your email when you registered. Enter
+              it on the verification page to verify your email — until then,
+              your application waits for a manual review even if your ID card
+              matches.
+            </p>
+            <div className="mt-5 flex flex-col gap-3">
+              <Button asChild className="w-full">
+                <Link to="/verify-email">Enter verification code</Link>
+              </Button>
+            </div>
+          </div>
         ) : null}
 
         {/* Signed-in students can view their own uploaded ID photos.
@@ -710,18 +716,17 @@ function MyIdImagesSection({
 }
 
 /**
- * Document recovery panel (Stream A). Shown only when the backend says
- * the application can actually be fixed from here: photos missing
- * (`PENDING_DOCUMENTS`), a retryable verification failure
- * (`FAILED_RETRYABLE`), a verification that never started
- * (`PENDING_REVIEW` + `verificationNeverRan`), or a retry currently
- * running (`PROCESSING`). Approved / rejected / already-in-review
- * applications get no panel — rejected applicants use the resubmit flow
- * above, and in-review applications are with an admin.
+ * Document recovery panel (Stream A) — PENDING_DOCUMENTS only.
  *
- * The upload re-uses the same account and application — it never creates
- * a second registration. A verification retry re-reads the stored photos
- * server-side; no photo bytes come from this form for a retry.
+ * Shown only when the backend says the application is missing its ID
+ * photos (the registration upload failed halfway). The upload re-uses
+ * the same account and application — it never creates a second
+ * registration. This is the ONLY upload on this page, and the only
+ * reason it exists: a storage failure left the account with no photos
+ * at all. When the photos ARE saved, this panel does not render (the
+ * parent gates it to PENDING_DOCUMENTS): the application is awaiting
+ * manual review, and there is no automated check to retry and no
+ * reason to upload the photos again.
  */
 function RecoverySection({
   recovery,
@@ -736,14 +741,9 @@ function RecoverySection({
   const [idBack, setIdBack] = useState<File | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
-  const [retrying, setRetrying] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  if (
-    !recovery.canUploadDocuments &&
-    !recovery.canRetryVerification &&
-    recovery.state !== "PROCESSING"
-  ) {
+  if (recovery.state !== "PENDING_DOCUMENTS" || !recovery.canUploadDocuments) {
     return null;
   }
 
@@ -794,15 +794,7 @@ function RecoverySection({
       }
       setIdFront(null);
       setIdBack(null);
-      if (result.verification?.outcome === "unavailable") {
-        setNotice(
-          "Your photos are saved, but verification could not run just now. Use “Try verification again” below when you are ready.",
-        );
-      } else if (result.verification?.decision?.decision === "AUTO_VERIFY") {
-        setNotice("Your ID has been verified — you can now sign in.");
-      } else {
-        setNotice("Your photos are saved and your application is back under review.");
-      }
+      setNotice("Your photos are saved and your application is back under review.");
       onRecovered();
     } catch {
       setErrors({ form: "Could not reach the server. Check your connection and try again." });
@@ -811,289 +803,55 @@ function RecoverySection({
     }
   }
 
-  async function onRetryVerification() {
-    setRetrying(true);
-    setNotice(null);
-    setErrors({});
-    try {
-      const result = statusToken
-        ? await retryVerificationByTokenFn({ data: { token: statusToken } })
-        : await retryMyVerificationFn();
-      if (!result.ok) {
-        setErrors({ form: messageForFailure(result.code, "Verification retry failed. Please try again.") });
-        return;
-      }
-      if (result.verification?.decision?.decision === "AUTO_VERIFY") {
-        setNotice("Your ID has been verified — you can now sign in.");
-      } else {
-        setNotice("Verification ran again — your application is back under review.");
-      }
-      onRecovered();
-    } catch {
-      setErrors({ form: "Could not reach the server. Check your connection and try again." });
-    } finally {
-      setRetrying(false);
-    }
-  }
-
   return (
     <div className="mt-4 border border-line bg-surface p-6 r-md">
-      {recovery.state === "PROCESSING" ? (
-        <>
-          <h2 className="type-lg font-semibold text-fg">Verification is running</h2>
-          <p className="mt-2 type-sm leading-relaxed text-muted">
-            We are checking your student ID card again. This page keeps checking
-            automatically — there is nothing you need to do right now.
-          </p>
-        </>
-      ) : recovery.state === "PENDING_DOCUMENTS" ? (
-        <>
-          <h2 className="type-lg font-semibold text-fg">Your ID photos didn&apos;t finish uploading</h2>
-          <p className="mt-2 type-sm leading-relaxed text-muted">
-            Your account was created, but{" "}
-            {missingSides.length === 2
-              ? "both photos of your ID card are still missing"
-              : `the ${missingSides[0]} of your ID card is still missing`}
-            . Upload them below to continue — you don&apos;t need to register again.
-          </p>
-        </>
-      ) : recovery.state === "FAILED_RETRYABLE" ? (
-        <>
-          <h2 className="type-lg font-semibold text-fg">Verification couldn&apos;t be completed</h2>
-          <p className="mt-2 type-sm leading-relaxed text-muted">
-            The check on your ID card failed and can be tried again. Upload clear
-            photos of both sides below, or — if your photos are already there —
-            just try the verification again.
-          </p>
-        </>
-      ) : (
-        <>
-          <h2 className="type-lg font-semibold text-fg">Verification couldn&apos;t start</h2>
-          <p className="mt-2 type-sm leading-relaxed text-muted">
-            Your photos are saved, but the check on them never ran. Try the
-            verification again below.
-          </p>
-        </>
-      )}
-
-      {notice ? (
-        <p role="status" className="mt-4 type-sm text-fg">
-          {notice}
-        </p>
-      ) : null}
-
-      {recovery.canUploadDocuments ? (
-        <form onSubmit={onUploadSubmit} noValidate className="mt-4 flex flex-col gap-4">
-          <FileUpload
-            label="ID Card — Front"
-            htmlFor="recovery-idFront"
-            hint="A clear photo of the front of your student ID card (image, under 5 MB)."
-            error={errors.idFront}
-            file={idFront}
-            onChange={(file, error) => {
-              setIdFront(file);
-              setErrors((current) => ({ ...current, idFront: error ?? "" }));
-            }}
-          />
-          <FileUpload
-            label="ID Card — Back"
-            htmlFor="recovery-idBack"
-            hint="A clear photo of the back of your student ID card (image, under 5 MB)."
-            error={errors.idBack}
-            file={idBack}
-            onChange={(file, error) => {
-              setIdBack(file);
-              setErrors((current) => ({ ...current, idBack: error ?? "" }));
-            }}
-          />
-          {errors.form ? (
-            <p role="alert" className="type-sm text-danger">
-              {errors.form}
-            </p>
-          ) : null}
-          <Button type="submit" className="w-full" disabled={submitting}>
-            {submitting ? "Uploading…" : "Upload ID photos and retry verification"}
-          </Button>
-        </form>
-      ) : null}
-
-      {recovery.canRetryVerification && !recovery.canUploadDocuments ? (
-        <div className="mt-4 flex flex-col gap-3">
-          {errors.form ? (
-            <p role="alert" className="type-sm text-danger">
-              {errors.form}
-            </p>
-          ) : null}
-          <Button className="w-full" disabled={retrying} onClick={onRetryVerification}>
-            {retrying ? "Retrying verification…" : "Try verification again"}
-          </Button>
-        </div>
-      ) : null}
-
-      {recovery.canRetryVerification && recovery.canUploadDocuments ? (
-        <div className="mt-4 flex flex-col gap-3">
-          <Button
-            variant="secondary"
-            className="w-full"
-            disabled={retrying}
-            onClick={onRetryVerification}
-          >
-            {retrying ? "Retrying verification…" : "Try verification again with the saved photos"}
-          </Button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/**
- * Email verification card (G1). Shown only while the status response
- * says the email is unverified. A 6-digit code was sent when the
- * applicant registered; entering it here marks the email verified.
- * Uses the ByToken wrappers when the visitor arrived with a status
- * token and the BySession wrappers when signed in — the same split as
- * the recovery section above. Until the email is verified, automated
- * activation is blocked server-side (the application waits for a human
- * admin instead), so verifying here is what lets a matching ID check
- * complete automatically.
- */
-function EmailVerificationSection({
-  statusToken,
-  onVerified,
-}: {
-  statusToken: string | null;
-  onVerified: () => void;
-}) {
-  const [code, setCode] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [resending, setResending] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // Seconds left on the 60 s resend cooldown (server-enforced; this is
-  // display only — a resend inside the window still gets a 429).
-  const [cooldownLeft, setCooldownLeft] = useState(0);
-
-  useEffect(() => {
-    if (cooldownLeft <= 0) return;
-    const timer = window.setInterval(
-      () => setCooldownLeft((left) => Math.max(0, left - 1)),
-      1000,
-    );
-    return () => window.clearInterval(timer);
-  }, [cooldownLeft]);
-
-  function messageForFailure(err: unknown, fallback: string): string {
-    if (err instanceof ApiError) {
-      if (err.code === "OTP_INVALID_OR_EXPIRED") {
-        return "That code is incorrect or has expired. Check the latest code we sent and try again.";
-      }
-      if (err.code === "OTP_ATTEMPTS_EXCEEDED") {
-        return "Too many incorrect attempts — request a new code below.";
-      }
-      if (err.code === "OTP_COOLDOWN" || err.code === "RATE_LIMITED") {
-        return "A code was just sent — please wait a minute before requesting another.";
-      }
-      if (err.code === "EMAIL_NOT_CONFIGURED" || err.code === "EMAIL_SEND_FAILED") {
-        return "The verification code could not be sent right now. Please try again in a little while.";
-      }
-      if (err.code === "VERIFICATION_NOT_FOUND") {
-        return "This application could not be found. Refresh the page to check its current status.";
-      }
-      return err.message;
-    }
-    return fallback;
-  }
-
-  async function onVerify(event: React.FormEvent) {
-    event.preventDefault();
-    if (code.length !== 6 || submitting) return;
-    setSubmitting(true);
-    setNotice(null);
-    setError(null);
-    try {
-      if (statusToken) {
-        await verifySignupOtpByToken({ token: statusToken, code });
-      } else {
-        await verifySignupOtpBySession(code);
-      }
-      setNotice("Your email is verified.");
-      setCode("");
-      onVerified();
-    } catch (err) {
-      setError(messageForFailure(err, "Could not verify that code. Please try again."));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function onResend() {
-    if (resending || cooldownLeft > 0) return;
-    setResending(true);
-    setNotice(null);
-    setError(null);
-    try {
-      const result = statusToken
-        ? await resendSignupOtpByToken(statusToken)
-        : await resendSignupOtpBySession();
-      if (result.alreadyVerified) {
-        setNotice("Your email is already verified.");
-        onVerified();
-      } else {
-        setNotice("A new code was sent to your email. It expires in 10 minutes.");
-        setCooldownLeft(60);
-      }
-    } catch (err) {
-      setError(messageForFailure(err, "Could not send a new code. Please try again."));
-    } finally {
-      setResending(false);
-    }
-  }
-
-  return (
-    <div className="mt-4 border border-line bg-surface p-6 r-md">
-      <h2 className="type-lg font-semibold text-fg">Email verification</h2>
+      <h2 className="type-lg font-semibold text-fg">Your ID photos didn&apos;t finish uploading</h2>
       <p className="mt-2 type-sm leading-relaxed text-muted">
-        We sent a 6-digit code to your email when you registered. Enter it
-        below to verify your email — until then, your application waits for
-        a manual review even if your ID card matches.
+        Your account was created, but{" "}
+        {missingSides.length === 2
+          ? "both photos of your ID card are still missing"
+          : `the ${missingSides[0]} of your ID card is still missing`}
+        . Upload them below to continue — you don&apos;t need to register again.
       </p>
+
       {notice ? (
         <p role="status" className="mt-4 type-sm text-fg">
           {notice}
         </p>
       ) : null}
-      <form onSubmit={onVerify} noValidate className="mt-4 flex flex-col gap-4">
-        <Field label="Verification code" htmlFor="signup-otp-code">
-          <OtpInput
-            id="signup-otp-code"
-            value={code}
-            onChange={(next) => setCode(next)}
-            disabled={submitting}
-          />
-        </Field>
-        {error ? (
+
+      <form onSubmit={onUploadSubmit} noValidate className="mt-4 flex flex-col gap-4">
+        <FileUpload
+          label="ID Card — Front"
+          htmlFor="recovery-idFront"
+          hint="A clear photo of the front of your student ID card (image, under 5 MB)."
+          error={errors.idFront}
+          file={idFront}
+          onChange={(file, error) => {
+            setIdFront(file);
+            setErrors((current) => ({ ...current, idFront: error ?? "" }));
+          }}
+        />
+        <FileUpload
+          label="ID Card — Back"
+          htmlFor="recovery-idBack"
+          hint="A clear photo of the back of your student ID card (image, under 5 MB)."
+          error={errors.idBack}
+          file={idBack}
+          onChange={(file, error) => {
+            setIdBack(file);
+            setErrors((current) => ({ ...current, idBack: error ?? "" }));
+          }}
+        />
+        {errors.form ? (
           <p role="alert" className="type-sm text-danger">
-            {error}
+            {errors.form}
           </p>
         ) : null}
-        <Button type="submit" className="w-full" disabled={code.length !== 6 || submitting}>
-          {submitting ? "Verifying…" : "Verify email"}
+        <Button type="submit" className="w-full" disabled={submitting}>
+          {submitting ? "Uploading…" : "Upload ID photos"}
         </Button>
       </form>
-      <div className="mt-4 text-center">
-        <button
-          type="button"
-          className="type-sm text-fg underline underline-offset-2 disabled:text-muted disabled:no-underline"
-          disabled={resending || cooldownLeft > 0}
-          onClick={() => void onResend()}
-        >
-          {resending
-            ? "Sending…"
-            : cooldownLeft > 0
-              ? `Resend code in ${cooldownLeft}s`
-              : "Resend code"}
-        </button>
-      </div>
     </div>
   );
 }

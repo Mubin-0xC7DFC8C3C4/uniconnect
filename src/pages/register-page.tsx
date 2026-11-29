@@ -15,28 +15,30 @@ import { Field, TextInput } from "@/components/ui/field";
 import { FileUpload } from "@/components/ui/file-upload";
 
 /**
- * Two-step registration (internal step state, not separate routes).
+ * Single-form registration (2026-11-29 registration-flow fix).
  *
- * Step 1 — identity: full name, student ID, front + back ID images.
- * Step 2 — account: phone, email, password + confirm.
+ * ONE form, ONE submit: full name, student ID, front + back ID images,
+ * phone, email, password + confirm. Submit sends ONE multipart FormData
+ * (fields + both images) to the registration server function from
+ * `@/lib/registration-api`. On success the verification request id is
+ * saved to localStorage (display-only) and the one-time status token to
+ * sessionStorage (tab-scoped, so a cross-site script that later reads
+ * persistent storage cannot exfiltrate it — see Wave 1 fix 7) and the
+ * student is sent to `/verification?applicationId=<verificationRequestId>`.
+ * The application id is display-only; the status token is the credential
+ * for the pending-applicant status lookup. A new tab needs the
+ * manual-paste fallback on /verification. The token is cleared from
+ * sessionStorage once /verification delivers a terminal decision.
  *
- * Submit sends ONE multipart FormData (fields + both images) to the
- * registration server function from `@/lib/registration-api`. On success
- * the verification request id is saved to localStorage (display-only)
- * and the one-time status token to sessionStorage (tab-scoped, so a
- * cross-site script that later reads persistent storage cannot exfiltrate
- * it — see Wave 1 fix 7) and the student is sent to
- * `/verification?applicationId=<verificationRequestId>`. The
- * application id is display-only; the status token is the credential for
- * the pending-applicant status lookup. A new tab needs the manual-paste
- * fallback on /verification. The token is cleared from sessionStorage
- * once /verification delivers a terminal decision.
- *
- * No account is created locally and no success is claimed before the backend
- * confirms it — a failed submit stays on this page with the backend's error.
+ * No account is created locally and no success is claimed before the
+ * backend confirms it — a failed submit stays on this page with the
+ * backend's error. The backend validates the ID images BEFORE creating
+ * the account and issues the email OTP only after both images are
+ * stored, so a genuine image-validation failure creates no account and
+ * sends no OTP (see `submit-registration.server.ts`).
  *
  * RESUBMIT MODE: when `resubmitApplicationId` is set (linked from the
- * /verification rejected state), this page shows ONLY step 1 — corrected
+ * /verification rejected state), this page shows ONLY the corrected
  * name / student ID + new front/back images. The account already exists, so
  * phone, email and password are never asked again. On mount it pre-fills
  * the non-sensitive fields the user originally entered via the
@@ -53,10 +55,10 @@ import { FileUpload } from "@/components/ui/file-upload";
  * documents. That failure surfaces here as `STORAGE_NOT_CONFIGURED` /
  * `STORAGE_UPLOAD_FAILED` — and only that failure means the account
  * exists: the page says so honestly and points the student at sign-in,
- * from where /verification offers the document re-upload (see
- * `src/lib/registration/document-recovery.server.ts`). The student must
- * NOT be told to register again — the duplicate email / student-ID
- * guards would block a second registration.
+ * from where /verification offers the document upload when the photos
+ * are missing (see `src/lib/registration/document-recovery.server.ts`).
+ * The student must NOT be told to register again — the duplicate email /
+ * student-ID guards would block a second registration.
  */
 
 const MAX_ID_IMAGE_BYTES_LABEL = "5 MB";
@@ -66,7 +68,6 @@ type Errors = Record<string, string>;
 export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?: string }) {
   const isResubmit = Boolean(resubmitApplicationId);
   const navigate = useNavigate();
-  const [step, setStep] = useState<1 | 2>(1);
 
   const [fullName, setFullName] = useState("");
   const [studentId, setStudentId] = useState("");
@@ -118,7 +119,7 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
   // finish from /verification after signing in — never re-register.
   const [partialNotice, setPartialNotice] = useState<string | null>(null);
 
-  function validateStep1(): Errors {
+  function validateIdentity(): Errors {
     const next: Errors = {};
     if (!fullName.trim()) next.fullName = "Enter your full name.";
     if (!studentId.trim()) next.studentId = "Enter your student ID number.";
@@ -127,7 +128,7 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
     return next;
   }
 
-  function validateStep2(): Errors {
+  function validateAccount(): Errors {
     const next: Errors = {};
     const trimmedPhone = phone.trim();
     const trimmedEmail = email.trim();
@@ -152,25 +153,22 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
     return next;
   }
 
-  function goToStep2(event: FormEvent) {
-    event.preventDefault();
-    const next = validateStep1();
-    setErrors(next);
-    if (Object.keys(next).length > 0) return;
-    setStep(2);
+  /** All fields of the single sign-up form, validated together. */
+  function validateForm(): Errors {
+    return { ...validateIdentity(), ...validateAccount() };
   }
 
   /**
    * Resubmit-only submit: corrected identity + new images for a REJECTED
-   * application. No step 2 — the account already exists. Sends multipart
-   * to the `submitResubmission` server function (see
+   * application. No account fields — the account already exists. Sends
+   * multipart to the `submitResubmission` server function (see
    * `src/lib/registration/resubmit.functions.ts`); the old decision is
    * preserved server-side and a NEW verification request is created.
    */
   async function onResubmitSubmit(event: FormEvent) {
     event.preventDefault();
     if (!resubmitApplicationId) return;
-    const next = validateStep1();
+    const next = validateIdentity();
     setErrors(next);
     if (Object.keys(next).length > 0) return;
     if (!idFront || !idBack) return; // guarded by validation above
@@ -212,7 +210,7 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
             setErrors({ form: "Resubmission failed. Please check your details and try again." });
           }
         } else {
-          setErrors({ form: "Resubmission failed. Please check your details and try again." });
+          setErrors({ form: "Resubmission failed. Please try again." });
         }
         return;
       }
@@ -235,14 +233,9 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    const step1Errors = validateStep1();
-    const step2Errors = validateStep2();
-    const next = { ...step1Errors, ...step2Errors };
+    const next = validateForm();
     setErrors(next);
-    if (Object.keys(next).length > 0) {
-      if (Object.keys(step1Errors).length > 0) setStep(1);
-      return;
-    }
+    if (Object.keys(next).length > 0) return;
     if (!idFront || !idBack) return; // guarded by validation above
 
     setSubmitting(true);
@@ -354,9 +347,7 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
 
         <div className="mx-auto my-auto w-full max-w-md py-10">
           <p className="type-label text-muted">
-            {isResubmit
-              ? "Resubmission · Correct your details"
-              : `Step ${step} of 2 · ${step === 1 ? "Your identity" : "Your account"}`}
+            {isResubmit ? "Resubmission · Correct your details" : "Sign up"}
           </p>
           <h1 className="mt-2 type-2xl font-semibold text-fg">
             {isResubmit ? "Resubmit your verification" : "Create your student account"}
@@ -364,9 +355,7 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
           <p className="mt-2 type-sm text-muted">
             {isResubmit
               ? "Your previous application was not approved. Correct the details that were wrong and upload clear photos of both sides of your ID card. Your previous decision is kept on record."
-              : step === 1
-                ? "We verify your student ID card before activating your account. Your images are only used for verification."
-                : "Add your contact details and choose a password for your account."}
+              : "Enter your details and upload both sides of your student ID card. We verify your student ID card before activating your account. Your images are only used for verification."}
           </p>
 
           {partialNotice ? (
@@ -380,22 +369,14 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
             </div>
           ) : null}
 
-          {/* Step indicator — hidden in resubmit mode (single step). */}
-          {isResubmit ? null : (
-          <div className="mt-6 flex gap-2" aria-hidden="true">
-            <span className={`h-1 flex-1 r-pill ${step >= 1 ? "bg-fg" : "bg-line"}`} />
-            <span className={`h-1 flex-1 r-pill ${step >= 2 ? "bg-fg" : "bg-line"}`} />
-          </div>
-          )}
-
           {prefillNote ? (
             <p role="status" className="mt-4 type-sm text-muted">
               {prefillNote}
             </p>
           ) : null}
 
-          {step === 1 ? (
-            <form onSubmit={isResubmit ? onResubmitSubmit : goToStep2} noValidate className="mt-6 flex flex-col gap-4">
+          {isResubmit ? (
+            <form onSubmit={onResubmitSubmit} noValidate className="mt-6 flex flex-col gap-4">
               <Field label="Full Name" htmlFor="fullName" error={errors.fullName}>
                 <TextInput
                   id="fullName"
@@ -481,29 +462,68 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
               ) : null}
 
               <Button type="submit" className="mt-2 w-full" disabled={submitting}>
-                <span>{isResubmit ? (submitting ? "Resubmitting…" : "Resubmit for verification") : "Continue"}</span>
+                <span>{submitting ? "Resubmitting…" : "Resubmit for verification"}</span>
                 <ArrowRight size={16} />
               </Button>
 
               <p className="text-center type-sm text-muted">
-                {isResubmit ? (
-                  <>
-                    <Link to="/verification" className="font-medium text-fg underline-offset-4 hover:underline">
-                      Back to your application status
-                    </Link>
-                  </>
-                ) : (
-                  <>
-                    Already have an account?{" "}
-                    <Link to="/login" className="font-medium text-fg underline-offset-4 hover:underline">
-                      Log in
-                    </Link>
-                  </>
-                )}
+                <Link to="/verification" className="font-medium text-fg underline-offset-4 hover:underline">
+                  Back to your application status
+                </Link>
               </p>
             </form>
           ) : (
             <form onSubmit={onSubmit} noValidate className="mt-6 flex flex-col gap-4">
+              <Field label="Full Name" htmlFor="fullName" error={errors.fullName}>
+                <TextInput
+                  id="fullName"
+                  name="fullName"
+                  type="text"
+                  autoComplete="name"
+                  placeholder="e.g. Tahmid Anwar Mubin"
+                  value={fullName}
+                  onChange={(event) => setFullName(event.target.value)}
+                  aria-invalid={Boolean(errors.fullName)}
+                />
+              </Field>
+
+              <Field label="Student ID" htmlFor="studentId" error={errors.studentId}>
+                <TextInput
+                  id="studentId"
+                  name="studentId"
+                  type="text"
+                  autoComplete="off"
+                  placeholder="e.g. 232-115-310"
+                  value={studentId}
+                  onChange={(event) => setStudentId(event.target.value)}
+                  aria-invalid={Boolean(errors.studentId)}
+                />
+              </Field>
+
+              <FileUpload
+                label="ID Card — Front"
+                htmlFor="idFront"
+                hint={`A clear photo of the front of your student ID card (image, under ${MAX_ID_IMAGE_BYTES_LABEL}).`}
+                error={errors.idFront}
+                file={idFront}
+                onChange={(file, error) => {
+                  setIdFront(file);
+                  setErrors((current) => ({ ...current, idFront: error ?? "" }));
+                }}
+              />
+
+              <FileUpload
+                label="ID Card — Back"
+                htmlFor="idBack"
+                hint={`A clear photo of the back of your student ID card (image, under ${MAX_ID_IMAGE_BYTES_LABEL}).`}
+                error={errors.idBack}
+                file={idBack}
+                onChange={(file, error) => {
+                  setIdBack(file);
+                  setErrors((current) => ({ ...current, idBack: error ?? "" }));
+                }}
+              />
+
               <Field label="Phone" htmlFor="phone" error={errors.phone}>
                 <TextInput
                   id="phone"
@@ -566,26 +586,44 @@ export function RegisterPage({ resubmitApplicationId }: { resubmitApplicationId?
                 />
               </Field>
 
+              <p className="type-xs text-muted">
+                Your ID photos are reviewed by university staff to verify your identity.
+                Automated verification is not used for real students today: your photos
+                will only ever be sent to Google&apos;s Gemini API if an authorized
+                data-protection arrangement is in place — and on Google&apos;s free tier,
+                submitted photos may be used to improve Google&apos;s services and may be
+                read by human reviewers.
+              </p>
+
+              <label className="flex items-start gap-2 type-sm text-fg">
+                <input
+                  id="geminiConsent"
+                  name="geminiConsent"
+                  type="checkbox"
+                  checked={geminiConsent}
+                  onChange={(event) => setGeminiConsent(event.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  I consent to my ID card photos being sent to Google&apos;s Gemini API for
+                  automated verification, if that is ever enabled under an authorized
+                  data-protection arrangement. I understand that on Google&apos;s free tier
+                  my photos could be used to improve Google&apos;s services and could be
+                  read by human reviewers. If I do not tick this box, university staff
+                  will verify my photos manually instead.
+                </span>
+              </label>
+
               {errors.form ? (
                 <p role="alert" className="type-sm text-danger">
                   {errors.form}
                 </p>
               ) : null}
 
-              <div className="mt-2 flex gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  className="shrink-0"
-                  disabled={submitting}
-                  onClick={() => setStep(1)}
-                >
-                  Back
-                </Button>
-                <Button type="submit" className="flex-1" disabled={submitting}>
-                  {submitting ? "Submitting…" : "Submit for verification"}
-                </Button>
-              </div>
+              <Button type="submit" className="mt-2 w-full" disabled={submitting}>
+                <span>{submitting ? "Submitting…" : "Submit for verification"}</span>
+                <ArrowRight size={16} />
+              </Button>
 
               <p className="text-center type-sm text-muted">
                 Already have an account?{" "}
