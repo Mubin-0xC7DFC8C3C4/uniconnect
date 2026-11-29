@@ -1,5 +1,4 @@
-import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, LayoutDashboard, LogOut, ShieldCheck, UserCheck } from "lucide-react";
+import { LayoutDashboard, LogOut, ShieldCheck, UserCheck } from "lucide-react";
 import { signOut } from "@/lib/auth/client";
 import { Button } from "@/components/ui/button";
 
@@ -62,12 +61,11 @@ export function AdminHeader({ currentTab, onTabChange, pendingReviewCount }: Adm
         </div>
 
         <div className="flex items-center gap-2.5">
-          <Button asChild variant="secondary" className="h-9 gap-1.5 px-3.5 text-xs font-medium">
-            <Link to="/dashboard">
-              <span>Student Portal</span>
-              <ArrowUpRight size={14} className="text-muted" />
-            </Link>
-          </Button>
+          {/* No "Student Portal" link here: admins must not open or
+              navigate to any student's personal portal/dashboard, and
+              must not impersonate students. The route gate enforces the
+              same rule server-side (see `src/lib/auth/session-gate.ts`):
+              an admin hitting a student route is sent back to /admin. */}
           {/* Admin log out (2026-11-29): revokes the session server-side
               (Better Auth sign-out deletes the session row; the session
               cache is disabled, so the next request already fails) and

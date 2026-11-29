@@ -13,6 +13,9 @@ import { useAppStore } from "@/lib/store";
  * student profile. Pending / rejected / suspended students are redirected
  * to `/verification` (which explains their state), signed-out visitors to
  * `/login`, and a signed-in user with no student profile to `/register`.
+ * An admin is NOT admitted to the student area at all — admins must not
+ * open or navigate to any student's personal portal/dashboard, and must
+ * not impersonate students — so an admin is sent back to `/admin`.
  * The old Zustand `signedIn` boolean is NOT consulted here — it is only
  * an in-memory cache of a backend-confirmed session (see `src/lib/store`)
  * and can never grant access on its own.
@@ -34,6 +37,7 @@ export const Route = createFileRoute("/_app")({
     if (decision === "login") throw redirect({ to: "/login" });
     if (decision === "verification") throw redirect({ to: "/verification" });
     if (decision === "register") throw redirect({ to: "/register" });
+    if (decision === "admin") throw redirect({ to: "/admin" });
   },
   component: AppLayout,
 });

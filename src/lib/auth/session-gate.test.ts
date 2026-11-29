@@ -47,18 +47,35 @@ describe("classifyGate", () => {
     assert.equal(classifyGate(gate({}), "admin"), "login");
   });
 
-  it("student routes: active -> allow; admin -> allow; no profile -> /register", () => {
+  it("student routes: active -> allow; admin -> /admin; no profile -> /register", () => {
     assert.equal(
       classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: "active" }), "student"),
       "allow",
     );
+    // An admin is NOT admitted to the student area: admins must not open
+    // or navigate to any student's personal portal/dashboard, and must
+    // not impersonate students. They are sent back to /admin.
     assert.equal(
       classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: null, isAdmin: true }), "student"),
-      "allow",
+      "admin",
+    );
+    assert.equal(
+      classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: "pending_review", isAdmin: true }), "student"),
+      "admin",
     );
     assert.equal(
       classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: null }), "student"),
       "register",
+    );
+  });
+
+  it("student routes: an admin who is also an active student is admitted as a student", () => {
+    // Unreachable through registration (no role field) or bootstrap
+    // (it refuses to promote an existing student), but the gate stays
+    // correct if the combination ever arises.
+    assert.equal(
+      classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: "active", isAdmin: true }), "student"),
+      "allow",
     );
   });
 

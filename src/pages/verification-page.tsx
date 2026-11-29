@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { CheckCircle2, Clock, RefreshCw, XCircle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -85,6 +85,7 @@ type LoadState =
     };
 
 export function VerificationPage({ applicationId }: { applicationId?: string }) {
+  const navigate = useNavigate();
   const [storedId, setStoredId] = useState<string | null>(null);
   const [statusToken, setStatusToken] = useState<string | null>(null);
   // True once the stored token has been read: the first status load must
@@ -414,11 +415,14 @@ export function VerificationPage({ applicationId }: { applicationId?: string }) 
         ) : null}
 
         {/* G1 — email verification. Shown only while the status response
-            says the email is unverified; a verified email gets no card. */}
+            says the email is unverified; a verified email gets no card.
+            On success the student leaves for the standalone
+            /verification-success page (a clear success message + a link
+            back to Login), instead of an inline notice on this page. */}
         {loadState.kind === "ready" && !loadState.response.emailVerified ? (
           <EmailVerificationSection
             statusToken={statusToken}
-            onVerified={() => setRefreshNonce((n) => n + 1)}
+            onVerified={() => void navigate({ to: "/verification-success" })}
           />
         ) : null}
 

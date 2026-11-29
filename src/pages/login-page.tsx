@@ -34,8 +34,9 @@ import { Field, TextInput } from "@/components/ui/field";
  * which controls real session persistence server-side.
  *
  * After sign-in the destination depends on the account's standing:
- * active (or admin) -> /dashboard; pending / rejected / suspended ->
- * /verification; signed in but no student profile -> /register.
+ * active -> /dashboard; admin -> /admin (an admin is never sent to a
+ * student dashboard); pending / rejected / suspended -> /verification;
+ * signed in but no student profile -> /register.
  */
 export function LoginPage() {
   const hydrated = useAppStore((state) => state.hydrated);
@@ -102,12 +103,17 @@ export function LoginPage() {
       // Backend confirmed the session. Check the account's standing
       // server-side before choosing the destination — a pending / rejected
       // / suspended student must never land on the dashboard.
-      let destination: "/dashboard" | "/verification" | "/register" = "/dashboard";
+      let destination: "/dashboard" | "/verification" | "/register" | "/admin" = "/dashboard";
       try {
         const gate = await getSessionGate();
         if (!gate.signedIn) {
           destination = "/dashboard";
-        } else if (gate.devMode || gate.isAdmin || gate.studentStatus === "active") {
+        } else if (gate.isAdmin && gate.studentStatus !== "active") {
+          // An admin signing in through the student login page goes to
+          // the admin area, never to a student dashboard (see
+          // `src/lib/auth/session-gate.ts`).
+          destination = "/admin";
+        } else if (gate.devMode || gate.studentStatus === "active") {
           destination = "/dashboard";
         } else if (gate.studentStatus === null) {
           destination = "/register";

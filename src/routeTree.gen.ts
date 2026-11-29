@@ -15,6 +15,7 @@ import { Route as ForgotPasswordRouteImport } from './routes/forgot-password'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as RegisterRouteImport } from './routes/register'
 import { Route as VerificationRouteImport } from './routes/verification'
+import { Route as VerificationSuccessRouteImport } from './routes/verification-success'
 import { Route as AppAcademicsRouteImport } from './routes/_app/academics'
 import { Route as AppCoursesRouteImport } from './routes/_app/courses'
 import { Route as AppDashboardRouteImport } from './routes/_app/dashboard'
@@ -57,6 +58,11 @@ const RegisterRoute = RegisterRouteImport.update({
 const VerificationRoute = VerificationRouteImport.update({
   id: '/verification',
   path: '/verification',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const VerificationSuccessRoute = VerificationSuccessRouteImport.update({
+  id: '/verification-success',
+  path: '/verification-success',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppAcademicsRoute = AppAcademicsRouteImport.update({
@@ -136,6 +142,7 @@ export interface FileRoutesByFullPath {
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
   '/verification': typeof VerificationRoute
+  '/verification-success': typeof VerificationSuccessRoute
   '/academics': typeof AppAcademicsRoute
   '/courses': typeof AppCoursesRoute
   '/dashboard': typeof AppDashboardRoute
@@ -157,6 +164,7 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
   '/verification': typeof VerificationRoute
+  '/verification-success': typeof VerificationSuccessRoute
   '/academics': typeof AppAcademicsRoute
   '/courses': typeof AppCoursesRoute
   '/dashboard': typeof AppDashboardRoute
@@ -180,6 +188,7 @@ export interface FileRoutesById {
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
   '/verification': typeof VerificationRoute
+  '/verification-success': typeof VerificationSuccessRoute
   '/_app/academics': typeof AppAcademicsRoute
   '/_app/courses': typeof AppCoursesRoute
   '/_app/dashboard': typeof AppDashboardRoute
@@ -203,6 +212,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/register'
     | '/verification'
+    | '/verification-success'
     | '/academics'
     | '/courses'
     | '/dashboard'
@@ -224,6 +234,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/register'
     | '/verification'
+    | '/verification-success'
     | '/academics'
     | '/courses'
     | '/dashboard'
@@ -246,6 +257,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/register'
     | '/verification'
+    | '/verification-success'
     | '/_app/academics'
     | '/_app/courses'
     | '/_app/dashboard'
@@ -269,6 +281,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   RegisterRoute: typeof RegisterRoute
   VerificationRoute: typeof VerificationRoute
+  VerificationSuccessRoute: typeof VerificationSuccessRoute
   AdminLoginRoute: typeof AdminLoginRoute
   ApiHealthRoute: typeof ApiHealthRoute
   AdminIndexRoute: typeof AdminIndexRoute
@@ -317,6 +330,13 @@ declare module '@tanstack/react-router' {
       path: '/verification'
       fullPath: '/verification'
       preLoaderRoute: typeof VerificationRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/verification-success': {
+      id: '/verification-success'
+      path: '/verification-success'
+      fullPath: '/verification-success'
+      preLoaderRoute: typeof VerificationSuccessRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_app/academics': {
@@ -455,6 +475,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   RegisterRoute: RegisterRoute,
   VerificationRoute: VerificationRoute,
+  VerificationSuccessRoute: VerificationSuccessRoute,
   AdminLoginRoute: AdminLoginRoute,
   ApiHealthRoute: ApiHealthRoute,
   AdminIndexRoute: AdminIndexRoute,

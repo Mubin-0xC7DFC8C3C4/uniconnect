@@ -19,10 +19,17 @@
  * - auth misconfigured (auth disabled BUT a DATABASE_URL is set): deny —
  *   fail closed, never share one dev user on a real database.
  * - signed out -> `/login`.
- * - student routes (`/_app/*`): an admin may look around; a student needs
- *   profile status `active`. `pending_review` / `rejected` / `suspended`
- *   -> `/verification` (the page explains the state); signed in but no
- *   student profile at all (e.g. an OAuth-only account) -> `/register`.
+ * - student routes (`/_app/*`): a student needs profile status
+ *   `active`. `pending_review` / `rejected` / `suspended` -> `/verification`
+ *   (the page explains the state); signed in but no student profile at
+ *   all (e.g. an OAuth-only account) -> `/register`. An admin is NOT
+ *   admitted to the student area at all: admins must not open or navigate
+ *   to any student's personal portal/dashboard, and must not impersonate
+ *   students. An admin hitting a student route -> `/admin` (the "admin"
+ *   decision). The one exception is an admin who is ALSO an active
+ *   student (impossible through registration — it has no role field —
+ *   and the bootstrap refuses to promote an existing student); such a
+ *   user is admitted as a student.
  * - admin route (`/admin`): needs a verified session AND an `admin_roles`
  *   row. A signed-in non-admin goes to `/dashboard` (which re-gates them);
  *   a signed-out visitor goes to `/admin/login` (the dedicated admin
@@ -57,7 +64,8 @@ export type GateDecision =
   | "login"
   | "verification"
   | "register"
-  | "dashboard";
+  | "dashboard"
+  | "admin";
 
 export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
   if (gate.devMode) {
@@ -77,7 +85,12 @@ export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
   if (area === "admin") {
     return gate.isAdmin ? "allow" : "dashboard";
   }
-  if (gate.isAdmin) return "allow";
+  // Student area: an admin is NOT admitted. Admins must not open or
+  // navigate to any student's personal portal/dashboard, and must not
+  // impersonate students — the admin goes back to /admin. (An admin who
+  // is also an active student is admitted as a student; that combination
+  // cannot arise through registration or bootstrap.)
+  if (gate.isAdmin && gate.studentStatus !== "active") return "admin";
   if (gate.studentStatus === "active") return "allow";
   if (gate.studentStatus === null) return "register";
   return "verification";
