@@ -48,6 +48,19 @@ export class CrossSiteRequestError extends Error {
   }
 }
 
+// The app's own Render origin (its deployment URL on Render Free).
+// Render serves the app directly on this origin as well as behind the
+// Cloudflare Workers proxy (workers.dev). The guard must trust it, or
+// every server-function call made from the Render origin is rejected
+// as cross-site — the app's own `request.url` names the internal
+// upstream host (Render's proxy does not hand the app the public Host),
+// so the Render origin matches NEITHER `request.url`'s origin NOR the
+// configured public origin. It is the app's own deployment origin, not
+// a third-party origin: an attacker's page cannot make the browser send
+// an `Origin` naming it. (The same constant lives in `server.ts` for
+// Better Auth's `trustedOrigins`; keep the two in sync.)
+export const RENDER_ORIGIN = "https://uniconnect-ur0m.onrender.com";
+
 /** Origin of a URL string, or `null` when it does not parse. */
 function originOf(value: string): string | null {
   try {
@@ -78,6 +91,9 @@ export interface SameSiteRequestInput {
   secFetchDest?: string | null;
   /** The deployer-configured public origin, or `null` when unset. */
   configuredOrigin?: string | null;
+  /** Other origins that are the app's own deployment origins (e.g. the
+   * Render origin for direct access — see `RENDER_ORIGIN`). */
+  deploymentOrigins?: string[];
 }
 
 /**
@@ -90,9 +106,11 @@ export interface SameSiteRequestInput {
 export function checkSameSiteRequest(input: SameSiteRequestInput): void {
   const appOrigin = originOf(input.requestUrl);
   // Own origins: the URL the app itself sees, PLUS the deployer-configured
-  // public origin (reverse-proxy deployments — see the header comment).
+  // public origin (reverse-proxy deployments — see the header comment),
+  // PLUS the app's own deployment origins (direct access on the Render
+  // origin, whose Host the app never sees in `request.url`).
   const ownOrigins = new Set(
-    [appOrigin, input.configuredOrigin ?? null].filter(
+    [appOrigin, input.configuredOrigin ?? null, ...(input.deploymentOrigins ?? [])].filter(
       (o): o is string => o !== null,
     ),
   );
@@ -153,5 +171,6 @@ export function assertSameSiteRequest(): void {
     secFetchMode: h.get("sec-fetch-mode"),
     secFetchDest: h.get("sec-fetch-dest"),
     configuredOrigin: configuredPublicOrigin(),
+    deploymentOrigins: [RENDER_ORIGIN],
   });
 }

@@ -41,6 +41,64 @@ test("proxied request: Origin naming the upstream origin still passes (direct ac
   );
 });
 
+// Direct Render access (2026-11-29): in production the app's
+// `request.url` names the INTERNAL upstream host (Render's proxy does
+// not hand the app the public Host), so the Render origin matches
+// neither `request.url`'s origin nor the configured public origin.
+// The guard must therefore also accept the Render origin when it is
+// listed as a deployment origin — otherwise every server-function call
+// made from the Render origin is rejected as cross-site.
+test("direct Render access: Render origin passes when listed as a deployment origin", () => {
+  assert.doesNotThrow(() =>
+    checkSameSiteRequest({
+      requestUrl: "http://localhost:10000/_rpc/abc123",
+      method: "POST",
+      origin: UPSTREAM,
+      referer: `${UPSTREAM}/register`,
+      secFetchSite: "same-origin",
+      secFetchMode: "cors",
+      secFetchDest: "empty",
+      configuredOrigin: new URL(PUBLIC).origin,
+      deploymentOrigins: [UPSTREAM],
+    }),
+  );
+});
+
+test("direct Render access: Render origin is rejected without a deployment origin", () => {
+  assert.throws(
+    () =>
+      checkSameSiteRequest({
+        requestUrl: "http://localhost:10000/_rpc/abc123",
+        method: "POST",
+        origin: UPSTREAM,
+        referer: `${UPSTREAM}/register`,
+        secFetchSite: "same-origin",
+        secFetchMode: "cors",
+        secFetchDest: "empty",
+        configuredOrigin: new URL(PUBLIC).origin,
+      }),
+    CrossSiteRequestError,
+  );
+});
+
+test("direct Render access: a foreign origin is still rejected with deployment origins set", () => {
+  assert.throws(
+    () =>
+      checkSameSiteRequest({
+        requestUrl: "http://localhost:10000/_rpc/abc123",
+        method: "POST",
+        origin: "https://evil.example",
+        referer: `${UPSTREAM}/register`,
+        secFetchSite: "same-origin",
+        secFetchMode: "cors",
+        secFetchDest: "empty",
+        configuredOrigin: new URL(PUBLIC).origin,
+        deploymentOrigins: [UPSTREAM],
+      }),
+    CrossSiteRequestError,
+  );
+});
+
 test("proxied request: a foreign Origin is rejected", () => {
   assert.throws(
     () => checkSameSiteRequest(proxied({ origin: "https://evil.example" })),
