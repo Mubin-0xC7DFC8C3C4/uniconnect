@@ -253,8 +253,12 @@ test("Wave 1 fix 3: session cookie cache is disabled (revocations apply immediat
 
 test("Wave 1 fix 4: loopback origins are trusted only without an explicit BETTER_AUTH_URL", () => {
   assert.ok(
-    src.includes("? [explicitBaseURL]"),
-    "with BETTER_AUTH_URL set, trustedOrigins must be exactly that URL",
+    src.includes("? [explicitBaseURL, RENDER_ORIGIN]"),
+    "with BETTER_AUTH_URL set, trustedOrigins must be that URL plus the app's own Render origin",
+  );
+  assert.ok(
+    src.includes('const RENDER_ORIGIN = "https://uniconnect-ur0m.onrender.com"'),
+    "the Render origin must be the service's own deployment URL",
   );
   assert.ok(
     !src.includes("[explicitBaseURL, ...LOCAL_DEV_ORIGINS]"),

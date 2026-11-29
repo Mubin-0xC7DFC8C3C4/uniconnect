@@ -178,6 +178,15 @@ const baseURL = explicitBaseURL ?? {
   fallback: "http://localhost:8080",
 };
 
+// The app's own Render origin (its deployment URL on Render Free).
+// Render serves the app directly on this origin as well as behind the
+// Cloudflare Workers proxy (workers.dev). Better Auth must trust it, or
+// sign-in from the Render origin fails with "Invalid origin" — the app
+// is directly reachable there (health checks, direct-origin access),
+// and it is the app's own deployment origin, not a third-party origin.
+// The workers.dev origin (BETTER_AUTH_URL) stays the public origin.
+const RENDER_ORIGIN = "https://uniconnect-ur0m.onrender.com";
+
 // Origins Better Auth accepts on credentialed POSTs (sign-in, etc.).
 // Missing entries here surface as FORBIDDEN "Invalid origin".
 // Wave 1: loopback origins are trusted ONLY when no explicit
@@ -185,7 +194,7 @@ const baseURL = explicitBaseURL ?? {
 // localhost/127.0.0.1/[::1] must not be trusted origins in production —
 // a loopback Origin against the deployed app is not local dev.
 const trustedOrigins: string[] = explicitBaseURL
-  ? [explicitBaseURL]
+  ? [explicitBaseURL, RENDER_ORIGIN]
   : [
       // Host wildcards (matched against Origin's host)
       ...previewAllowedHosts,

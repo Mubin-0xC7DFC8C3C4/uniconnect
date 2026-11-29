@@ -164,7 +164,15 @@ export default defineConfig(({ command, isPreview }) => ({
     // PWA head + ?install=1 tutorial page; runs before Start/Nitro.
     grokPwaPlugin(),
     tailwindcss(),
-    tanstackStart(),
+    // Server-function base path (2026-11-29): Render's edge WAF blocks
+    // ALL requests to the framework default `/_serverFn/<id>` on the
+    // *.onrender.com origin (HTTP 403, "Powered by Render" block page —
+    // proven by direct probes: bare `/_serverFn`, `/api/*` and `/_rpc/`
+    // all reach the app, only `/_serverFn/<anything>` is blocked). The
+    // base is a build-time constant (TSS_SERVER_FN_BASE) shared by the
+    // client URL builder and the server handler, so this one option
+    // moves both. `/_rpc/` was verified to reach the app live.
+    tanstackStart({ serverFns: { base: "/_rpc" } }),
     ...(command === "build" || isPreview
       ? [
           nitro({

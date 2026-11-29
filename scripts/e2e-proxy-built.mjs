@@ -694,7 +694,7 @@ async function main() {
 
     // ── B-09–B-13: dedicated admin login + backend authorization (Req 3) ──
     // The admin queue is fetched through a TanStack server function
-    // (`/_serverFn/<id>?payload=…`, GET, input {status, page, q}).
+    // (`/_rpc/<id>?payload=…`, GET, input {status, page, q}).
     // B-10 captures that exact request URL from the browser's network
     // traffic (matched on the request URL's payload — the RESPONSE is
     // Seroval-serialized, not plain JSON, so it cannot be matched on
@@ -736,7 +736,7 @@ async function main() {
     const serverFnUrls = [];
     pageAdmin2.on("request", (req) => {
       const url = req.url();
-      if (url.includes("/_serverFn/")) serverFnUrls.push(url);
+      if (url.includes("/_rpc/")) serverFnUrls.push(url);
     });
 
     async function adminLogin(page, email, password) {
