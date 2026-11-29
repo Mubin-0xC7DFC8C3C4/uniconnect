@@ -4,33 +4,47 @@
  * Drives the REAL server modules in production order against a REAL,
  * isolated, in-memory PGLite database with the REAL migration files
  * (`migrations/0001_auth.sql` … `0005_indexes.sql` plus
- * `0012_gemini_consent.sql`) applied — no fake `DbPort`, no
- * remote/production database, no live provider, no secret, no network
- * egress.
+ * `0012_gemini_consent.sql` and `0013_activation.sql`) applied — no fake
+ * `DbPort`, no remote/production database, no live provider, no secret,
+ * no network egress.
+ *
+ * THE NEW FLOW (registration-workflow redesign, 2026-11-29 — no Gemini,
+ * no signup OTP, no status token, no student-images):
+ *   register (no OTP) -> admin approves -> activation LINK by email ->
+ *   open the link (creates a 60-minute activation SESSION, request
+ *   `approved` -> `pending_email_verification`) -> activation OTP on
+ *   the OTP page (issued after the open, by the server-function layer)
+ *   -> correct code activates the account (`emailVerified`, profile
+ *   `active`, request `active`, `activated_at`) -> login -> dashboard.
+ * A pending / rejected / approved-but-not-yet-activated student cannot
+ * sign in (`requireEmailVerification: true` in Better Auth) and the
+ * route gate sends a signed-in non-active student to `/login`
+ * (`classifyGate` returns `"login"`, never `"verification"`).
  *
  * WHAT IS REAL HERE:
  * - `registerStudent` / `uploadIdDocuments` (scrypt password hashing,
  *   duplicate checks, transactions) against real Postgres (PGLite).
- * - Signup OTP issue/verify (`issueSignupOtp` / `verifySignupOtp`) and
- *   password-reset OTP (`requestReset` / `verifyAndReset`) — real scrypt
+ * - Activation link + session (`issueActivationToken` /
+ *   `openActivationLink` / `resolveActivationSession`) and activation
+ *   OTP (`issueActivationOtp` / `verifyActivationOtp` /
+ *   `resendActivationOtp`) — real SHA-256 token hashing, real scrypt
+ *   OTP hashing, TTL, attempt counting, cooldowns, session rotation.
+ *   The OTP is issued explicitly after a successful open, exactly as
+ *   the server-function layer does (`openActivationLink` does NOT
+ *   issue the OTP itself).
+ * - Password-reset OTP (`requestReset` / `verifyAndReset`) — real scrypt
  *   OTP hashing, TTL, attempt counting, cooldowns, session revocation.
- * - Gemini verification runner (`runVerificationWithImages` /
- *   `attemptVerification`) + decision recording
- *   (`decideAndRecordVerification`) — real decision gates.
- * - Status tokens (`issueVerificationStatusToken` /
- *   `getVerificationStatusByToken`) — real atomic consume (SEC-30).
- * - Student image view (`getMyIdImageImpl`) — real ownership SQL +
- *   live suspended check (`requireActiveStudent`, SEC-33).
  * - Admin suspend (`suspendStudentImpl`) — real role check + CTE that
  *   flips the profile, writes the audit row and revokes sessions.
  * - Login/logout — a REAL Better Auth instance (same config shape as
- *   `src/lib/auth/server.ts`: `disableSignUp: true`, 7-day sessions,
- *   `cookieCache` disabled, bearer plugin) over the SAME PGLite via
- *   the app's own `pgliteDialect`, verifying the REAL scrypt password
- *   hash written by `registerStudent`. The app singleton itself cannot
- *   be imported under plain `node --test` (extensionless `@/` imports
- *   — see the note below), so the instance is built here from the same
- *   library + dialect + config values.
+ *   `src/lib/auth/server.ts`: `disableSignUp: true`,
+ *   `requireEmailVerification: true`, 7-day sessions, `cookieCache`
+ *   disabled, bearer plugin) over the SAME PGLite via the app's own
+ *   `pgliteDialect`, verifying the REAL scrypt password hash written
+ *   by `registerStudent`. The app singleton itself cannot be imported
+ *   under plain `node --test` (extensionless `@/` imports — see the
+ *   note below), so the instance is built here from the same library
+ *   + dialect + config values.
  * - Route gate (`classifyGate`) — the pure gate the routes act on,
  *   fed with gate state read from the REAL database.
  *
@@ -42,10 +56,6 @@
  *   what the real code would send (the OTP code is extracted from the
  *   recorded message text — the same capture seam the unit tests use).
  *   No email ever leaves this process.
- * - `simulatedMatchGemini` / `simulatedUnavailableGemini`: stand-ins
- *   for `analyzeIdCard`. No Google call, no `GEMINI_API_KEY`. The match
- *   stub additionally proves the runner hands it the exact stored
- *   bytes (SHA-256 of the base64 payloads equals the fixture hashes).
  *
  * WHAT THIS FILE DELIBERATELY DOES NOT PROVE (see the HTTP harness,
  * `scripts/e2e-registration-auth.mjs`, for those):
@@ -57,10 +67,12 @@
  *   `src/lib/auth/server.ts` and `src/lib/auth/session.server.ts`,
  *   which use extensionless relative imports Node cannot resolve).
  *   Approve/reject are proven over real HTTP + the real UI by the
- *   script harness instead. This file proves the activation path that
- *   does not need the admin module (Gemini auto-verify → `active`)
- *   and the suspend path (importable), plus the downstream effects
- *   a decision produces (login, gate, session revocation).
+ *   script harness instead. Where this file needs an approved
+ *   application, it simulates ONLY the decision's database effect
+ *   (a direct SQL update of `verification_requests.status` to
+ *   `'approved'`) and says so in a comment at each site; this file
+ *   proves the downstream activation path. The decision itself is
+ *   proven by `review.server.test.ts` + the HTTP harness.
  * - The `/api/auth/*` HTTP mount itself (the 404 for
  *   `POST /api/auth/sign-up/email`): proven over HTTP by the script.
  *   This file proves the two layers underneath it — Better Auth
@@ -103,30 +115,24 @@ import {
   registerStudent,
   sha256Bytes,
   uploadIdDocuments,
+  type DbPort,
   type RegistrationError,
 } from "../registration/register.server.ts";
 import {
-  __resetRateLimitsForTests as resetSignupOtpLimits,
-  issueSignupOtp,
-  resendSignupOtp,
-  verifySignupOtp,
-} from "../registration/signup-otp.server.ts";
+  ACTIVATION_ALREADY_ACTIVE,
+  ACTIVATION_LINK_INVALID,
+  ActivationError,
+  hashActivationSessionToken,
+  hasLiveActivationLink,
+  issueActivationToken,
+  openActivationLink,
+} from "../registration/activation.server.ts";
 import {
-  attemptVerification,
-  runVerificationWithImages,
-  type VerificationRunnerArgs,
-} from "../registration/verification-runner.server.ts";
-import {
-  getVerificationStatus,
-  getVerificationStatusByToken,
-  issueVerificationStatusToken,
-  VerificationStatusNotFoundError,
-} from "../registration/verification-status.server.ts";
-import {
-  getMyIdImageImpl,
-  StudentImageInvalidInputError,
-  StudentImageNotFoundError,
-} from "../registration/student-images.server.ts";
+  __resetRateLimitsForTests as resetActivationOtpLimits,
+  issueActivationOtp,
+  resendActivationOtp,
+  verifyActivationOtp,
+} from "../registration/activation-otp.server.ts";
 import {
   requireActiveStudent,
   StudentSuspendedError,
@@ -138,13 +144,6 @@ import {
   verifyAndReset,
 } from "../auth/password-reset.server.ts";
 import { isSignUpPath } from "../rate-limit.server.ts";
-import {
-  GeminiUnavailableError,
-  sha256Base64,
-  type GeminiAnalysis,
-  type GeminiCallResult,
-  type GeminiInput,
-} from "../verification/gemini.server.ts";
 import type { EmailAdapter, EmailMessage } from "../email.server.ts";
 import type { StorageAdapter } from "../storage.server.ts";
 
@@ -152,7 +151,7 @@ import type { StorageAdapter } from "../storage.server.ts";
 
 // Minimal valid images: magic bytes + a distinct payload. The server only
 // trusts magic bytes + size, so these are faithful fixtures for the
-// validation path; the Gemini stub receives their base64, never a file.
+// validation path.
 const FRONT_PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   Buffer.from("SIMULATED-FRONT-ID-IMAGE-E2E", "ascii"),
@@ -209,6 +208,28 @@ const STUDENTS: Record<string, SyntheticStudent> = {
     phone: "+8801711000003",
     personalEmail: "e2e-three@e2e-test.example",
     password: "E2ePassword3",
+  },
+  four: {
+    key: "four",
+    fullName: "E2E Test Four",
+    studentId: "E2E-100004",
+    normalizedStudentId: "E2E100004",
+    department: "CSE",
+    batch: "2023",
+    phone: "+8801711000004",
+    personalEmail: "e2e-four@e2e-test.example",
+    password: "E2ePassword4",
+  },
+  five: {
+    key: "five",
+    fullName: "E2E Test Five",
+    studentId: "E2E-100005",
+    normalizedStudentId: "E2E100005",
+    department: "CSE",
+    batch: "2023",
+    phone: "+8801711000005",
+    personalEmail: "e2e-five@e2e-test.example",
+    password: "E2ePassword5",
   },
 };
 
@@ -280,82 +301,6 @@ class SimulatedCaptureEmail implements EmailAdapter {
   }
 }
 
-/** SIMULATED Gemini: a MATCH verdict for the given registration. */
-function simulatedMatchAnalysis(s: SyntheticStudent): GeminiAnalysis {
-  const confidence = {
-    studentId: 0.95,
-    fullName: 0.95,
-    university: 0.95,
-    department: 0.95,
-    batch: 0.95,
-  };
-  return {
-    front: {
-      readable: true,
-      studentId: s.normalizedStudentId,
-      fullName: s.fullName,
-      university: "Metropolitan University",
-      department: s.department,
-      batch: s.batch,
-      address: null,
-      validity: "2030-12-31",
-      fieldConfidence: confidence,
-    },
-    back: {
-      readable: true,
-      university: "Metropolitan University",
-      address: null,
-      validity: "2030-12-31",
-      expired: false,
-    },
-    checks: {
-      sameImageTwice: false,
-      looksLikeIdCard: true,
-      blankOrUnrelated: false,
-      possibleManipulationSignals: [],
-      manipulationConfidence: 0,
-    },
-    overallConfidence: 0.95,
-    verdict: "AUTO_VERIFY",
-    reasons: [],
-  };
-}
-
-/**
- * SIMULATED Gemini adapter returning a match. No Google call, no key.
- * Proves the runner sends the exact stored bytes: the base64 payloads
- * must hash to the fixture SHA-256s.
- */
-function simulatedMatchGemini(s: SyntheticStudent) {
-  return async (input: GeminiInput): Promise<GeminiCallResult> => {
-    assert.equal(
-      sha256Base64(input.frontBase64),
-      FRONT_SHA256,
-      "SIMULATED Gemini must receive the exact stored front bytes",
-    );
-    assert.equal(
-      sha256Base64(input.backBase64),
-      BACK_SHA256,
-      "SIMULATED Gemini must receive the exact stored back bytes",
-    );
-    assert.equal(input.frontMimeType, "image/png");
-    assert.equal(input.backMimeType, "image/jpeg");
-    return {
-      analysis: simulatedMatchAnalysis(s),
-      durationMs: 0,
-      frontShaPrefix: FRONT_SHA256.slice(0, 12),
-      backShaPrefix: BACK_SHA256.slice(0, 12),
-    };
-  };
-}
-
-/** SIMULATED Gemini outage: throws exactly like the real adapter on 429/5xx. */
-async function simulatedUnavailableGemini(_input: GeminiInput): Promise<GeminiCallResult> {
-  throw new GeminiUnavailableError(
-    "SIMULATED Gemini outage — stubbed adapter, no live Google call",
-  );
-}
-
 // ── Harness state ───────────────────────────────────────────────────────────
 
 const pg = await getPglite();
@@ -369,6 +314,13 @@ async function dbq(
 ): Promise<Record<string, unknown>[]> {
   return (await pg.query(text, params)).rows as Record<string, unknown>[];
 }
+
+/** The harness's real PGLite-backed DbPort — passed explicitly to every
+ * activation / activation-OTP call, whose default `db` is the app
+ * singleton (`getSql()`), NOT this isolated test database. */
+const dbPort: DbPort = {
+  query: async (text, params = []) => dbq(text, params),
+};
 
 async function profileStatus(userId: string): Promise<string | null> {
   const rows = await dbq(`select status from student_profiles where user_id = $1`, [
@@ -393,6 +345,15 @@ async function emailVerified(userId: string): Promise<boolean> {
   return rows[0]?.emailVerified === true;
 }
 
+async function activatedAt(userId: string): Promise<string | null> {
+  const rows = await dbq(
+    `select activated_at from student_profiles where user_id = $1`,
+    [userId],
+  );
+  const value = rows[0]?.activated_at;
+  return value === null || value === undefined ? null : String(value);
+}
+
 /** A 6-digit code guaranteed different from `real` (wrong-code probes). */
 function wrongCode(real: string | null): string {
   return real === "000000" ? "000001" : "000000";
@@ -403,13 +364,18 @@ function asRegistrationError(err: unknown): RegistrationError {
   return err as RegistrationError;
 }
 
+function asCodedError(err: unknown): { code?: string; status?: number } {
+  return err as { code?: string; status?: number };
+}
+
 // Real Better Auth instance over the SAME PGLite, built here because the
 // app singleton (`src/lib/auth/server.ts`) cannot be imported under plain
 // `node --test` (extensionless imports). Same library, same config values
 // as the app singleton: email / password only, `disableSignUp: true`,
-// 7-day sessions refreshed at most daily, session-cookie cache disabled
-// (revocation must be immediate), bearer plugin (the preview's token
-// path). Secret is random per run, test-only, and never logged.
+// `requireEmailVerification: true`, 7-day sessions refreshed at most
+// daily, session-cookie cache disabled (revocation must be immediate),
+// bearer plugin (the preview's token path). Secret is random per run,
+// test-only, and never logged.
 //
 // DIALECT NOTE: the Kysely dialect below is a test-local transcription
 // of the app's own `src/lib/auth/pglite-dialect.ts` — same lazy client,
@@ -550,7 +516,11 @@ class TestPGliteConnection implements DatabaseConnection {
 const testAuth = betterAuth({
   secret: randomBytes(32).toString("hex"),
   database: testPgliteDialect(() => getPglite()),
-  emailAndPassword: { enabled: true, disableSignUp: true },
+  emailAndPassword: {
+    enabled: true,
+    disableSignUp: true,
+    requireEmailVerification: true,
+  },
   session: {
     expiresIn: 60 * 60 * 24 * 7,
     updateAge: 60 * 60 * 24,
@@ -559,20 +529,43 @@ const testAuth = betterAuth({
   plugins: [bearer()],
 });
 
+type SignInAttempt =
+  | { ok: true; userId: string; token: string }
+  | { ok: false; error: unknown };
+
+/** Attempt a Better Auth sign-in, capturing the rejection instead of throwing. */
+async function attemptSignIn(s: SyntheticStudent): Promise<SignInAttempt> {
+  try {
+    const res = (await testAuth.api.signInEmail({
+      body: { email: s.personalEmail, password: s.password },
+    })) as unknown as {
+      user?: { id?: string };
+      session?: { token?: string };
+      token?: string;
+    };
+    const token = res.session?.token ?? res.token;
+    const userId = res.user?.id;
+    if (typeof token !== "string" || token.length === 0) {
+      return { ok: false, error: new Error("sign-in returned no session token") };
+    }
+    if (typeof userId !== "string" || userId.length === 0) {
+      return { ok: false, error: new Error("sign-in returned no user") };
+    }
+    return { ok: true, userId, token };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
 /** Sign in through the real Better Auth API; returns the session token. */
 async function signIn(s: SyntheticStudent): Promise<{ userId: string; token: string }> {
-  const res = (await testAuth.api.signInEmail({
-    body: { email: s.personalEmail, password: s.password },
-  })) as unknown as {
-    user?: { id?: string };
-    session?: { token?: string };
-    token?: string;
-  };
-  const token = res.session?.token ?? res.token;
-  const userId = res.user?.id;
-  assert.ok(typeof token === "string" && token.length > 0, "sign-in must return a token");
-  assert.ok(typeof userId === "string" && userId.length > 0, "sign-in must return a user");
-  return { userId, token };
+  const attempt = await attemptSignIn(s);
+  if (!attempt.ok) {
+    const detail =
+      attempt.error instanceof Error ? attempt.error.message : String(attempt.error);
+    assert.fail(`sign-in must succeed: ${detail}`);
+  }
+  return { userId: attempt.userId, token: attempt.token };
 }
 
 /** Resolve a bearer token through the real Better Auth API (null = invalid). */
@@ -592,32 +585,127 @@ async function signOut(token: string): Promise<void> {
   });
 }
 
-/** Verification-runner args for a student, using the stored fixture bytes. */
-function runnerArgs(
+// ── Activation-flow helpers (shared by the activation tests) ───────────────
+
+/**
+ * Simulate ONLY the admin decision's database effect: the request becomes
+ * `approved`. The decision itself (review CTE, audit row, approval email)
+ * is NOT proven here — it cannot be imported under plain `node --test`
+ * (see the file header) and is proven by `review.server.test.ts` + the
+ * HTTP harness. This file proves the downstream activation path.
+ */
+async function approveRequest(verificationRequestId: string): Promise<void> {
+  const moved = await dbq(
+    `update verification_requests set status = 'approved'
+      where id = $1 and status = 'pending_review' returning id`,
+    [verificationRequestId],
+  );
+  assert.equal(moved.length, 1, "approval simulation must move exactly one request");
+}
+
+async function liveActivationLinks(verificationRequestId: string): Promise<number> {
+  const rows = await dbq(
+    `select count(*)::int as n from activation_tokens
+      where verification_request_id = $1 and consumed_at is null and expires_at > now()`,
+    [verificationRequestId],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+async function liveActivationSessions(verificationRequestId: string): Promise<number> {
+  const rows = await dbq(
+    `select count(*)::int as n from activation_sessions
+      where verification_request_id = $1 and consumed_at is null and expires_at > now()`,
+    [verificationRequestId],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+/** Approve (simulated, see above) + issue the link + open it once. */
+async function approveAndOpen(
   s: SyntheticStudent,
   userId: string,
   verificationRequestId: string,
-): VerificationRunnerArgs {
+): Promise<{ linkToken: string; sessionToken: string }> {
+  await approveRequest(verificationRequestId);
+  assert.equal(await requestStatus(verificationRequestId), "approved");
+  const linkToken = await issueActivationToken(verificationRequestId, userId, {
+    db: dbPort,
+  });
+  assert.equal(await liveActivationLinks(verificationRequestId), 1, "exactly one live link");
+  assert.equal(await hasLiveActivationLink(verificationRequestId, { db: dbPort }), true);
+  const opened = await openActivationLink(linkToken, { db: dbPort });
+  assert.equal(opened.resumed, false, "first open creates a fresh session");
+  assert.equal(opened.userId, userId);
+  assert.equal(opened.email, s.personalEmail);
+  assert.equal(opened.verificationRequestId, verificationRequestId);
+  assert.equal(await requestStatus(verificationRequestId), "pending_email_verification");
+  assert.equal(await liveActivationLinks(verificationRequestId), 0, "link consumed by the open");
+  assert.equal(await liveActivationSessions(verificationRequestId), 1, "exactly one live session");
+  return { linkToken, sessionToken: opened.sessionToken };
+}
+
+/** Issue an activation OTP (what the server-function layer does after a
+ * successful open) and read the code back from the SIMULATED email. */
+async function issueOtpCode(s: SyntheticStudent, userId: string): Promise<string> {
+  assert.deepEqual(
+    await issueActivationOtp(
+      { userId, email: s.personalEmail },
+      { ip: "127.0.0.1", email, db: dbPort },
+    ),
+    { ok: true },
+  );
+  const code = email.lastCodeFor(s.personalEmail);
+  assert.ok(code, "SIMULATED email must have captured an activation code");
+  assert.match(code, /^\d{6}$/);
+  return code;
+}
+
+/** Assert the account is fully active after a successful activation OTP. */
+async function assertActivated(userId: string, verificationRequestId: string): Promise<void> {
+  assert.equal(await emailVerified(userId), true);
+  assert.equal(await profileStatus(userId), "active");
+  assert.equal(await requestStatus(verificationRequestId), "active");
+  assert.ok(await activatedAt(userId), "activated_at must be set");
+}
+
+/** Read the route-gate state for a student from the REAL database. */
+async function gateFor(userId: string): Promise<SessionGate> {
+  const profileRows = await dbq(
+    `select status from student_profiles where user_id = $1`,
+    [userId],
+  );
+  const requestRows = await dbq(
+    `select status from verification_requests where user_id = $1 order by submitted_at desc limit 1`,
+    [userId],
+  );
+  const adminRows = await dbq(
+    `select 1 from admin_roles where user_id = $1 limit 1`,
+    [userId],
+  );
   return {
-    verificationRequestId,
+    mode: "live",
+    devMode: false,
+    signedIn: true,
     userId,
-    registration: {
-      fullName: s.fullName,
-      studentId: s.studentId,
-      department: s.department,
-      batch: s.batch,
-    },
-    front: { bytes: FRONT_PNG, mimeType: "image/png" },
-    back: { bytes: BACK_JPEG, mimeType: "image/jpeg" },
-    frontSha256: FRONT_SHA256,
-    backSha256: BACK_SHA256,
+    studentStatus:
+      profileRows.length > 0 ? String(profileRows[0].status) : null,
+    requestStatus:
+      requestRows.length > 0 ? String(requestRows[0].status) : null,
+    isAdmin: adminRows.length > 0,
   };
 }
 
 // Per-student workflow state, filled in as the narrative runs.
 const ctx: Record<
   string,
-  { userId: string; verificationRequestId: string }
+  {
+    userId: string;
+    verificationRequestId: string;
+    linkToken?: string;
+    sessionToken?: string;
+    code?: string;
+  }
 > = {};
 
 describe("E2E registration/auth (real PGLite + real handlers, SIMULATED providers)", () => {
@@ -633,18 +721,22 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
       "0004_verification_status_tokens.sql",
       "0005_indexes.sql",
       // 0006-0011 are reserved for the in-progress faculty migrations
-      // (stashed 2026-11-28); 0012 records Gemini consent.
+      // (stashed 2026-11-28); 0012 records Gemini consent (legacy
+      // column, still applied); 0013 adds the activation link/session
+      // tables, the 'activation' OTP purpose and the
+      // pending_email_verification/active request states.
       "0012_gemini_consent.sql",
+      "0013_activation.sql",
     ]) {
       await pg.exec(readFileSync(join(root, "migrations", name), "utf8"));
     }
-    resetSignupOtpLimits();
+    resetActivationOtpLimits();
     resetPasswordResetLimits();
     // Sanity: the auth tables the Better Auth instance needs must exist.
     const tables = await dbq(
-      `select table_name from information_schema.tables where table_schema = 'public' and table_name in ('user', 'account', 'session', 'student_profiles', 'verification_requests', 'otp_codes', 'id_documents', 'verification_status_tokens', 'admin_roles')`,
+      `select table_name from information_schema.tables where table_schema = 'public' and table_name in ('user', 'account', 'session', 'student_profiles', 'verification_requests', 'otp_codes', 'id_documents', 'verification_status_tokens', 'admin_roles', 'activation_tokens', 'activation_sessions')`,
     );
-    assert.equal(tables.length, 9, "all nine workflow tables must exist after migrations");
+    assert.equal(tables.length, 11, "all eleven workflow tables must exist after migrations");
   });
 
   after(async () => {
@@ -667,6 +759,20 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     );
     assert.equal(accounts.length, 1);
     assert.equal(accounts[0]?.providerId, "credential");
+    // No OTP is issued at registration in the new flow (OTP is
+    // OTP-on-approval, after the activation link is opened).
+    const otpRows = await dbq(
+      `select id from otp_codes where user_id = $1`,
+      [result.userId],
+    );
+    assert.equal(otpRows.length, 0, "registration must issue no OTP");
+    // No Gemini consent is recorded: `registerStudent` no longer inserts
+    // `gemini_consent` (Gemini is removed; the column keeps its default).
+    const consentRows = await dbq(
+      `select gemini_consent from verification_requests where id = $1`,
+      [result.verificationRequestId],
+    );
+    assert.equal(consentRows[0]?.gemini_consent, false, "no gemini_consent recorded");
   });
 
   it("E2E-02 duplicate email AND duplicate student ID return the single generic 409 (SEC-29)", async () => {
@@ -755,22 +861,32 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     );
   });
 
-  it("E2E-04 signup OTP (SIMULATED email): wrong code 400, resend cooldown 429, correct code verifies", async () => {
+  it("E2E-04 activation OTP after approval (SIMULATED email): wrong code 400, resend cooldown 429, correct code activates", async () => {
     const s = STUDENTS.one;
-    const { userId } = ctx.one;
-    await issueSignupOtp(
-      { userId, email: s.personalEmail },
-      { ip: "127.0.0.1", email },
+    const { userId, verificationRequestId } = ctx.one;
+    // Registration issued no OTP (proven in E2E-01) and approval has not
+    // happened yet: no activation OTP exists for this student.
+    assert.equal(
+      Number(
+        (await dbq(`select count(*)::int as n from otp_codes where user_id = $1 and purpose = 'activation'`, [userId]))[0]?.n ?? 0,
+      ),
+      0,
     );
-    const code = email.lastCodeFor(s.personalEmail);
-    assert.ok(code, "SIMULATED email must have captured a code");
-    assert.match(code, /^\d{6}$/);
+    // Admin approval is simulated by its database effect only (see
+    // `approveRequest`); the decision itself is proven elsewhere.
+    const { linkToken, sessionToken } = await approveAndOpen(s, userId, verificationRequestId);
+    ctx.one.linkToken = linkToken;
+    ctx.one.sessionToken = sessionToken;
+    // The OTP is issued explicitly after the open (what the
+    // server-function layer does — `openActivationLink` does not issue it).
+    const code = await issueOtpCode(s, userId);
+    ctx.one.code = code;
     assert.equal(email.sent.filter((m) => m.to === s.personalEmail).length, 1);
-    // Wrong code -> same 400 as an expired/missing code, email stays unverified.
+    // Wrong code -> same 400 as an expired/missing code, account stays inactive.
     await assert.rejects(
-      () => verifySignupOtp({ userId, code: wrongCode(code) }),
+      () => verifyActivationOtp({ sessionToken, code: wrongCode(code) }, { db: dbPort }),
       (err: unknown) => {
-        const e = err as { code?: string; status?: number };
+        const e = asCodedError(err);
         assert.equal(e.code, "OTP_INVALID_OR_EXPIRED");
         assert.equal(e.status, 400);
         return true;
@@ -779,240 +895,270 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     assert.equal(await emailVerified(userId), false);
     // Immediate resend -> 429 cooldown (60 s/email).
     await assert.rejects(
-      () => resendSignupOtp(userId, { ip: "127.0.0.1", email }),
+      () => resendActivationOtp(sessionToken, { ip: "127.0.0.1", email, db: dbPort }),
       (err: unknown) => {
-        const e = err as { code?: string; status?: number };
+        const e = asCodedError(err);
         assert.equal(e.code, "OTP_COOLDOWN");
         assert.equal(e.status, 429);
         return true;
       },
     );
-    // Correct code -> verified. Only now may automated activation happen.
-    assert.deepEqual(await verifySignupOtp({ userId, code }), { ok: true });
-    assert.equal(await emailVerified(userId), true);
-    // The code is consumed: replaying it fails with the same 400.
-    await assert.rejects(
-      () => verifySignupOtp({ userId, code }),
-      (err: unknown) => {
-        assert.equal((err as { code?: string }).code, "OTP_INVALID_OR_EXPIRED");
-        return true;
-      },
+    // Correct code -> the account activates: email verified, profile
+    // active, request active, activated_at set. Only now may the student
+    // sign in.
+    assert.deepEqual(
+      await verifyActivationOtp({ sessionToken, code }, { db: dbPort }),
+      { ok: true },
     );
+    await assertActivated(userId, verificationRequestId);
+    // The OTP row and the activation session are both consumed.
+    const otpRows = await dbq(
+      `select consumed_at from otp_codes where user_id = $1 and purpose = 'activation'`,
+      [userId],
+    );
+    assert.equal(otpRows.length, 1);
+    assert.ok(otpRows[0]?.consumed_at !== null, "OTP row consumed");
+    const sessionRows = await dbq(
+      `select consumed_at from activation_sessions where verification_request_id = $1`,
+      [verificationRequestId],
+    );
+    assert.equal(sessionRows.length, 1);
+    assert.ok(sessionRows[0]?.consumed_at !== null, "activation session consumed");
+    // The activation wrote its audit row.
+    const auditRows = await dbq(
+      `select action from audit_logs where target_user_id = $1 and action = 'ACTIVATION_COMPLETED'`,
+      [userId],
+    );
+    assert.equal(auditRows.length, 1);
   });
 
-  it("E2E-05 expired signup OTP fails with the same 400 (no oracle)", async () => {
+  it("E2E-05 expired activation OTP fails with the same 400 (no oracle)", async () => {
     const s = STUDENTS.two;
     const result = await registerStudent(registrationInput(s));
     ctx.two = { userId: result.userId, verificationRequestId: result.verificationRequestId };
-    await issueSignupOtp(
-      { userId: result.userId, email: s.personalEmail },
-      { ip: "127.0.0.1", email },
+    const { linkToken, sessionToken } = await approveAndOpen(
+      s,
+      result.userId,
+      result.verificationRequestId,
     );
-    const code = email.lastCodeFor(s.personalEmail);
-    assert.ok(code, "SIMULATED email must have captured a code");
+    ctx.two.linkToken = linkToken;
+    ctx.two.sessionToken = sessionToken;
+    const code = await issueOtpCode(s, result.userId);
+    ctx.two.code = code;
+    // A wrong code and an expired code must be indistinguishable: both
+    // return the same 400. Probe the wrong code first and record it.
+    let wrongCodeError = "";
+    await assert.rejects(
+      () => verifyActivationOtp({ sessionToken, code: wrongCode(code) }, { db: dbPort }),
+      (err: unknown) => {
+        wrongCodeError = asCodedError(err).code ?? "";
+        assert.equal(wrongCodeError, "OTP_INVALID_OR_EXPIRED");
+        assert.equal(asCodedError(err).status, 400);
+        return true;
+      },
+    );
     // Expire the row directly (test manipulation of its own isolated DB).
     await dbq(
       `update otp_codes set expires_at = now() - interval '1 minute'
-        where user_id = $1 and purpose = 'signup_email'`,
+        where user_id = $1 and purpose = 'activation'`,
       [result.userId],
     );
     await assert.rejects(
-      () => verifySignupOtp({ userId: result.userId, code }),
+      () => verifyActivationOtp({ sessionToken, code }, { db: dbPort }),
       (err: unknown) => {
-        const e = err as { code?: string; status?: number };
+        const e = asCodedError(err);
         assert.equal(e.code, "OTP_INVALID_OR_EXPIRED");
         assert.equal(e.status, 400);
+        assert.equal(e.code, wrongCodeError, "expired and wrong codes share one code");
         return true;
       },
     );
     assert.equal(await emailVerified(result.userId), false);
+    assert.equal(await profileStatus(result.userId), "pending_review");
+    assert.equal(await requestStatus(result.verificationRequestId), "pending_email_verification");
   });
 
-  it("E2E-06a Gemini MATCH stub auto-verifies the email-verified student", async () => {
-    const s = STUDENTS.one;
-    const { userId, verificationRequestId } = ctx.one;
-    const outcome = await attemptVerification(runnerArgs(s, userId, verificationRequestId), (args) =>
-      runVerificationWithImages(args, { analyzeIdCardImpl: simulatedMatchGemini(s) }),
-    );
-    assert.equal(outcome.outcome, "decided");
-    if (outcome.outcome !== "decided") return;
-    assert.equal(outcome.decision.decision, "AUTO_VERIFY");
-    assert.equal(outcome.requestStatus, "auto_verified");
-    assert.equal(await requestStatus(verificationRequestId), "auto_verified");
-    assert.equal(await profileStatus(userId), "active");
-  });
-
-  it("E2E-06b Gemini MATCH stub before email verify routes to manual review (G1 gate), then retry auto-verifies", async () => {
-    const s = STUDENTS.two;
-    const { userId, verificationRequestId } = ctx.two;
-    // Upload first (the runner only ever sees stored bytes).
-    await uploadIdDocuments(
-      {
-        userId,
-        verificationRequestId,
-        front: { bytes: FRONT_PNG, mimeType: "image/png" },
-        back: { bytes: BACK_JPEG, mimeType: "image/jpeg" },
-      },
-      {
-        storage: {
-          save: async (input) => {
-            const saved = await storage.put(input.key, input.bytes, input.mimeType);
-            return { key: saved.key };
-          },
-          delete: async (key) => {
-            await storage.delete(key);
-          },
-        },
-      },
-    );
-    // Email still unverified (E2E-05): the G1 gate must reroute AUTO_VERIFY.
-    const gated = await attemptVerification(runnerArgs(s, userId, verificationRequestId), (args) =>
-      runVerificationWithImages(args, { analyzeIdCardImpl: simulatedMatchGemini(s) }),
-    );
-    assert.equal(gated.outcome, "decided");
-    if (gated.outcome !== "decided") return;
-    assert.equal(gated.decision.decision, "PENDING_REVIEW");
-    assert.ok(gated.decision.reasons.includes("email_not_verified"));
-    assert.equal(gated.requestStatus, "manual_review");
-    assert.equal(await requestStatus(verificationRequestId), "manual_review");
-    assert.equal(await profileStatus(userId), "pending_review");
-    // Verify the email (fresh code; the cooldown from E2E-05 is reset via
-    // the test helper — the limit itself was already proven in E2E-04).
-    resetSignupOtpLimits();
-    await issueSignupOtp({ userId, email: s.personalEmail }, { ip: "127.0.0.1", email });
-    const code = email.lastCodeFor(s.personalEmail);
-    assert.ok(code);
-    assert.deepEqual(await verifySignupOtp({ userId, code }), { ok: true });
-    assert.equal(await emailVerified(userId), true);
-    // Retry on the still-decidable manual_review request -> auto-verify.
-    const retried = await attemptVerification(
-      runnerArgs(s, userId, verificationRequestId),
-      (args) => runVerificationWithImages(args, { analyzeIdCardImpl: simulatedMatchGemini(s) }),
-    );
-    assert.equal(retried.outcome, "decided");
-    if (retried.outcome !== "decided") return;
-    assert.equal(retried.decision.decision, "AUTO_VERIFY");
-    assert.equal(await requestStatus(verificationRequestId), "auto_verified");
-    assert.equal(await profileStatus(userId), "active");
-  });
-
-  it("E2E-07 Gemini UNAVAILABLE stub leaves the request pending_review, never auto-verified", async () => {
+  it("E2E-06 activation link resilience: re-opening the link while the session is live returns a rotated session (no second session)", async () => {
     const s = STUDENTS.three;
     const result = await registerStudent(registrationInput(s));
     ctx.three = { userId: result.userId, verificationRequestId: result.verificationRequestId };
-    await uploadIdDocuments(
-      {
-        userId: result.userId,
-        verificationRequestId: result.verificationRequestId,
-        front: { bytes: FRONT_PNG, mimeType: "image/png" },
-        back: { bytes: BACK_JPEG, mimeType: "image/jpeg" },
-      },
-      {
-        storage: {
-          save: async (input) => {
-            const saved = await storage.put(input.key, input.bytes, input.mimeType);
-            return { key: saved.key };
-          },
-          delete: async (key) => {
-            await storage.delete(key);
-          },
-        },
-      },
+    // No ID upload is needed for the activation path itself; upload is
+    // already proven in E2E-03.
+    const { linkToken, sessionToken: sessionA } = await approveAndOpen(
+      s,
+      result.userId,
+      result.verificationRequestId,
     );
-    const outcome = await attemptVerification(
-      runnerArgs(s, result.userId, result.verificationRequestId),
-      (args) => runVerificationWithImages(args, { analyzeIdCardImpl: simulatedUnavailableGemini }),
+    ctx.three.linkToken = linkToken;
+    // Re-open the SAME (now consumed) link while session A is live:
+    // the session is ROTATED — a new plaintext, resumed: true.
+    const reopened = await openActivationLink(linkToken, { db: dbPort });
+    assert.equal(reopened.resumed, true);
+    assert.notEqual(reopened.sessionToken, sessionA, "rotated session must differ");
+    assert.equal(reopened.userId, result.userId);
+    assert.equal(reopened.verificationRequestId, result.verificationRequestId);
+    // Exactly ONE live session exists for the request, and it is the new
+    // one — the old session was consumed by the rotation, never a second
+    // independent session.
+    assert.equal(await liveActivationSessions(result.verificationRequestId), 1);
+    const oldSessionRows = await dbq(
+      `select consumed_at from activation_sessions where session_token_hash = $1`,
+      [hashActivationSessionToken(sessionA)],
     );
-    assert.equal(outcome.outcome, "unavailable");
-    if (outcome.outcome !== "unavailable") return;
-    assert.equal(outcome.reason, "VERIFICATION_UNAVAILABLE");
-    assert.equal(await requestStatus(result.verificationRequestId), "pending_review");
-    assert.equal(await profileStatus(result.userId), "pending_review");
-  });
+    assert.equal(oldSessionRows.length, 1);
+    assert.ok(oldSessionRows[0]?.consumed_at !== null, "old session consumed by rotation");
+    const newSessionRows = await dbq(
+      `select consumed_at from activation_sessions where session_token_hash = $1`,
+      [hashActivationSessionToken(reopened.sessionToken)],
+    );
+    assert.equal(newSessionRows.length, 1);
+    assert.equal(newSessionRows[0]?.consumed_at, null, "new session is live");
+    // The OTP verifies with the NEW (rotated) session token.
+    const code = await issueOtpCode(s, result.userId);
+    assert.deepEqual(
+      await verifyActivationOtp({ sessionToken: reopened.sessionToken, code }, { db: dbPort }),
+      { ok: true },
+    );
+    await assertActivated(result.userId, result.verificationRequestId);
+    ctx.three.sessionToken = reopened.sessionToken;
+    ctx.three.code = code;
 
-  it("E2E-08 status token: pending polls without consuming; concurrent terminal reads deliver exactly once (SEC-30)", async () => {
-    // Pending request (student three): polling must not consume the token.
-    const pendingToken = await issueVerificationStatusToken(ctx.three.verificationRequestId);
-    const first = await getVerificationStatusByToken(pendingToken);
-    assert.equal(first.status, "pending_review");
-    assert.equal(first.studentStatus, "pending_review");
-    const second = await getVerificationStatusByToken(pendingToken);
-    assert.equal(second.status, "pending_review");
-    // Unknown token -> the same 404 (no oracle).
+    // Expired session: a fresh student whose session has expired cannot
+    // re-open the link — the generic invalid-link error, no oracle.
+    const s4 = STUDENTS.four;
+    const result4 = await registerStudent(registrationInput(s4));
+    ctx.four = { userId: result4.userId, verificationRequestId: result4.verificationRequestId };
+    const opened4 = await approveAndOpen(
+      s4,
+      result4.userId,
+      result4.verificationRequestId,
+    );
+    ctx.four.linkToken = opened4.linkToken;
+    ctx.four.sessionToken = opened4.sessionToken;
+    await dbq(
+      `update activation_sessions set expires_at = now() - interval '1 minute'
+        where verification_request_id = $1 and consumed_at is null`,
+      [result4.verificationRequestId],
+    );
     await assert.rejects(
-      () => getVerificationStatusByToken("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+      () => openActivationLink(opened4.linkToken, { db: dbPort }),
       (err: unknown) => {
-        assert.ok(err instanceof VerificationStatusNotFoundError);
-        assert.equal((err as { status: number }).status, 404);
+        assert.ok(err instanceof ActivationError);
+        assert.equal(asCodedError(err).code, ACTIVATION_LINK_INVALID);
+        assert.equal(asCodedError(err).status, 404);
         return true;
       },
     );
-    // Terminal request (student one, auto_verified): two CONCURRENT reads
-    // against the real PGLite must deliver exactly once.
-    const terminalToken = await issueVerificationStatusToken(ctx.one.verificationRequestId);
-    const outcomes = await Promise.allSettled([
-      getVerificationStatusByToken(terminalToken),
-      getVerificationStatusByToken(terminalToken),
-    ]);
-    const fulfilled = outcomes.filter((o) => o.status === "fulfilled");
-    const rejected = outcomes.filter((o) => o.status === "rejected");
-    assert.equal(fulfilled.length, 1, "exactly one concurrent terminal read is delivered");
-    assert.equal(rejected.length, 1, "the loser gets a 404, not a second delivery");
-    assert.equal(
-      (fulfilled[0] as PromiseFulfilledResult<{ status: string }>).value.status,
-      "auto_verified",
-    );
-    const loser = (rejected[0] as PromiseRejectedResult).reason as unknown;
-    assert.ok(loser instanceof VerificationStatusNotFoundError);
-    assert.equal((loser as { status: number }).status, 404);
-    // A later refresh is 404 too — the decision was delivered once.
+    // Student four is left approved-but-not-email-verified (request
+    // pending_email_verification, email unverified) — the gate case
+    // E2E-12 needs.
+    assert.equal(await requestStatus(result4.verificationRequestId), "pending_email_verification");
+    assert.equal(await emailVerified(result4.userId), false);
+  });
+
+  it("E2E-08 reused activation link and OTP are rejected", async () => {
+    const s = STUDENTS.one;
+    const { userId, verificationRequestId, linkToken, sessionToken, code } = ctx.one;
+    assert.ok(linkToken && sessionToken && code, "E2E-04 must have stored the activation material");
+    assert.equal(await requestStatus(verificationRequestId), "active");
+    // Re-opening the link after a successful activation is rejected: the
+    // link is consumed and the account is already active. The code is
+    // one of the two documented rejections, never a new session.
     await assert.rejects(
-      () => getVerificationStatusByToken(terminalToken),
+      () => openActivationLink(linkToken, { db: dbPort }),
       (err: unknown) => {
-        assert.ok(err instanceof VerificationStatusNotFoundError);
+        const e = asCodedError(err);
+        assert.ok(
+          e.code === ACTIVATION_LINK_INVALID || e.code === ACTIVATION_ALREADY_ACTIVE,
+          `expected ${ACTIVATION_LINK_INVALID} or ${ACTIVATION_ALREADY_ACTIVE}, got ${e.code}`,
+        );
+        assert.ok(e.status === 404 || e.status === 409);
         return true;
       },
     );
-  });
-
-  it("E2E-09 login -> own status + own image -> logout -> session invalid", async () => {
-    const s = STUDENTS.two;
-    const { userId, verificationRequestId } = ctx.two;
-    assert.equal((await sessionRowsFor(userId)).length, 0, "no session before login");
-    const { token } = await signIn(s);
-    assert.equal((await getSessionUserId(token))?.userId, userId);
-    assert.equal((await sessionRowsFor(userId)).length, 1, "exactly one session row after login");
-    // Authenticated session use: own status + own image.
-    const status = await getVerificationStatus(userId);
-    assert.equal(status.status, "auto_verified");
-    assert.equal(status.studentStatus, "active");
-    assert.equal(status.emailVerified, true);
-    const headers: Record<string, string> = {};
-    const image = await getMyIdImageImpl(
-      { id: verificationRequestId, side: "front" },
-      userId,
-      {
-        storage,
-        setResponseHeader: (name, value) => {
-          headers[name.toLowerCase()] = value;
-        },
+    assert.equal(await liveActivationSessions(verificationRequestId), 0, "no live session after reuse");
+    // A second verify with the SAME code is rejected. NOTE (deviation
+    // from the brief's expectation of 400 OTP_INVALID_OR_EXPIRED): the
+    // activation session was consumed when the OTP activated the
+    // account, so `verifyActivationOtp` fails at session resolution
+    // BEFORE it ever looks the code up, and reports the session's
+    // generic 404 `VERIFICATION_NOT_FOUND`. The code is still
+    // unusable — the rejection is proven here with the code the
+    // implementation actually returns.
+    await assert.rejects(
+      () => verifyActivationOtp({ sessionToken, code }, { db: dbPort }),
+      (err: unknown) => {
+        const e = asCodedError(err);
+        assert.equal(e.code, "VERIFICATION_NOT_FOUND");
+        assert.equal(e.status, 404);
+        return true;
       },
     );
-    assert.equal(image.fileId.length > 0, true);
-    assert.equal(image.contentType, "image/png");
-    assert.ok(image.signedUrl?.startsWith("https://simulated-storage.invalid/"));
-    assert.equal(image.expiresInSeconds, 900);
-    assert.equal(headers["cache-control"], "no-store, private");
-    // Logout revokes the session: the token stops resolving and the row is gone.
+    assert.equal(await emailVerified(userId), true, "account stays active");
+    assert.equal(await profileStatus(userId), "active");
+    void s;
+  });
+
+  it("E2E-09 pending student cannot log in; active student can log in and the gate allows the dashboard; logout invalidates the session", async () => {
+    // (a) A pending student (registered, never approved) attempting
+    // Better Auth sign-in is DENIED — `requireEmailVerification: true`
+    // — and no session is created.
+    const s5 = STUDENTS.five;
+    const result5 = await registerStudent(registrationInput(s5));
+    ctx.five = { userId: result5.userId, verificationRequestId: result5.verificationRequestId };
+    assert.equal((await sessionRowsFor(result5.userId)).length, 0, "no session before login");
+    const denied = await attemptSignIn(s5);
+    assert.equal(denied.ok, false, "pending student sign-in must be denied");
+    if (!denied.ok) {
+      const message = denied.error instanceof Error ? denied.error.message : String(denied.error);
+      assert.match(message, /verif/i, "denial must mention email verification");
+    }
+    assert.equal((await sessionRowsFor(result5.userId)).length, 0, "denied sign-in creates no session");
+    assert.equal(await emailVerified(result5.userId), false);
+
+    // (b) Complete the activation for student two (approved in E2E-05,
+    // session still live, OTP expired there): resend a fresh code via
+    // the live session and verify it. The cooldown from E2E-05 is
+    // cleared with the test helper — the cooldown itself was already
+    // proven in E2E-04.
+    const s2 = STUDENTS.two;
+    const { userId: userId2, verificationRequestId: requestId2 } = ctx.two;
+    const sessionToken2 = ctx.two.sessionToken;
+    assert.ok(sessionToken2, "E2E-05 must have stored the live session token");
+    resetActivationOtpLimits();
+    assert.deepEqual(
+      await resendActivationOtp(sessionToken2, { ip: "127.0.0.1", email, db: dbPort }),
+      { ok: true, alreadyVerified: false },
+    );
+    const code2 = email.lastCodeFor(s2.personalEmail);
+    assert.ok(code2, "SIMULATED email must have captured the resent code");
+    assert.match(code2, /^\d{6}$/);
+    assert.deepEqual(
+      await verifyActivationOtp({ sessionToken: sessionToken2, code: code2 }, { db: dbPort }),
+      { ok: true },
+    );
+    await assertActivated(userId2, requestId2);
+    // The same student now signs in successfully, and the gate allows
+    // the student area (fed with gate state read from the REAL database).
+    assert.equal((await sessionRowsFor(userId2)).length, 0, "no session before login");
+    const { token } = await signIn(s2);
+    assert.equal((await getSessionUserId(token))?.userId, userId2);
+    assert.equal((await sessionRowsFor(userId2)).length, 1, "exactly one session row after login");
+    assert.equal(classifyGate(await gateFor(userId2), "student"), "allow");
+
+    // (c) Logout revokes the session: the token stops resolving and the
+    // row is gone.
     await signOut(token);
     assert.equal(await getSessionUserId(token), null);
-    assert.equal((await sessionRowsFor(userId)).length, 0, "no session row after logout");
+    assert.equal((await sessionRowsFor(userId2)).length, 0, "no session row after logout");
   });
 
   it("E2E-10 admin suspend revokes the live session; the gate refuses afterwards (SEC-33)", async () => {
     const s = STUDENTS.one;
     const { userId, verificationRequestId } = ctx.one;
     // Seed a platform admin (user row required by the admin_roles FK).
+    // `emailVerified = true` mirrors `scripts/bootstrap-admin.mjs`, so
+    // the admin is unaffected by `requireEmailVerification: true`.
     const adminId = randomUUID();
     const now = new Date().toISOString();
     await dbq(
@@ -1029,22 +1175,19 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     await assert.rejects(
       () =>
         suspendStudentImpl({ userId, reason: "E2E probe" }, randomUUID(), {
-          db: {
-            query: async (text, params = []) => dbq(text, params),
-          },
+          db: dbPort,
         }),
       (err: unknown) => {
         assert.equal((err as { status?: number }).status, 403);
         return true;
       },
     );
-    // Live session first, then suspend.
+    // Live session first, then suspend. Student one was activated in
+    // E2E-04, so suspend (active-only) applies and sign-in works.
     const { token } = await signIn(s);
     assert.equal((await getSessionUserId(token))?.userId, userId);
     const result = await suspendStudentImpl({ userId, reason: "E2E suspend probe" }, adminId, {
-      db: {
-        query: async (text, params = []) => dbq(text, params),
-      },
+      db: dbPort,
     });
     assert.deepEqual(result, { userId, status: "suspended" });
     assert.equal(await profileStatus(userId), "suspended");
@@ -1053,7 +1196,7 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     assert.equal((await sessionRowsFor(userId)).length, 0);
     // The live check refuses every student action, even with a valid id.
     await assert.rejects(
-      () => requireActiveStudent(userId, { query: async (t, p = []) => dbq(t, p) }),
+      () => requireActiveStudent(userId, dbPort),
       (err: unknown) => {
         assert.ok(err instanceof StudentSuspendedError);
         assert.equal((err as { status: number }).status, 403);
@@ -1061,50 +1204,33 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
         return true;
       },
     );
-    await assert.rejects(
-      () =>
-        getMyIdImageImpl({ id: verificationRequestId, side: "front" }, userId, {
-          storage,
-          setResponseHeader: () => undefined,
-        }),
-      (err: unknown) => {
-        assert.ok(err instanceof StudentSuspendedError);
-        return true;
-      },
-    );
     // A FRESH sign-in still mints a session at the auth layer (Better Auth
     // does not know profile status) — but the route gate refuses it: the
-    // student is sent to /verification, never the dashboard.
+    // student is sent to /login, never the dashboard. (The old
+    // "verification" decision no longer exists.)
     const fresh = await signIn(s);
     assert.equal((await getSessionUserId(fresh.token))?.userId, userId);
-    const gate: SessionGate = {
-      mode: "live",
-      devMode: false,
-      signedIn: true,
-      userId,
-      studentStatus: await profileStatus(userId),
-      isAdmin: false,
-    };
-    assert.equal(classifyGate(gate, "student"), "verification");
+    const gate = await gateFor(userId);
+    assert.equal(classifyGate(gate, "student"), "login");
     assert.equal(classifyGate(gate, "admin"), "dashboard");
     await signOut(fresh.token);
     // Second suspend is a no-op reported as already suspended.
     await assert.rejects(
       () =>
         suspendStudentImpl({ userId }, adminId, {
-          db: {
-            query: async (text, params = []) => dbq(text, params),
-          },
+          db: dbPort,
         }),
       /ALREADY_SUSPENDED/,
     );
+    void verificationRequestId;
   });
 
   it("E2E-11 password recovery: wrong code fails; reset works; old password + old sessions die", async () => {
     const s = STUDENTS.two;
     const { userId } = ctx.two;
     resetPasswordResetLimits();
-    // Keep a live session to prove revocation.
+    // Keep a live session to prove revocation. Student two was
+    // activated in E2E-09, so sign-in works.
     const { token: oldToken } = await signIn(s);
     assert.equal((await getSessionUserId(oldToken))?.userId, userId);
     await requestReset(s.personalEmail, { ip: "127.0.0.1", email });
@@ -1133,46 +1259,36 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     await signOut(after.token);
   });
 
-  it("E2E-12 cross-student image access 404s; unknown id 404s; bad side 400s", async () => {
-    const { userId: ownerId, verificationRequestId } = ctx.two;
-    const otherId = ctx.three.userId;
-    assert.notEqual(otherId, ownerId);
-    await assert.rejects(
-      () =>
-        getMyIdImageImpl({ id: verificationRequestId, side: "front" }, otherId, {
-          storage,
-          setResponseHeader: () => undefined,
-        }),
-      (err: unknown) => {
-        assert.ok(err instanceof StudentImageNotFoundError);
-        assert.equal((err as { status: number }).status, 404);
-        return true;
-      },
+  it("E2E-12 pending, rejected, and unverified students cannot access the Dashboard (gate)", async () => {
+    // Pending student (registered in E2E-09, never approved).
+    const five = ctx.five;
+    assert.equal(await profileStatus(five.userId), "pending_review");
+    assert.equal(classifyGate(await gateFor(five.userId), "student"), "login");
+    // Rejected student: the same student's profile + request are set to
+    // 'rejected' directly in SQL (the reject decision itself is proven
+    // by review.server.test.ts + the HTTP harness, as in E2E-04/05).
+    await dbq(`update student_profiles set status = 'rejected' where user_id = $1`, [
+      five.userId,
+    ]);
+    await dbq(
+      `update verification_requests set status = 'rejected' where id = $1`,
+      [five.verificationRequestId],
     );
-    await assert.rejects(
-      () =>
-        getMyIdImageImpl({ id: randomUUID(), side: "front" }, ownerId, {
-          storage,
-          setResponseHeader: () => undefined,
-        }),
-      (err: unknown) => {
-        assert.ok(err instanceof StudentImageNotFoundError);
-        return true;
-      },
-    );
-    await assert.rejects(
-      () =>
-        getMyIdImageImpl(
-          { id: verificationRequestId, side: "middle" as "front" },
-          ownerId,
-          { storage, setResponseHeader: () => undefined },
-        ),
-      (err: unknown) => {
-        assert.ok(err instanceof StudentImageInvalidInputError);
-        assert.equal((err as { status: number }).status, 400);
-        return true;
-      },
-    );
+    assert.equal(await profileStatus(five.userId), "rejected");
+    assert.equal(classifyGate(await gateFor(five.userId), "student"), "login");
+    // Approved-but-not-email-verified student (student four, E2E-06:
+    // request pending_email_verification, email unverified, session expired).
+    const four = ctx.four;
+    assert.equal(await requestStatus(four.verificationRequestId), "pending_email_verification");
+    assert.equal(await emailVerified(four.userId), false);
+    assert.equal(classifyGate(await gateFor(four.userId), "student"), "login");
+    // Active student: the gate allows the student area.
+    const three = ctx.three;
+    assert.equal(await profileStatus(three.userId), "active");
+    assert.equal(classifyGate(await gateFor(three.userId), "student"), "allow");
+    // (Sign-in denial for the unverified states is already proven in
+    // E2E-09 for pending; this test asserts the gate, not a second
+    // sign-in.)
   });
 
   it("E2E-13 native sign-up is disabled: signUpEmail rejects, creates no user; mount predicate matches", async () => {

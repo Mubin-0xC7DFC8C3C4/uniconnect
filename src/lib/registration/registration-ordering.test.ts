@@ -8,15 +8,21 @@ import {
 import { RegistrationError } from "./register.server.ts";
 
 /**
- * Registration ordering (2026-11-29 registration-flow fix).
+ * Registration ordering (2026-11-29 registration-workflow redesign).
  *
  * Proves the invariant the flow depends on: a genuine image-validation
- * failure creates NO account and sends NO OTP, and a storage/upload
- * failure sends NO OTP either. The OTP is issued only after the account
- * AND both images exist. No real student document is used — the images
- * are 7-byte magic-byte buffers, the OTP is a fake, and nothing is sent
- * anywhere. Gemini is not involved: the fake verification attempt
- * reports `not_attempted` (the production gate is closed).
+ * failure creates NO account, and a storage/upload failure after the
+ * account was created is COMPENSATED by deleting the just-created user
+ * row — there is no partial registration, no status token, and no OTP
+ * at registration at all. The OTP is issued only after an admin
+ * approves the application and the student opens the activation link.
+ * The happy-path result is exactly
+ * `{ ok: true, userId, verificationRequestId, status: "pending_review" }`
+ * — no `verification`, no `statusToken`, no `documents` keys.
+ *
+ * No real student document is used — the images are 7-byte magic-byte
+ * buffers and nothing is sent anywhere. Gemini is not involved:
+ * verification is manual university review.
  */
 
 const jpegFront = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
@@ -31,7 +37,6 @@ function validFields(): Record<string, string> {
     personalEmail: "ayesha@example.com",
     password: "CorrectHorse123!",
     confirmPassword: "CorrectHorse123!",
-    geminiConsent: "false",
   };
 }
 
@@ -49,11 +54,16 @@ function makeCalls() {
   return {
     registerStudent: 0,
     uploadIdDocuments: 0,
-    issueSignupOtp: 0,
-    attemptVerification: 0,
-    issueVerificationStatusToken: 0,
-    /** Ordered names, so tests can assert upload ran before OTP. */
-    order: [] as string[],
+    deleteUser: 0,
+    /** userIds passed to deleteUser, in call order. */
+    deletedUserIds: [] as string[],
+    /** Last args passed to uploadIdDocuments, if any. */
+    lastUploadArgs: null as {
+      userId: string;
+      verificationRequestId: string;
+      front: { bytes: Buffer; mimeType: string };
+      back: { bytes: Buffer; mimeType: string };
+    } | null,
   };
 }
 
@@ -64,59 +74,53 @@ function makeDeps(
   return {
     registerStudent: async () => {
       calls.registerStudent += 1;
-      calls.order.push("registerStudent");
       return {
         userId: "user-1",
         verificationRequestId: "req-1",
         status: "pending_review" as const,
       };
     },
-    uploadIdDocuments: async () => {
+    uploadIdDocuments: async (args) => {
       calls.uploadIdDocuments += 1;
-      calls.order.push("uploadIdDocuments");
+      calls.lastUploadArgs = args;
       return {
         front: { storageKey: "id-documents/user-1/req-1/front", sha256: "aaa" },
         back: { storageKey: "id-documents/user-1/req-1/back", sha256: "bbb" },
       };
     },
-    issueSignupOtp: async () => {
-      calls.issueSignupOtp += 1;
-      calls.order.push("issueSignupOtp");
-      return { ok: true } as const;
-    },
-    attemptVerification: async () => {
-      calls.attemptVerification += 1;
-      calls.order.push("attemptVerification");
-      return { attempted: false, outcome: "not_attempted" } as const;
-    },
-    issueVerificationStatusToken: async () => {
-      calls.issueVerificationStatusToken += 1;
-      return "test-status-token";
+    deleteUser: async (userId) => {
+      calls.deleteUser += 1;
+      calls.deletedUserIds.push(userId);
+      return true;
     },
     ...overrides,
   };
 }
 
 describe("processRegistrationSubmission ordering", () => {
-  it("invalid front image: 400, no account created, no OTP issued", async () => {
+  it("invalid front image: 400, no account created, no OTP-shaped result", async () => {
     const calls = makeCalls();
+    const deps = makeDeps(calls);
     const input = validInput();
     input.front = { bytes: notAnImage, mimeType: "image/jpeg" };
-    const result = await processRegistrationSubmission(
-      input,
-      makeDeps(calls),
-    );
+    const result = await processRegistrationSubmission(input, deps);
     assert.equal(result.ok, false);
     if (result.ok) throw new Error("expected failure");
     assert.equal(result.code, "ID_CARD_INVALID_TYPE");
     assert.equal(result.status, 400);
     assert.equal(calls.registerStudent, 0);
     assert.equal(calls.uploadIdDocuments, 0);
-    assert.equal(calls.issueSignupOtp, 0);
+    assert.equal(calls.deleteUser, 0);
+    // There is no OTP at registration any more: no OTP dep exists and
+    // the failure carries no verification/status-token shape.
+    assert.equal("issueSignupOtp" in deps, false);
+    assert.equal("attemptVerification" in deps, false);
+    assert.equal("verification" in result, false);
+    assert.equal("statusToken" in result, false);
     assert.equal("partialRegistration" in result, false);
   });
 
-  it("identical front/back images: 400, no account created, no OTP issued", async () => {
+  it("identical front/back images: 400 ID_CARD_SAME_IMAGE, no account created", async () => {
     const calls = makeCalls();
     const input = validInput();
     input.back = { bytes: jpegFront, mimeType: "image/jpeg" };
@@ -129,17 +133,17 @@ describe("processRegistrationSubmission ordering", () => {
     assert.equal(result.code, "ID_CARD_SAME_IMAGE");
     assert.equal(result.status, 400);
     assert.equal(calls.registerStudent, 0);
-    assert.equal(calls.issueSignupOtp, 0);
+    assert.equal(calls.uploadIdDocuments, 0);
+    assert.equal(calls.deleteUser, 0);
   });
 
-  it("upload failure: partial registration, no OTP issued", async () => {
+  it("upload failure: the storage error is returned AND the created user is deleted (compensation)", async () => {
     const calls = makeCalls();
     const result = await processRegistrationSubmission(
       validInput(),
       makeDeps(calls, {
         uploadIdDocuments: async () => {
           calls.uploadIdDocuments += 1;
-          calls.order.push("uploadIdDocuments");
           throw new RegistrationError(
             "STORAGE_UPLOAD_FAILED",
             503,
@@ -150,33 +154,18 @@ describe("processRegistrationSubmission ordering", () => {
     );
     assert.equal(result.ok, false);
     if (result.ok) throw new Error("expected failure");
+    assert.equal(result.code, "STORAGE_UPLOAD_FAILED");
     assert.equal(result.status, 503);
     assert.equal(calls.registerStudent, 1);
-    assert.equal(calls.issueSignupOtp, 0);
-    assert.ok("partialRegistration" in result && result.partialRegistration);
-    assert.equal(result.partialRegistration?.userId, "user-1");
+    assert.equal(calls.uploadIdDocuments, 1);
+    // Compensation: the just-created account is deleted so the
+    // applicant can simply re-submit — no partial registration.
+    assert.equal(calls.deleteUser, 1);
+    assert.deepEqual(calls.deletedUserIds, ["user-1"]);
+    assert.equal("partialRegistration" in result, false);
   });
 
-  it("OTP send failure: registration still succeeds (best-effort), OTP was attempted", async () => {
-    const calls = makeCalls();
-    const result = await processRegistrationSubmission(
-      validInput(),
-      makeDeps(calls, {
-        issueSignupOtp: async () => {
-          calls.issueSignupOtp += 1;
-          calls.order.push("issueSignupOtp");
-          throw new Error("email provider down");
-        },
-      }),
-    );
-    assert.equal(result.ok, true);
-    if (!result.ok) throw new Error("expected success");
-    assert.equal(result.status, "pending_review");
-    assert.equal(calls.issueSignupOtp, 1);
-    assert.equal(result.statusToken, "test-status-token");
-  });
-
-  it("happy path: upload runs before OTP, OTP issued once, status pending_review", async () => {
+  it("happy path: exactly { ok, userId, verificationRequestId, status: 'pending_review' }, both images uploaded", async () => {
     const calls = makeCalls();
     const result = await processRegistrationSubmission(
       validInput(),
@@ -184,21 +173,29 @@ describe("processRegistrationSubmission ordering", () => {
     );
     assert.equal(result.ok, true);
     if (!result.ok) throw new Error("expected success");
-    assert.equal(result.status, "pending_review");
-    assert.deepEqual(result.verification, {
-      attempted: false,
-      outcome: "not_attempted",
+    assert.deepEqual(result, {
+      ok: true,
+      userId: "user-1",
+      verificationRequestId: "req-1",
+      status: "pending_review",
     });
+    // No verification attempt, no status token, no documents list —
+    // those shapes no longer exist at registration.
+    assert.equal("verification" in result, false);
+    assert.equal("statusToken" in result, false);
+    assert.equal("documents" in result, false);
     assert.equal(calls.registerStudent, 1);
     assert.equal(calls.uploadIdDocuments, 1);
-    assert.equal(calls.issueSignupOtp, 1);
-    assert.ok(
-      calls.order.indexOf("uploadIdDocuments") <
-        calls.order.indexOf("issueSignupOtp"),
-      `expected upload before OTP, got order: ${calls.order.join(" -> ")}`,
+    assert.equal(calls.deleteUser, 0);
+    // Both images were handed to storage, front and back distinct.
+    assert.ok(calls.lastUploadArgs);
+    assert.equal(calls.lastUploadArgs.userId, "user-1");
+    assert.equal(calls.lastUploadArgs.verificationRequestId, "req-1");
+    assert.deepEqual(calls.lastUploadArgs.front.bytes, jpegFront);
+    assert.deepEqual(calls.lastUploadArgs.back.bytes, jpegBack);
+    assert.notDeepEqual(
+      calls.lastUploadArgs.front.bytes,
+      calls.lastUploadArgs.back.bytes,
     );
-    assert.equal(result.documents.length, 2);
-    assert.equal(result.documents[0].side, "front");
-    assert.equal(result.documents[1].side, "back");
   });
 });

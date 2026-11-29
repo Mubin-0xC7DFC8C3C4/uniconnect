@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { formatElapsed } from "./use-elapsed.ts";
 import { formatFileSize, validateImageFile } from "./file-validation.ts";
 import { isBangladeshiMobileNumber } from "./format.ts";
-import { toVerificationState } from "./registration/registration-inputs.ts";
 
 describe("isBangladeshiMobileNumber", () => {
   it("accepts 01XXXXXXXXX and +8801XXXXXXXXX", () => {
@@ -58,34 +57,5 @@ describe("formatFileSize", () => {
     assert.equal(formatFileSize(512), "512 B");
     assert.equal(formatFileSize(2048), "2 KB");
     assert.equal(formatFileSize(3 * 1024 * 1024), "3.0 MB");
-  });
-});
-
-describe("toVerificationState", () => {
-  const base = {
-    decisionReason: null,
-    submittedAt: null,
-    decidedAt: null,
-  };
-  it("maps pending, approved, and rejected backend statuses", () => {
-    assert.equal(
-      toVerificationState({ ...base, status: "pending_review", studentStatus: "pending" }),
-      "pending",
-    );
-    assert.equal(
-      toVerificationState({ ...base, status: "approved", studentStatus: "verified" }),
-      "approved",
-    );
-    assert.equal(
-      toVerificationState({ ...base, status: "rejected", studentStatus: "rejected" }),
-      "rejected",
-    );
-  });
-
-  it("defaults unknown statuses to pending, never to approved", () => {
-    assert.equal(
-      toVerificationState({ ...base, status: "something-new", studentStatus: "" }),
-      "pending",
-    );
   });
 });

@@ -20,10 +20,11 @@ function fullEnv(): Record<string, string | undefined> {
     EMAIL_PROVIDER: "resend",
     RESEND_API_KEY: "synthetic-resend-key-do-not-use",
     EMAIL_FROM: "UniConnect <noreply@synthetic.example>",
+    // GEMINI_API_KEY is no longer read by the health check (Gemini was
+    // removed from the product 2026-11-29), but it stays in the fixture
+    // so the leak test below still proves a stale key value can never
+    // appear in a served report (it remains in SECRET_ENV_KEYS).
     GEMINI_API_KEY: "synthetic-gemini-key-do-not-use",
-    // Gate ON here so the "fully configured" case has Gemini configured;
-    // gate-off cases override this below (2026-11-29 health fix).
-    GEMINI_ID_VERIFICATION_ENABLED: "true",
     VITE_AUTH_ENABLED: "true",
     BETTER_AUTH_SECRET: "synthetic-better-auth-secret-do-not-use",
     BETTER_AUTH_URL: "https://synthetic.example",
@@ -51,7 +52,7 @@ describe("handleHealthRequest (route wiring)", () => {
     assert.equal(report.checks.database.state, "ok");
     assert.equal(report.checks.database.verified, true);
     // Only the DB check is ever verified — the rest report presence only.
-    for (const key of ["storage", "email", "gemini", "auth"] as const) {
+    for (const key of ["storage", "email", "auth"] as const) {
       assert.equal(report.checks[key].verified, false);
       assert.equal(report.checks[key].state, "configured");
     }
@@ -67,38 +68,6 @@ describe("handleHealthRequest (route wiring)", () => {
     assert.equal(httpStatus, 503);
     assert.equal(report.status, "down");
     assert.equal(report.checks.database.state, "error");
-  });
-
-  it("returns 200 + ok with gemini disabled when the gate is OFF and no key is set (production decision)", async () => {
-    const env = fullEnv();
-    env.GEMINI_ID_VERIFICATION_ENABLED = "false";
-    delete env.GEMINI_API_KEY;
-    const { httpStatus, report } = await handleHealthRequest({
-      env,
-      dbSource: "postgres",
-      pingDb: () => Promise.resolve(),
-      checkHealthImpl: checkHealth,
-    });
-    assert.equal(httpStatus, 200);
-    assert.equal(report.status, "ok");
-    assert.equal(report.checks.gemini.state, "disabled");
-    assert.equal(report.checks.gemini.configured, false);
-    assert.equal(report.checks.gemini.verified, false);
-    assert.match(report.checks.gemini.detail, /intentionally disabled/);
-  });
-
-  it("returns 503 + degraded when the Gemini gate is ON but the key is missing (fail-closed)", async () => {
-    const env = fullEnv();
-    delete env.GEMINI_API_KEY;
-    const { httpStatus, report } = await handleHealthRequest({
-      env,
-      dbSource: "postgres",
-      pingDb: () => Promise.resolve(),
-      checkHealthImpl: checkHealth,
-    });
-    assert.equal(httpStatus, 503);
-    assert.equal(report.status, "degraded");
-    assert.equal(report.checks.gemini.state, "not_configured");
   });
 
   it("passes env + dbSource + probe through to checkHealth", async () => {

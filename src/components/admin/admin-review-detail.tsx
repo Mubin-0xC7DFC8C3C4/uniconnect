@@ -10,6 +10,7 @@ import {
   fetchIdImage,
   fetchIdImageBytes,
   claimApplication,
+  resendActivationLink,
   type ApplicationDetail,
   type AuditLogEntry,
 } from "@/lib/admin-review";
@@ -104,7 +105,7 @@ interface AdminReviewDetailProps {
 }
 
 function statusLabel(status: ReviewStatus): string {
-  return status.replace("_", " ");
+  return status.replaceAll("_", " ");
 }
 
 function getStatusBadge(status: ReviewStatus): string {
@@ -112,8 +113,10 @@ function getStatusBadge(status: ReviewStatus): string {
     case "pending_review":
       return "border-rose-500/30 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400";
     case "manual_review":
+    case "pending_email_verification":
       return "border-amber-500/30 bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400";
     case "approved":
+    case "active":
     case "auto_verified":
       return "border-emerald-500/30 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400";
     case "rejected":
@@ -122,113 +125,6 @@ function getStatusBadge(status: ReviewStatus): string {
     default:
       return "border-line bg-sunken text-muted";
   }
-}
-
-/**
- * Gemini analysis notes for one application (2026-11-29: renamed from
- * `OcrNotes` — there is no OCR engine in this repo; the data displayed
- * here is the Gemini analysis stored in the legacy `ocr_json` column).
- */
-function GeminiNotes({ ocrJson }: { ocrJson: unknown }) {
-  if (ocrJson == null) {
-    return <p className="type-sm text-muted">No Gemini data was returned for this application.</p>;
-  }
-  if (typeof ocrJson !== "object") {
-    return <p className="type-sm text-fg break-words">{String(ocrJson)}</p>;
-  }
-  const ocr = ocrJson as Record<string, unknown>;
-  const evidence = Array.isArray(ocr.fieldEvidence)
-    ? (ocr.fieldEvidence as Array<Record<string, unknown>>)
-    : [];
-  const geminiVerdict =
-    typeof ocr.geminiVerdict === "string" ? ocr.geminiVerdict : null;
-  const geminiReasons = Array.isArray(ocr.geminiReasons)
-    ? (ocr.geminiReasons as unknown[]).map(String)
-    : [];
-  const overallConfidence =
-    typeof ocr.overallConfidence === "number" ? ocr.overallConfidence : null;
-  const referenceAvailable = ocr.referenceAvailable === true;
-  const matchLabel = (match: unknown): string =>
-    match === true ? "Match" : match === false ? "Mismatch" : "—";
-  const confidenceLabel = (confidence: unknown): string =>
-    typeof confidence === "number" ? `${Math.round(confidence * 100)}%` : "—";
-  return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-3 type-xs text-muted">
-        {geminiVerdict ? (
-          <span>
-            Model verdict: <strong className="text-fg">{geminiVerdict}</strong>
-          </span>
-        ) : null}
-        {overallConfidence != null ? (
-          <span className="tabular-nums">
-            Overall confidence {Math.round(overallConfidence * 100)}%
-          </span>
-        ) : null}
-        <span>
-          Reference image available:{" "}
-          <strong className="text-fg">{referenceAvailable ? "Yes" : "No — prompt description only"}</strong>
-        </span>
-      </div>
-      {geminiReasons.length > 0 ? (
-        <p className="type-sm text-fg">
-          <span className="font-medium">Model reasons: </span>
-          {geminiReasons.join(", ")}
-        </p>
-      ) : null}
-      {evidence.length > 0 ? (
-        <div className="overflow-x-auto rounded-lg border border-line">
-          <table className="w-full text-left type-sm border-collapse">
-            <thead>
-              <tr className="border-b border-line bg-sunken/60 text-xs font-semibold text-muted uppercase tracking-wider">
-                <th className="px-3 py-2">Field</th>
-                <th className="px-3 py-2">Registered</th>
-                <th className="px-3 py-2">Extracted from card</th>
-                <th className="px-3 py-2 text-right">Confidence</th>
-                <th className="px-3 py-2 text-right">Match</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {evidence.map((row, i) => (
-                <tr key={`${String(row.field ?? i)}-${i}`}>
-                  <td className="px-3 py-2 font-medium text-fg capitalize">
-                    {String(row.field ?? "—").replace(/[_-]+/g, " ")}
-                  </td>
-                  <td className="px-3 py-2 break-words">
-                    {row.registered != null ? String(row.registered) : "—"}
-                  </td>
-                  <td className="px-3 py-2 break-words">
-                    {row.extracted != null ? String(row.extracted) : "—"}
-                  </td>
-                  <td className="px-3 py-2 text-right tabular-nums">
-                    {confidenceLabel(row.confidence)}
-                  </td>
-                  <td className="px-3 py-2 text-right">
-                    {matchLabel(row.match)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <p className="type-sm text-muted">
-          No field-level evidence was recorded for this application.
-        </p>
-      )}
-      <p className="type-xs text-muted">
-        Address is shown as evidence only and never gates identity. Visual
-        similarity to the card layout is not proof of authenticity — uncertain
-        cases stay in manual review.
-      </p>
-      <details className="type-xs text-muted">
-        <summary className="cursor-pointer font-medium text-fg">Raw Gemini JSON</summary>
-        <pre className="mt-2 overflow-x-auto rounded-lg border border-line bg-bg p-3">
-          {JSON.stringify(ocrJson, null, 2)}
-        </pre>
-      </details>
-    </div>
-  );
 }
 
 function IdImage({
@@ -312,6 +208,7 @@ export function AdminReviewDetail({
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
 
   // Reset the decision form whenever a different application is opened.
@@ -340,11 +237,21 @@ export function AdminReviewDetail({
         decision,
         reason: reason.trim(),
       });
-      toast.success(
-        decision === "APPROVED"
-          ? "Application approved."
-          : "Application rejected.",
-      );
+      if (decision === "APPROVED") {
+        if (!result.emailSent) {
+          // The approval itself stands, but the activation email did not
+          // go out — keep the detail open so the admin can resend it.
+          toast.error(
+            `Application approved, but the activation email could not be sent: ${result.emailError ?? "Unknown error"}. Use Resend Activation Link to try again.`,
+          );
+          setConfirmApproveOpen(false);
+          onDecided();
+          return;
+        }
+        toast.success("Application approved.");
+      } else {
+        toast.success("Application rejected.");
+      }
       if (result.emailPendingReason) {
         toast.info(result.emailPendingReason);
       }
@@ -357,6 +264,30 @@ export function AdminReviewDetail({
       toast.error(message);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleResendActivationLink() {
+    if (!application) return;
+    setResending(true);
+    try {
+      const result = await resendActivationLink(application.id);
+      if (result.emailSent) {
+        toast.success("Activation link resent.");
+      } else {
+        toast.error(
+          result.emailError
+            ? `Could not resend the activation link: ${result.emailError}`
+            : "Could not resend the activation link.",
+        );
+      }
+      onDecided();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not resend the activation link.",
+      );
+    } finally {
+      setResending(false);
     }
   }
 
@@ -395,7 +326,7 @@ export function AdminReviewDetail({
         description={`Submitted ${formatDateLabel(application.submittedAt)} · Student ID ${application.studentId ?? "—"}`}
       >
         <div className="space-y-6">
-          {/* Status + confidence */}
+          {/* Status */}
           <div className="flex flex-wrap items-center gap-3">
             <span
               className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium capitalize ${getStatusBadge(application.status)}`}
@@ -414,11 +345,6 @@ export function AdminReviewDetail({
             >
               {application.emailVerified ? "Email verified" : "Email not verified"}
             </span>
-            {application.confidence != null ? (
-              <span className="type-xs text-muted tabular-nums">
-                Gemini confidence {Math.round(application.confidence * 100)}%
-              </span>
-            ) : null}
             {application.decidedBy ? (
               <span className="type-xs text-muted">
                 Decided by {application.decidedBy}
@@ -467,19 +393,82 @@ export function AdminReviewDetail({
             </div>
           </section>
 
-          {/* Gemini / consistency notes */}
-          <section>
-            <h3 className="type-xs font-semibold uppercase tracking-wider text-muted mb-2">
-              Gemini / Consistency Notes
-            </h3>
-            <GeminiNotes ocrJson={application.ocrJson} />
-            {application.decisionReason ? (
-              <p className="mt-3 rounded-lg border border-line bg-sunken/40 px-3 py-2 type-sm text-fg">
-                <span className="font-medium">Decision note: </span>
-                {application.decisionReason}
-              </p>
-            ) : null}
-          </section>
+          {/* Activation email — shown once the application is approved
+              (or further along the activation flow). The activation link
+              is emailed on approval; the account activates only after the
+              student opens the link and enters the verification code. */}
+          {(application.status === "approved" ||
+            application.status === "pending_email_verification" ||
+            application.status === "active") && (
+            <section>
+              <h3 className="type-xs font-semibold uppercase tracking-wider text-muted mb-2">
+                Activation Email
+              </h3>
+              {application.activationEmailStatus === "failed" ? (
+                <div className="rounded-lg border border-danger/40 bg-danger/5 px-3 py-3 space-y-2">
+                  <p className="type-sm text-danger font-medium">
+                    The activation email could not be sent.
+                  </p>
+                  {application.activationEmailError ? (
+                    <p className="type-sm text-fg break-words">
+                      {application.activationEmailError}
+                    </p>
+                  ) : null}
+                  {application.activationEmailSentAt ? (
+                    <p className="type-xs text-muted">
+                      Last attempt {formatDateLabel(application.activationEmailSentAt)}
+                    </p>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    onClick={handleResendActivationLink}
+                    disabled={resending}
+                  >
+                    {resending ? "Resending…" : "Resend Activation Link"}
+                  </Button>
+                </div>
+              ) : application.activationEmailStatus === "sent" ? (
+                <div className="space-y-2">
+                  <p className="type-sm text-fg">
+                    Activation email sent
+                    {application.activationEmailSentAt
+                      ? ` · ${formatDateLabel(application.activationEmailSentAt)}`
+                      : ""}
+                  </p>
+                  {application.status === "approved" ? (
+                    <Button
+                      variant="secondary"
+                      onClick={handleResendActivationLink}
+                      disabled={resending}
+                    >
+                      {resending ? "Resending…" : "Resend Activation Link"}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="type-sm text-muted">
+                    No activation email has been sent for this application yet.
+                  </p>
+                  {application.status === "approved" ? (
+                    <Button
+                      variant="secondary"
+                      onClick={handleResendActivationLink}
+                      disabled={resending}
+                    >
+                      {resending ? "Resending…" : "Resend Activation Link"}
+                    </Button>
+                  ) : null}
+                </div>
+              )}
+            </section>
+          )}
+          {application.decisionReason ? (
+            <p className="rounded-lg border border-line bg-sunken/40 px-3 py-2 type-sm text-fg">
+              <span className="font-medium">Decision note: </span>
+              {application.decisionReason}
+            </p>
+          ) : null}
 
           {/* Prior reviews */}
           {application.reviews.length > 0 ? (
@@ -573,7 +562,9 @@ export function AdminReviewDetail({
       >
         <div className="flex flex-col gap-4">
           <p className="type-sm text-muted">
-            Approving activates the student account. This decision is terminal and
+            Approving sends the student an activation link by email. The
+            account is activated only after the student opens the link and
+            enters the verification code. This decision is terminal and
             cannot be undone from this screen.
             {reason.trim()
               ? " Your note will be stored with the decision."

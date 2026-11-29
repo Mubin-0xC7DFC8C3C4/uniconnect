@@ -209,9 +209,16 @@ test("G7 wiring: storage / email / health use the same shared predicate", () => 
 
 test("Wave 1 fix 1: native email/password sign-up is disabled", () => {
   assert.ok(
-    src.includes("emailAndPassword: { enabled: true, disableSignUp: true }"),
+    src.includes("disableSignUp: true"),
     "emailAndPassword must set disableSignUp: true (Better Auth 1.7.7 " +
       "rejects POST /api/auth/sign-up/email with EMAIL_PASSWORD_SIGN_UP_DISABLED)",
+  );
+  assert.ok(
+    src.includes("requireEmailVerification: true"),
+    "emailAndPassword must set requireEmailVerification: true (the " +
+      "registration redesign: Better Auth denies sign-in for any user " +
+      "whose emailVerified is false — pending, rejected, or " +
+      "approved-but-unverified)",
   );
   assert.ok(
     !src.includes("emailAndPassword: { enabled: true }"),

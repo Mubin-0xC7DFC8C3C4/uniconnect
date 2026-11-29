@@ -35,10 +35,13 @@ function outboxRow(overrides: Partial<OutboxRow> = {}): OutboxRow {
   return {
     id: "outbox-1",
     recipient: "student@example.com",
-    subject: "Your UniConnect registration was approved",
-    purpose: "approval",
-    template: "approval",
-    templateData: { name: "Ayesha Rahman", reason: "", verificationRequestId: "req-1" },
+    // Only the REJECTION email goes through the outbox now (2026-11-29
+    // redesign): the approval email is sent directly because it carries
+    // the plaintext activation token, which must never be persisted.
+    subject: "Your UniConnect registration decision",
+    purpose: "rejection",
+    template: "rejection",
+    templateData: { name: "Ayesha Rahman", reason: "ID photo is unreadable.", verificationRequestId: "req-1" },
     status: "queued",
     attempts: 1,
     maxAttempts: 5,
@@ -58,16 +61,16 @@ describe("enqueueOutboxEmail", () => {
     const { db, queries } = recordingDb();
     const result = await enqueueOutboxEmail(db, {
       recipient: "student@example.com",
-      subject: "Your UniConnect registration was approved",
-      purpose: "approval",
-      templateData: { name: "Ayesha Rahman", reason: "" },
+      subject: "Your UniConnect registration decision",
+      purpose: "rejection",
+      templateData: { name: "Ayesha Rahman", reason: "ID photo is unreadable." },
       verificationRequestId: "req-1",
     });
     assert.equal(result.id, "outbox-1");
     assert.equal(queries.length, 1);
     assert.match(queries[0].text, /insert into email_outbox/);
     assert.equal(queries[0].params[0], "student@example.com");
-    assert.equal(queries[0].params[2], "approval");
+    assert.equal(queries[0].params[2], "rejection");
     const data = JSON.parse(String(queries[0].params[4])) as Record<string, unknown>;
     assert.equal(data.name, "Ayesha Rahman");
   });
@@ -75,11 +78,11 @@ describe("enqueueOutboxEmail", () => {
   it("rejects a bad recipient, an empty subject, and an unknown purpose", async () => {
     const { db } = recordingDb();
     await assert.rejects(
-      () => enqueueOutboxEmail(db, { recipient: "not-an-email", subject: "x", purpose: "approval" }),
+      () => enqueueOutboxEmail(db, { recipient: "not-an-email", subject: "x", purpose: "rejection" }),
       /email address/,
     );
     await assert.rejects(
-      () => enqueueOutboxEmail(db, { recipient: "a@b.co", subject: "  ", purpose: "approval" }),
+      () => enqueueOutboxEmail(db, { recipient: "a@b.co", subject: "  ", purpose: "rejection" }),
       /subject is required/,
     );
     await assert.rejects(
@@ -114,20 +117,8 @@ describe("assertSafeTemplateData (never persist secrets)", () => {
 });
 
 describe("buildDecisionEmailInput", () => {
-  it("builds the approval input (no token, no secret)", () => {
-    const input = buildDecisionEmailInput({
-      verificationRequestId: "req-1",
-      name: "Ayesha Rahman",
-      decision: "APPROVED",
-      reason: "",
-    });
-    assert.equal(input.purpose, "approval");
-    assert.equal(input.template, "approval");
-    assert.match(input.subject, /approved/);
-    assert.equal(input.templateData.name, "Ayesha Rahman");
-    assert.doesNotMatch(JSON.stringify(input.templateData), /token|otp|code/i);
-  });
-
+  // Only the rejection input is built for the outbox now (2026-11-29
+  // redesign): the approval email is sent directly, never enqueued.
   it("builds the rejection input carrying the admin reason", () => {
     const input = buildDecisionEmailInput({
       verificationRequestId: "req-1",
@@ -141,20 +132,9 @@ describe("buildDecisionEmailInput", () => {
 });
 
 describe("renderOutboxEmail", () => {
-  it("renders approval with a plain /login link and no token", () => {
-    const msg = renderOutboxEmail(outboxRow(), { baseUrl: "https://uniconnect.example.com" });
-    assert.equal(msg.to, "student@example.com");
-    assert.match(msg.text, /https:\/\/uniconnect\.example\.com\/login/);
-    assert.doesNotMatch(msg.text, /token|otp|code=\d/i);
-    assert.match(msg.text, /has been approved/);
-  });
-
   it("renders rejection with the admin reason and no internal data", () => {
     const msg = renderOutboxEmail(
       outboxRow({
-        purpose: "rejection",
-        template: "rejection",
-        subject: "Your UniConnect registration decision",
         templateData: { name: "Ayesha", reason: "ID photo is unreadable.", verificationRequestId: "req-1" },
       }),
       { baseUrl: "https://uniconnect.example.com" },
@@ -206,8 +186,8 @@ describe("claimDueEmails (single-statement SKIP LOCKED claim)", () => {
         id: "outbox-1",
         recipient: "student@example.com",
         subject: "s",
-        purpose: "approval",
-        template: "approval",
+        purpose: "rejection",
+        template: "rejection",
         template_data: { name: "Ayesha" },
         status: "sending",
         attempts: 1,
@@ -294,8 +274,8 @@ describe("parseOutboxRow", () => {
       id: "x",
       recipient: "a@b.co",
       subject: "s",
-      purpose: "approval",
-      template: "approval",
+      purpose: "rejection",
+      template: "rejection",
       template_data: '{"name":"Ayesha"}',
       status: "queued",
       attempts: 0,
@@ -306,8 +286,8 @@ describe("parseOutboxRow", () => {
       id: "x",
       recipient: "a@b.co",
       subject: "s",
-      purpose: "approval",
-      template: "approval",
+      purpose: "rejection",
+      template: "rejection",
       template_data: { name: "Ayesha" },
       status: "queued",
       attempts: 0,

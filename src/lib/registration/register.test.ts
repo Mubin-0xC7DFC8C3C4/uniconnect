@@ -142,28 +142,24 @@ describe("registerStudent (fake transactional db)", () => {
     assert.equal(user?.params[2], "student@example.com");
   });
 
-  it("records Gemini consent (flag + timestamp) on the verification request", async () => {
+  it("ignores a stale geminiConsent field — it is never stored (Gemini removed 2026-11-29)", async () => {
+    // A client still sending the removed checkbox field must not break
+    // registration, and nothing about it may be recorded: the schema
+    // strips the unknown key and the verification-request insert has no
+    // gemini_consent column any more.
+    const parsed = registrationSchema.parse({ ...validInput, geminiConsent: true });
+    assert.equal("geminiConsent" in parsed, false);
     const { run, inserts } = fakeRunner();
-    await registerStudent({ ...validInput, geminiConsent: true }, { db: run });
+    await registerStudent(
+      { ...validInput, geminiConsent: true } as typeof validInput,
+      { db: run },
+    );
     const request = inserts.find((q) =>
       q.text.includes("insert into verification_requests"),
     );
     assert.ok(request, "verification request insert must exist");
-    assert.equal(request?.params[3], true, "gemini_consent must be true");
-    assert.ok(
-      typeof request?.params[4] === "string" && request.params[4].length > 0,
-      "gemini_consent_at must be set when consent was given",
-    );
-  });
-
-  it("records no consent (false/null) when the checkbox was not ticked", async () => {
-    const { run, inserts } = fakeRunner();
-    await registerStudent(validInput, { db: run });
-    const request = inserts.find((q) =>
-      q.text.includes("insert into verification_requests"),
-    );
-    assert.equal(request?.params[3], false, "gemini_consent must be false by default");
-    assert.equal(request?.params[4], null, "gemini_consent_at must be null without consent");
+    assert.ok(!request.text.includes("gemini_consent"), "no gemini_consent column is written");
+    assert.equal(request.params.length, 3, "insert carries only id, user_id, submitted_at");
   });
 
   it("duplicate email -> 409 DUPLICATE_REGISTRATION (generic, SEC-29)", async () => {

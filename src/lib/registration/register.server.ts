@@ -31,7 +31,10 @@
  * - verification_requests(id, user_id, status, decision_reason, ocr_json,
  *   confidence, submitted_at, decided_at, decided_by); status CHECK is
  *   ('pending_review','manual_review','auto_verified','verification_failed',
- *   'rejected','approved'). NO created_at / updated_at columns.
+ *   'rejected','approved','pending_email_verification','active').
+ *   `ocr_json` / `confidence` / `gemini_consent*` are legacy Gemini
+ *   columns, no longer written (Gemini removed 2026-11-29). NO created_at
+ *   / updated_at columns.
  * - id_documents(id, user_id, verification_request_id, side, storage_key,
  *   content_type, byte_size, sha256_hex, uploaded_at); side 'front'|'back'.
  * - audit_logs(id, actor_user_id, action, target_user_id, target_type,
@@ -48,7 +51,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
 import { z } from "zod";
 import { validatePostgresConnectionString } from "../db.ts";
-import { normalizeStudentId } from "../verification/verify-id.server.ts";
+import { normalizeStudentId } from "./normalize-student-id.ts";
 import { MAX_PASSWORD_LENGTH } from "./registration-inputs.ts";
 
 /** Max ID image size: 5 MB each. */
@@ -62,11 +65,9 @@ export const ID_CARD_SAME_IMAGE = "ID_CARD_SAME_IMAGE";
  * distinct 409s (`EMAIL_TAKEN` vs `STUDENT_ID_TAKEN`) let anyone probe
  * whether an email / MU student ID is registered; both cases now return
  * this one code, one status and one message, so the response cannot tell
- * the caller which field collided. `STUDENT_ID_TAKEN` is still exported
- * (and still used) by the resubmit / document-recovery flows, where the
- * caller is an authenticated applicant checking their OWN corrected ID
- * against another verified student — a different flow, not a
- * registration probe — so those keep their single distinct code.
+ * the caller which field collided. `STUDENT_ID_TAKEN` is retained as an
+ * export for callers that check a student ID the applicant already owns
+ * (a different flow, not a registration probe).
  */
 export const DUPLICATE_REGISTRATION = "DUPLICATE_REGISTRATION";
 export const DUPLICATE_REGISTRATION_MESSAGE =
@@ -98,20 +99,6 @@ export const step1Schema = z.object({
   /** Optional: stored when the frontend collects it (see header note). */
   department: z.string().trim().max(120).optional(),
   batch: z.string().trim().max(32).optional(),
-  /**
-   * Explicit Gemini consent (2026-11-29): the registration form's
-   * opt-in checkbox. Arrives as the string "true"/"false" from
-   * FormData (`registration-inputs.ts`); absent means false.
-   * Optional — a student who does not consent can still register;
-   * verification is then manual. Consent is NECESSARY but NOT
-   * sufficient for a Gemini send (the GEMINI_ID_VERIFICATION_ENABLED
-   * flag must also be on — see the verification runner).
-   */
-  geminiConsent: z
-    .union([z.boolean(), z.enum(["true", "false"])])
-    .optional()
-    .transform((v) => v === true || v === "true")
-    .default(false),
 });
 
 export const step2Schema = z
@@ -349,15 +336,15 @@ export async function registerStudent(
       }
       throw err;
     }
-    // Consent is recorded with the request (flag + timestamp when
-    // given, false/null when not). It is read back by document
-    // recovery before any Gemini retry, and by the verification
-    // runner's gate together with GEMINI_ID_VERIFICATION_ENABLED.
-    const consentGiven = input.geminiConsent === true;
+    // The verification request is created undecided (pending_review).
+    // Content verification is manual university review — Gemini was
+    // removed from the product (2026-11-29), so no automated check runs
+    // and no consent is recorded. The legacy `gemini_consent*` /
+    // `ocr_json` / `confidence` columns are no longer written.
     await db.query(
-      `insert into verification_requests (id, user_id, status, submitted_at, gemini_consent, gemini_consent_at)
-       values ($1, $2, 'pending_review', $3, $4, $5)`,
-      [verificationRequestId, userId, now, consentGiven, consentGiven ? now : null],
+      `insert into verification_requests (id, user_id, status, submitted_at)
+       values ($1, $2, 'pending_review', $3)`,
+      [verificationRequestId, userId, now],
     );
     await db.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, metadata, created_at)
@@ -369,6 +356,37 @@ export async function registerStudent(
       ],
     );
     return { userId, verificationRequestId, status: "pending_review" as const };
+  });
+}
+
+/**
+ * Delete a just-created user and everything that belongs to them.
+ *
+ * COMPENSATION (2026-11-29 registration-workflow redesign): when the ID
+ * image upload fails after `registerStudent` committed, the applicant
+ * must be able to simply re-submit the form. Deleting the user row
+ * removes the credential account, student profile, verification request,
+ * id_documents rows and OTP rows via `ON DELETE CASCADE` (see
+ * migrations 0001/0002); audit rows reference the user with
+ * `ON DELETE SET NULL`, so the `registration.submitted` audit entry is
+ * preserved with a null actor. A just-registered student is never an
+ * admin reviewer, so the non-cascading `admin_reviews.reviewer_id` FK
+ * cannot block this delete. Returns true when a row was deleted.
+ */
+export async function deleteUser(
+  userId: string,
+  deps: {
+    /** Injectable transaction runner (tests). Defaults to `withTransaction`. */
+    tx?: (fn: (db: DbPort) => Promise<boolean>) => Promise<boolean>;
+  } = {},
+): Promise<boolean> {
+  const run = deps.tx ?? withTransaction;
+  return run(async (db) => {
+    const rows = await db.query(
+      `delete from "user" where id = $1 returning id`,
+      [userId],
+    );
+    return rows.length > 0;
   });
 }
 

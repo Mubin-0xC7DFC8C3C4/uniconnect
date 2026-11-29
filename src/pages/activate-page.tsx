@@ -1,0 +1,295 @@
+import { Link, useNavigate } from "@tanstack/react-router";
+import { useEffect, useRef, useState } from "react";
+import {
+  ACTIVATION_SESSION_STORAGE_KEY,
+  ApiError,
+  openActivationLink,
+  resendActivationOtp,
+  verifyActivationOtp,
+} from "@/lib/registration-api";
+import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import { OtpInput } from "@/components/ui/otp-input";
+
+/**
+ * Activation — the OTP page for an admin-approved application
+ * (registration-workflow redesign, owner brief 2026-11-29).
+ *
+ * The student arrives here from the activation LINK in the approval
+ * email (`/activate?token=…`). Opening the link consumes it, creates a
+ * 60-minute activation SESSION, and issues the OTP. The OTP form uses
+ * the SESSION token — kept in the browser's localStorage so a refresh,
+ * tab close, or network failure does not strand the student (the page
+ * resumes from the stored session token and never re-opens the link).
+ *
+ * On mount:
+ * - a stored session token exists -> resume directly (show the OTP form);
+ * - otherwise the `?token=` link token is opened once -> the session
+ *   token is stored in localStorage and the OTP form is shown;
+ * - an invalid / expired / fully-used link -> "This activation link is
+ *   invalid or has expired." + "Contact the university administration."
+ *   (no OTP input — the caller cannot tell whether the token ever
+ *   existed).
+ * - an already-activated account -> "Your account is already activated."
+ *   + a link to log in.
+ *
+ * Verify success -> `/verification-success`. Resend with
+ * `alreadyVerified` -> the same. The student cannot sign in until the
+ * OTP activates the account, so there is no session credential here.
+ */
+export function ActivatePage({ linkToken }: { linkToken?: string }) {
+  const navigate = useNavigate();
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [phase, setPhase] = useState<"loading" | "otp" | "invalid" | "active">(
+    "loading",
+  );
+  const [code, setCode] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Seconds left on the 60 s resend cooldown (server-enforced; this is
+  // display only — a resend inside the window still gets a 429).
+  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const openedRef = useRef(false);
+
+  useEffect(() => {
+    if (cooldownLeft <= 0) return;
+    const timer = window.setInterval(
+      () => setCooldownLeft((left) => Math.max(0, left - 1)),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [cooldownLeft]);
+
+  useEffect(() => {
+    if (openedRef.current) return;
+    openedRef.current = true;
+    // Resume first: a session token already in localStorage means the
+    // link was opened before (refresh / tab close / network failure).
+    // It is the OTP page's credential — use it directly, never re-open
+    // the (consumed) link.
+    let stored: string | null = null;
+    try {
+      stored = window.localStorage.getItem(ACTIVATION_SESSION_STORAGE_KEY);
+    } catch {
+      stored = null;
+    }
+    if (stored) {
+      setSessionToken(stored);
+      setPhase("otp");
+      return;
+    }
+    if (!linkToken) {
+      setPhase("invalid");
+      return;
+    }
+    void (async () => {
+      try {
+        const opened = await openActivationLink(linkToken);
+        try {
+          window.localStorage.setItem(
+            ACTIVATION_SESSION_STORAGE_KEY,
+            opened.sessionToken,
+          );
+        } catch {
+          // Storage unavailable — the session token is still usable for
+          // this page load; a refresh would need the link again.
+        }
+        setSessionToken(opened.sessionToken);
+        setPhase("otp");
+        if (!opened.otpSent && !opened.resumed) {
+          setNotice(
+            "We could not send the code just now — use Resend below to request a new one.",
+          );
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "ACTIVATION_ALREADY_ACTIVE") {
+          setPhase("active");
+        } else {
+          setPhase("invalid");
+        }
+      }
+    })();
+  }, [linkToken]);
+
+  function messageForFailure(err: unknown, fallback: string): string {
+    if (err instanceof ApiError) {
+      if (err.code === "OTP_INVALID_OR_EXPIRED") {
+        return "That code is incorrect or has expired. Check the latest code we sent and try again.";
+      }
+      if (err.code === "OTP_ATTEMPTS_EXCEEDED") {
+        return "Too many incorrect attempts — request a new code below.";
+      }
+      if (err.code === "OTP_COOLDOWN" || err.code === "RATE_LIMITED") {
+        return "A code was just sent — please wait a minute before requesting another.";
+      }
+      if (err.code === "EMAIL_NOT_CONFIGURED" || err.code === "EMAIL_SEND_FAILED") {
+        return "The activation code could not be sent right now. Please try again in a little while.";
+      }
+      if (
+        err.code === "VERIFICATION_NOT_FOUND" ||
+        err.code === "ACTIVATION_SESSION_INVALID"
+      ) {
+        return "This activation session is invalid or has expired. Open the activation link in your approval email again.";
+      }
+      return err.message;
+    }
+    return fallback;
+  }
+
+  async function onVerify(event: React.FormEvent) {
+    event.preventDefault();
+    if (code.length !== 6 || submitting || !sessionToken) return;
+    setSubmitting(true);
+    setNotice(null);
+    setError(null);
+    try {
+      await verifyActivationOtp({ sessionToken, code });
+      try {
+        window.localStorage.removeItem(ACTIVATION_SESSION_STORAGE_KEY);
+      } catch {
+        /* storage unavailable — the session is consumed server-side */
+      }
+      setCode("");
+      void navigate({ to: "/verification-success" });
+    } catch (err) {
+      setError(messageForFailure(err, "Could not verify that code. Please try again."));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function onResend() {
+    if (resending || cooldownLeft > 0 || !sessionToken) return;
+    setResending(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const result = await resendActivationOtp(sessionToken);
+      if (result.alreadyVerified) {
+        setNotice("Your account is already activated.");
+        void navigate({ to: "/verification-success" });
+      } else {
+        setNotice("A new code was sent to your email. It expires in 10 minutes.");
+        setCooldownLeft(60);
+      }
+    } catch (err) {
+      setError(messageForFailure(err, "Could not send a new code. Please try again."));
+    } finally {
+      setResending(false);
+    }
+  }
+
+  return (
+    <div className="flex min-h-dvh flex-col bg-bg text-fg">
+      <header className="flex items-center justify-between px-6 py-6 md:px-12 md:py-8">
+        <Link to="/" className="flex items-center gap-3">
+          <span className="inline-flex size-9 items-center justify-center border border-line bg-surface font-semibold tracking-tight text-fg r-sm">
+            U
+          </span>
+          <span className="type-sm font-medium text-fg">UniConnect</span>
+        </Link>
+      </header>
+
+      <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center px-6 py-10">
+        <div className="border border-line bg-surface p-6 r-md">
+          {phase === "loading" ? (
+            <>
+              <h1 className="type-lg font-semibold text-fg">Activating your account…</h1>
+              <p className="mt-2 type-sm leading-relaxed text-muted">
+                Please wait while we check your activation link.
+              </p>
+            </>
+          ) : phase === "invalid" ? (
+            <>
+              <h1 className="type-lg font-semibold text-fg">
+                This activation link is invalid or has expired.
+              </h1>
+              <p className="mt-2 type-sm leading-relaxed text-muted">
+                Contact the university administration.
+              </p>
+              <div className="mt-5 flex flex-col gap-3">
+                <Button asChild className="w-full">
+                  <Link to="/login">Back to Login</Link>
+                </Button>
+              </div>
+            </>
+          ) : phase === "active" ? (
+            <>
+              <h1 className="type-lg font-semibold text-fg">
+                Your account is already activated.
+              </h1>
+              <p className="mt-2 type-sm leading-relaxed text-muted">
+                You can log in to UniConnect.
+              </p>
+              <div className="mt-5 flex flex-col gap-3">
+                <Button asChild className="w-full">
+                  <Link to="/login">Return to Login</Link>
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <h1 className="type-lg font-semibold text-fg">Activate your account</h1>
+              <p className="mt-2 type-sm leading-relaxed text-muted">
+                Enter the OTP sent to your registered email. It expires in 10
+                minutes.
+              </p>
+              {notice ? (
+                <p role="status" className="mt-4 type-sm text-fg">
+                  {notice}
+                </p>
+              ) : null}
+              <form onSubmit={onVerify} noValidate className="mt-4 flex flex-col gap-4">
+                <Field label="Activation code" htmlFor="activation-otp-code">
+                  <OtpInput
+                    id="activation-otp-code"
+                    value={code}
+                    onChange={(next) => setCode(next)}
+                    disabled={submitting}
+                  />
+                </Field>
+                {error ? (
+                  <p role="alert" className="type-sm text-danger">
+                    {error}
+                  </p>
+                ) : null}
+                <Button
+                  type="submit"
+                  className="w-full"
+                  disabled={code.length !== 6 || submitting}
+                >
+                  {submitting ? "Verifying…" : "Verify"}
+                </Button>
+              </form>
+              <div className="mt-4 text-center">
+                <button
+                  type="button"
+                  className="type-sm text-fg underline underline-offset-2 disabled:text-muted disabled:no-underline"
+                  disabled={resending || cooldownLeft > 0}
+                  onClick={() => void onResend()}
+                >
+                  {resending
+                    ? "Sending…"
+                    : cooldownLeft > 0
+                      ? `Resend code in ${cooldownLeft}s`
+                      : "Resend code"}
+                </button>
+              </div>
+              <div className="mt-5 flex flex-col gap-3 border-t border-line pt-5">
+                <Button asChild variant="secondary" className="w-full">
+                  <Link to="/login">Back to Login</Link>
+                </Button>
+              </div>
+            </>
+          )}
+        </div>
+      </main>
+
+      <footer className="px-6 py-6 md:px-12">
+        <p className="type-xs text-faint">© 2026 UniConnect · Metropolitan University</p>
+      </footer>
+    </div>
+  );
+}

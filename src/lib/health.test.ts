@@ -15,10 +15,11 @@ function fullEnv(overrides: EnvLike = {}): EnvLike {
     EMAIL_PROVIDER: "resend",
     RESEND_API_KEY: "re_synthetic-resend-key",
     EMAIL_FROM: "UniConnect <noreply@synthetic.example>",
+    // GEMINI_API_KEY is no longer read by the health check (Gemini was
+    // removed from the product 2026-11-29), but it stays in the fixture
+    // so the secret-redaction test below still proves a stale key value
+    // can never leak into a report.
     GEMINI_API_KEY: "synthetic-gemini-key",
-    // Gate ON here so the "fully configured" case has Gemini configured;
-    // gate-off cases override this below (2026-11-29 health fix).
-    GEMINI_ID_VERIFICATION_ENABLED: "true",
     VITE_AUTH_ENABLED: "true",
     BETTER_AUTH_SECRET: "synthetic-better-auth-secret-value",
     BETTER_AUTH_URL: "https://synthetic.example",
@@ -38,7 +39,7 @@ describe("checkHealth", () => {
     assert.equal(report.checks.database.state, "ok");
     assert.equal(report.checks.database.verified, true);
     // Presence-only checks are "configured", never "ok"/verified.
-    for (const name of ["storage", "email", "gemini", "auth"] as const) {
+    for (const name of ["storage", "email", "auth"] as const) {
       assert.equal(report.checks[name].state, "configured", name);
       assert.equal(report.checks[name].verified, false, name);
       assert.equal(report.checks[name].configured, true, name);
@@ -99,56 +100,6 @@ describe("checkHealth", () => {
     assert.equal(report.status, "degraded");
     assert.equal(report.checks.database.state, "configured");
     assert.equal(report.checks.database.verified, false);
-  });
-
-  it("reports degraded when the Gemini gate is ON but GEMINI_API_KEY is missing (fail-closed)", async () => {
-    const { GEMINI_API_KEY: _dropped, ...env } = fullEnv();
-    const report = await checkHealth({ env, dbSource: "postgres", pingDb: okProbe });
-    assert.equal(report.status, "degraded");
-    assert.equal(report.checks.gemini.state, "not_configured");
-  });
-
-  it("reports ok with gemini disabled when the gate is OFF and no key is set (production decision)", async () => {
-    const { GEMINI_API_KEY: _dropped, ...env } = fullEnv({
-      GEMINI_ID_VERIFICATION_ENABLED: "false",
-    });
-    const report = await checkHealth({ env, dbSource: "postgres", pingDb: okProbe });
-    assert.equal(report.status, "ok");
-    assert.equal(report.checks.gemini.state, "disabled");
-    assert.equal(report.checks.gemini.configured, false);
-    assert.equal(report.checks.gemini.verified, false);
-    assert.match(report.checks.gemini.detail, /intentionally disabled/);
-    assert.match(report.checks.gemini.detail, /manual university review/);
-  });
-
-  it("reports gemini disabled even when a key is set but the gate is OFF (the gate is the switch)", async () => {
-    const report = await checkHealth({
-      env: fullEnv({ GEMINI_ID_VERIFICATION_ENABLED: "false" }),
-      dbSource: "postgres",
-      pingDb: okProbe,
-    });
-    assert.equal(report.status, "ok");
-    assert.equal(report.checks.gemini.state, "disabled");
-  });
-
-  it("reports down when the database probe fails even with Gemini disabled", async () => {
-    const { GEMINI_API_KEY: _dropped, ...env } = fullEnv({
-      GEMINI_ID_VERIFICATION_ENABLED: "false",
-    });
-    const report = await checkHealth({ env, dbSource: "postgres", pingDb: failingProbe });
-    assert.equal(report.status, "down");
-    assert.equal(report.checks.database.state, "error");
-    assert.equal(report.checks.gemini.state, "disabled");
-  });
-
-  it("reports degraded when email is unconfigured even with Gemini disabled (disabled masks nothing)", async () => {
-    const { GEMINI_API_KEY: _k, EMAIL_PROVIDER: _p, RESEND_API_KEY: _r, ...env } = fullEnv({
-      GEMINI_ID_VERIFICATION_ENABLED: "false",
-    });
-    const report = await checkHealth({ env, dbSource: "postgres", pingDb: okProbe });
-    assert.equal(report.status, "degraded");
-    assert.equal(report.checks.gemini.state, "disabled");
-    assert.equal(report.checks.email.state, "not_configured");
   });
 
   it("reports degraded when email is unconfigured", async () => {

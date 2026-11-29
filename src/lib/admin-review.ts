@@ -19,6 +19,7 @@ import {
   getIdImage,
   getIdImageBytes as getIdImageBytesFn,
   getReviewQueue,
+  resendActivationLink as resendActivationLinkFn,
   type AdminAccess,
   type ApplicationDetail,
   type AuditLogEntry,
@@ -27,6 +28,7 @@ import {
   type GetReviewQueueInput,
   type IdImageBytesResult,
   type IdImageResult,
+  type ResendActivationLinkResult,
   type ReviewQueueResult,
   type ReviewStatus,
 } from "@/lib/admin/review.functions";
@@ -41,6 +43,7 @@ export type {
   GetReviewQueueInput,
   IdImageBytesResult,
   IdImageResult,
+  ResendActivationLinkResult,
   ReviewQueueResult,
   ReviewStatus,
 };
@@ -95,6 +98,17 @@ export async function decideApplication(
   return decideApplicationFn({
     data: { id, decision: input.decision, reason: input.reason ?? "" },
   });
+}
+
+/**
+ * Resend the activation link email for an approved application
+ * (admin-only, rate-limited server-side). Returns whether the email
+ * was actually delivered by the provider.
+ */
+export async function resendActivationLink(
+  id: string,
+): Promise<ResendActivationLinkResult> {
+  return resendActivationLinkFn({ data: { id } });
 }
 
 export async function claimApplication(

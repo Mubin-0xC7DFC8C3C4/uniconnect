@@ -25,7 +25,6 @@ function fullEnvNoNodeEnv(overrides: EnvLike = {}): EnvLike {
     EMAIL_PROVIDER: "resend",
     RESEND_API_KEY: "re_synthetic-resend-key",
     EMAIL_FROM: "UniConnect <noreply@synthetic.example>",
-    GEMINI_API_KEY: "synthetic-gemini-key",
     VITE_AUTH_ENABLED: "true",
     BETTER_AUTH_SECRET: "synthetic-better-auth-secret-value",
     BETTER_AUTH_URL: "https://synthetic.example",

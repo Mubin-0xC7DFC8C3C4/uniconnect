@@ -321,8 +321,22 @@ export const auth = betterAuth({
   // 1.7.7 rejects that endpoint (`EMAIL_PASSWORD_SIGN_UP_DISABLED`) and
   // the auth mount (`src/routes/api/auth/$.ts`) 404s it before delegating.
   // `authClient.signUp.email` has no legitimate caller in this app.
+  //
+  // `requireEmailVerification: true` (registration-workflow redesign,
+  // 2026-11-29): Better Auth denies sign-in for any user whose
+  // `"emailVerified"` is false — pending review, rejected, or
+  // approved-but-not-yet-activated — and no session is created. Only an
+  // activated account (email verified by the activation OTP) can sign
+  // in. The bootstrap admin has `emailVerified = true`
+  // (`scripts/bootstrap-admin.mjs`), so the admin is unaffected.
   ...(emailAndPasswordEnabled
-    ? { emailAndPassword: { enabled: true, disableSignUp: true } }
+    ? {
+        emailAndPassword: {
+          enabled: true,
+          disableSignUp: true,
+          requireEmailVerification: true,
+        },
+      }
     : {}),
 
   // `__Host-` prefixed cookies: the browser REFUSES any same-named cookie that

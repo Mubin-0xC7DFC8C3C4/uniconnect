@@ -105,16 +105,6 @@ export function parseRegistrationFormData(data: unknown): ParsedRegistrationForm
     const value = data.get(name);
     if (typeof value === "string" && value.trim() !== "") fields[name] = value;
   }
-  // Gemini consent (2026-11-29): an explicit opt-in checkbox on the
-  // registration form. Optional — absent/unchecked means "false"
-  // (registration still proceeds; verification is then manual).
-  // Stored as the string "true"/"false" in `fields`; the server-side
-  // schema (`register.server.ts`) parses it to a boolean.
-  const geminiConsent = data.get("geminiConsent");
-  fields.geminiConsent =
-    typeof geminiConsent === "string" && geminiConsent.trim().toLowerCase() === "true"
-      ? "true"
-      : "false";
   const front = data.get("idFront");
   const back = data.get("idBack");
   if (!(front instanceof File)) {
@@ -136,85 +126,6 @@ export function parseRegistrationFormData(data: unknown): ParsedRegistrationForm
   return { fields, front, back };
 }
 
-/** A structurally parsed resubmission (corrected Step 1 + both ID files). */
-export type ParsedResubmitForm = {
-  previousRequestId: string;
-  fullName: string;
-  studentId: string;
-  department?: string;
-  batch?: string;
-  /** Explicit Gemini consent from the resubmit form (default false). */
-  geminiConsent: boolean;
-  front: File;
-  back: File;
-};
-
-/**
- * Parse a resubmission `FormData` (previous request id, corrected Step 1
- * fields, front/back ID images). Throws `Error("INVALID_INPUT: …")` when
- * a required field is missing/empty or an ID image is not a `File`.
- * Does NOT validate values — the server-side Zod schema in
- * `./resubmit.server.ts` does that. Mirrors `parseRegistrationFormData`,
- * including the pre-buffering file-size gate.
- */
-export function parseResubmitFormData(data: unknown): ParsedResubmitForm {
-  if (typeof FormData === "undefined" || !(data instanceof FormData)) {
-    throw new Error("INVALID_INPUT: resubmit data must be FormData.");
-  }
-  const previousRequestId = data.get("previousRequestId");
-  if (typeof previousRequestId !== "string" || previousRequestId.trim() === "") {
-    throw new Error("INVALID_INPUT: previousRequestId is required.");
-  }
-  const fullName = data.get("fullName");
-  if (typeof fullName !== "string" || fullName.trim() === "") {
-    throw new Error("INVALID_INPUT: fullName is required.");
-  }
-  const studentId = data.get("studentId");
-  if (typeof studentId !== "string" || studentId.trim() === "") {
-    throw new Error("INVALID_INPUT: studentId is required.");
-  }
-  // Gemini consent (2026-11-29): same opt-in checkbox as registration.
-  // Absent/unchecked means false — the resubmission still proceeds and
-  // verification is manual.
-  const geminiConsent = data.get("geminiConsent");
-  const parsed: ParsedResubmitForm = {
-    previousRequestId: previousRequestId.trim(),
-    fullName: fullName.trim(),
-    studentId: studentId.trim(),
-    geminiConsent:
-      typeof geminiConsent === "string" && geminiConsent.trim().toLowerCase() === "true",
-    front: undefined as unknown as File,
-    back: undefined as unknown as File,
-  };
-  for (const name of ["department", "batch"] as const) {
-    const value = data.get(name);
-    if (typeof value === "string" && value.trim() !== "") parsed[name] = value.trim();
-  }
-  const front = data.get("idFront");
-  const back = data.get("idBack");
-  if (!(front instanceof File)) {
-    throw new Error("INVALID_INPUT: idFront must be an uploaded file.");
-  }
-  if (!(back instanceof File)) {
-    throw new Error("INVALID_INPUT: idBack must be an uploaded file.");
-  }
-  assertIdImageFileSize(front);
-  assertIdImageFileSize(back);
-  parsed.front = front;
-  parsed.back = back;
-  return parsed;
-}
-
-/** A status token as sent by the browser: 43-char base64url, no whitespace. */
-export function normalizeStatusTokenInput(data: unknown): { token: string } {
-  const input = (data ?? {}) as Record<string, unknown>;
-  const token = typeof input.token === "string" ? input.token.trim() : "";
-  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
-    throw new Error("INVALID_INPUT: status token is required.");
-  }
-  return { token };
-}
-
 /** Normalised password-reset request input (email only). */
 export function normalizeRequestResetInput(data: unknown): { email: string } {
   const input = (data ?? {}) as Record<string, unknown>;
@@ -224,26 +135,6 @@ export function normalizeRequestResetInput(data: unknown): { email: string } {
     throw new Error("INVALID_INPUT: a valid email address is required.");
   }
   return { email };
-}
-
-/** UI-facing verification state derived from backend status fields. */
-export type VerificationState = "pending" | "approved" | "rejected";
-
-/**
- * Normalised verification state derived from the backend's status fields.
- * Pure string matching, dependency-free on purpose: the `node:test` suite
- * imports this module directly, and `src/lib/registration-api.ts` (which
- * imports `@/`-aliased server-function modules, unresolvable under plain
- * `node --test`) re-exports this function for the pages.
- */
-export function toVerificationState(response: {
-  status: string;
-  studentStatus: string;
-}): VerificationState {
-  const raw = `${response.status} ${response.studentStatus}`.toLowerCase();
-  if (/(approved|verified|accepted)/.test(raw)) return "approved";
-  if (/(rejected|denied|failed)/.test(raw)) return "rejected";
-  return "pending";
 }
 
 /** Normalised password-reset verification input. */

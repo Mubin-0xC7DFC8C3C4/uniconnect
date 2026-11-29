@@ -55,6 +55,7 @@ import type {
   DrainOutboxResult,
   IdImageBytesResult,
   IdImageResult,
+  ResendActivationLinkResult,
   ReviewQueueResult,
   ReviewStatus,
 } from "./review.server";
@@ -68,6 +69,7 @@ export type {
   DrainOutboxResult,
   IdImageBytesResult,
   IdImageResult,
+  ResendActivationLinkResult,
   ReviewQueueResult,
   ReviewStatus,
 } from "./review.server";
@@ -192,6 +194,24 @@ export const claimApplication = createServerFn({ method: "POST" })
     await checkAdminReadRateLimit(context.userId);
     const { claimApplicationImpl } = await import("./review.server");
     return claimApplicationImpl(data, context.userId);
+  });
+
+/**
+ * Resend the activation link for an APPROVED application (admin-only).
+ * A sensitive write like a decision, so it runs the same 60/hr per-IP +
+ * per-admin-user limit. The implementation revokes the old live link +
+ * live session, issues a fresh 7-day link token, sends the approval
+ * email directly, records the outcome in `activation_email_*`, and
+ * writes an audit row (`activation_link.resent`). Returns an honest
+ * sent-vs-failed result.
+ */
+export const resendActivationLink = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => normalizeApplicationInput(data))
+  .handler(async ({ data, context }): Promise<ResendActivationLinkResult> => {
+    await checkAdminSensitiveRateLimit(context.userId);
+    const { resendActivationLinkImpl } = await import("./review.server");
+    return resendActivationLinkImpl(data, context.userId);
   });
 
 export const getAuditLog = createServerFn({ method: "GET" })

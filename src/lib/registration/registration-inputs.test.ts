@@ -4,12 +4,9 @@ import {
   assertPasswordLength,
   MAX_PASSWORD_LENGTH,
   normalizeRequestResetInput,
-  normalizeStatusTokenInput,
   normalizeVerifyResetInput,
   parseRegistrationFormData,
 } from "./registration-inputs.ts";
-
-const VALID_TOKEN = "A".repeat(43);
 
 function validForm(): FormData {
   const form = new FormData();
@@ -76,33 +73,6 @@ describe("parseRegistrationFormData", () => {
     assert.equal(parsed.fields.fullName, "Ayesha Rahman");
   });
 
-  it("geminiConsent passes through as 'true' when ticked, defaults to 'false'", () => {
-    const ticked = validForm();
-    ticked.append("geminiConsent", "true");
-    assert.equal(parseRegistrationFormData(ticked).fields.geminiConsent, "true");
-    // Absent (checkbox unchecked) means "false" — registration still
-    // proceeds; verification is then manual.
-    assert.equal(parseRegistrationFormData(validForm()).fields.geminiConsent, "false");
-    const unchecked = validForm();
-    unchecked.append("geminiConsent", "false");
-    assert.equal(parseRegistrationFormData(unchecked).fields.geminiConsent, "false");
-  });
-});
-
-describe("normalizeStatusTokenInput", () => {
-  it("accepts a 43-char base64url token", () => {
-    assert.deepEqual(normalizeStatusTokenInput({ token: VALID_TOKEN }), { token: VALID_TOKEN });
-  });
-
-  it("rejects short, empty, and non-token input (an applicationId is not a token)", () => {
-    assert.throws(() => normalizeStatusTokenInput({ token: "req-a" }), /INVALID_INPUT/);
-    assert.throws(() => normalizeStatusTokenInput({ token: "" }), /INVALID_INPUT/);
-    assert.throws(() => normalizeStatusTokenInput({}), /INVALID_INPUT/);
-    assert.throws(
-      () => normalizeStatusTokenInput({ token: "A".repeat(42) }),
-      /INVALID_INPUT/,
-    );
-  });
 });
 
 describe("password-reset input normalizers", () => {

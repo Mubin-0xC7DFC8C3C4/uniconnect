@@ -35,13 +35,57 @@ import { Field, TextInput } from "@/components/ui/field";
  *
  * After sign-in the destination depends on the account's standing:
  * active -> /dashboard; admin -> /admin (an admin is never sent to a
- * student dashboard); pending / rejected / suspended -> /verification;
- * signed in but no student profile -> /register.
+ * student dashboard); signed in but no student profile -> /register.
+ * A pending / rejected / approved-but-unverified student can never reach
+ * sign-in success at all: Better Auth denies sign-in for any user whose
+ * email is not verified (`requireEmailVerification: true`, 2026-11-29
+ * redesign) and no session is created, so the sign-in error is mapped to
+ * the generic denial below (never the specific state — a status oracle,
+ * SEC-29). The ONLY way to arrive here already signed in but non-active
+ * is a stale session (created before the account left `active`, or a
+ * session that survived a rejection); the mount effect signs that
+ * session out and shows the SPECIFIC denial (the visitor is
+ * authenticated, so the specific status may be shown — it comes from
+ * `getSessionGate`, which also returns the latest request status).
  */
+/**
+ * Specific denial for an AUTHENTICATED (stale-session) user, from the
+ * session gate. The request status is the precise source (it is the
+ * application lifecycle); the profile status is the fallback. This is
+ * only ever shown to a user who is signed in — a failed sign-in never
+ * reveals the specific state (see the generic message in `onSubmit`,
+ * SEC-29).
+ */
+function denialMessageForGate(gate: {
+  requestStatus?: string | null;
+  studentStatus: string | null;
+}): string {
+  const request = gate.requestStatus ?? "";
+  const profile = gate.studentStatus ?? "";
+  if (request === "rejected" || profile === "rejected") {
+    return "Your application was not approved. Contact the university administration.";
+  }
+  if (request === "pending_email_verification" || request === "approved") {
+    return "Your application was approved. Use the activation link in your approval email to verify your email first.";
+  }
+  if (request === "pending_review" || profile === "pending_review") {
+    return "Your application is still awaiting admin review. You will receive an email once it has been reviewed.";
+  }
+  if (profile === "suspended") {
+    return "Your account is suspended. Contact the university administration.";
+  }
+  return "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, use the activation link in your approval email to verify your email first.";
+}
+
+/** Generic denial for a FAILED sign-in — never reveals the specific state (SEC-29). */
+const NOT_ACTIVE_MESSAGE =
+  "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, use the activation link in your approval email to verify your email first.";
+
 export function LoginPage() {
   const hydrated = useAppStore((state) => state.hydrated);
   const signedIn = useAppStore((state) => state.signedIn);
   const signIn = useAppStore((state) => state.signIn);
+  const storeSignOut = useAppStore((state) => state.signOut);
   const navigate = useNavigate();
 
   const [email, setEmail] = useState("");
@@ -55,9 +99,54 @@ export function LoginPage() {
     form?: string;
   }>({});
 
+  // Already signed in (e.g. a return visit): check the gate. Active ->
+  // /dashboard. Signed in but NOT active (a stale session — a fresh
+  // sign-in is denied for unverified users) -> sign the stale session
+  // out and show the SPECIFIC denial. This visitor IS authenticated, so
+  // the specific status may be shown (unlike a failed sign-in, where
+  // the state is never revealed — SEC-29). The raw `authClient.signOut`
+  // is used here deliberately instead of the `signOut()` helper in
+  // `@/lib/auth/client`: that helper redirects away, which would lose
+  // the denial message; here the session is revoked server-side and the
+  // page stays put to show it.
   useEffect(() => {
-    if (hydrated && signedIn) void navigate({ to: "/dashboard", replace: true });
-  }, [hydrated, signedIn, navigate]);
+    if (!hydrated || !signedIn) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const gate = await getSessionGate();
+        if (cancelled) return;
+        if (!gate.signedIn) {
+          storeSignOut();
+          return;
+        }
+        if (gate.devMode || gate.studentStatus === "active") {
+          void navigate({ to: "/dashboard", replace: true });
+          return;
+        }
+        if (gate.isAdmin && gate.studentStatus !== "active") {
+          void navigate({ to: "/admin", replace: true });
+          return;
+        }
+        // Stale session, non-active student: revoke it and explain why.
+        try {
+          await authClient.signOut();
+        } catch {
+          /* best-effort — the store flag is cleared below regardless */
+        }
+        if (cancelled) return;
+        storeSignOut();
+        setErrors({ form: denialMessageForGate(gate) });
+      } catch {
+        // Gate lookup failed (network): leave the session alone and let
+        // the _app route gate re-check it on the next navigation.
+        if (!cancelled) void navigate({ to: "/dashboard", replace: true });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, signedIn, navigate, storeSignOut]);
 
   if (!hydrated || signedIn) return <BootScreen />;
 
@@ -87,23 +176,33 @@ export function LoginPage() {
       });
       if (error) {
         const message = error.message ?? "Sign-in failed.";
-        // No pending/unverified branch here: Better Auth never emits
-        // such a sign-in error in this setup (no
-        // `requireEmailVerification` is configured), so a regex on the
-        // message could never fire — the pending / rejected / suspended
-        // redirect happens below, via the session gate after a
-        // successful sign-in, and via the `_app` route gate.
-        setErrors({
-          form: /email.*password|not enabled|disabled/i.test(message)
-            ? "Email sign-in is not available yet. Please try again later."
-            : "Incorrect email or password. Please check your credentials and try again.",
-        });
+        // Better Auth denies sign-in for an unverified email
+        // (`requireEmailVerification: true`): the account is pending,
+        // rejected, or approved-but-not-yet-activated. The specific state
+        // is NEVER revealed for a failed sign-in (a status oracle —
+        // SEC-29), so every unverified case gets the one generic denial.
+        // A wrong password stays "Incorrect email or password." (The old
+        // regex turned Better Auth's "Invalid email or password" into
+        // the misleading "Email sign-in is not available yet" — fixed
+        // here: a wrong password is a wrong password, not a disabled
+        // feature.)
+        if (/not verified|email.*verif/i.test(message)) {
+          setErrors({ form: NOT_ACTIVE_MESSAGE });
+        } else if (/invalid email or password|incorrect/i.test(message)) {
+          setErrors({
+            form: "Incorrect email or password. Please check your credentials and try again.",
+          });
+        } else {
+          setErrors({ form: message });
+        }
         return;
       }
       // Backend confirmed the session. Check the account's standing
-      // server-side before choosing the destination — a pending / rejected
-      // / suspended student must never land on the dashboard.
-      let destination: "/dashboard" | "/verification" | "/register" | "/admin" = "/dashboard";
+      // server-side before choosing the destination — only an active
+      // student may land on the dashboard (a pending / rejected /
+      // approved-but-unverified student can never reach sign-in success
+      // at all, so any non-active gate here is a stale session).
+      let destination: "/dashboard" | "/register" | "/admin" = "/dashboard";
       try {
         const gate = await getSessionGate();
         if (!gate.signedIn) {
@@ -118,7 +217,17 @@ export function LoginPage() {
         } else if (gate.studentStatus === null) {
           destination = "/register";
         } else {
-          destination = "/verification";
+          // Stale session, non-active student: sign it out and show the
+          // specific denial (authenticated, so the specific status may
+          // be shown — see the mount effect).
+          try {
+            await authClient.signOut();
+          } catch {
+            /* best-effort — the store flag is cleared below regardless */
+          }
+          storeSignOut();
+          setErrors({ form: denialMessageForGate(gate) });
+          return;
         }
       } catch {
         // Gate lookup failed (network): the _app route gate re-checks the

@@ -86,13 +86,18 @@ export async function getSessionGateImpl(
   }
 
   const sql = await getSql();
-  const [profileRows, adminRows] = await Promise.all([
+  const [profileRows, adminRows, requestRows] = await Promise.all([
     sql.query<{ status: string }>(
       `select status from student_profiles where user_id = $1 limit 1`,
       [user.id],
     ),
     sql.query<{ user_id: string }>(
       `select user_id from admin_roles where user_id = $1 limit 1`,
+      [user.id],
+    ),
+    sql.query<{ status: string }>(
+      `select status from verification_requests
+        where user_id = $1 order by submitted_at desc limit 1`,
       [user.id],
     ),
   ]);
@@ -102,6 +107,7 @@ export async function getSessionGateImpl(
     signedIn: true,
     userId: user.id,
     studentStatus: profileRows[0] ? String(profileRows[0].status) : null,
+    requestStatus: requestRows[0] ? String(requestRows[0].status) : null,
     isAdmin: adminRows.length > 0,
   };
 }

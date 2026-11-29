@@ -79,11 +79,14 @@ describe("classifyGate", () => {
     );
   });
 
-  it("student routes: pending / rejected / suspended -> /verification, never the dashboard", () => {
+  it("student routes: pending / rejected / suspended -> /login, never the dashboard", () => {
+    // The /verification page was removed in the 2026-11-29 redesign:
+    // a signed-in non-active student is sent back to sign in, where
+    // the login page signs the stale session out with a specific denial.
     for (const studentStatus of ["pending_review", "rejected", "suspended"]) {
       assert.equal(
         classifyGate(gate({ signedIn: true, userId: "u1", studentStatus }), "student"),
-        "verification",
+        "login",
       );
     }
   });

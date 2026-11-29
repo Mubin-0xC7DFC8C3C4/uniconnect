@@ -1,16 +1,14 @@
 /**
- * Client-safe `createServerFn` wrappers for registration + verification
- * status (Stream A wiring).
+ * Client-safe `createServerFn` wrapper for registration
+ * (registration-workflow redesign, owner brief 2026-11-29).
  *
- * This file is the ONLY module client code may import for these flows: it
- * contains no server-only imports — only `createServerFn`, the pure parsers
- * from `./registration-inputs`, and the session `authMiddleware` (whose
- * server-only work is dynamically imported inside its server section).
- * Each handler dynamically imports its implementation from
- * `./register.server` / `./verification-status.server` (which the client
- * bundle must never include — TanStack Start's import protection enforces
- * that), exactly like `./review.functions.ts` does for the admin review
- * endpoints.
+ * This file is the ONLY module client code may import for registration:
+ * it contains no server-only imports — only `createServerFn` and the
+ * pure parser from `./registration-inputs`. The handler dynamically
+ * imports its implementation from `./submit-registration.server.ts`
+ * (which the client bundle must never include — TanStack Start's import
+ * protection enforces that), exactly like `./review.functions.ts` does
+ * for the admin review endpoints.
  *
  * TRANSPORT: `createServerFn` throughout — no Nitro REST routes were needed.
  * TanStack Start server functions natively carry `FormData` (multipart)
@@ -23,31 +21,25 @@
  * domain failures, because the HTTP status + machine code are part of the
  * contract the pages branch on (409 `DUPLICATE_REGISTRATION` — one generic
  * code for a taken email OR student ID, SEC-29 — 400 `ID_CARD_SAME_IMAGE`,
- * 503 `STORAGE_NOT_CONFIGURED` / `EMAIL_NOT_CONFIGURED`, 404
- * `VERIFICATION_NOT_FOUND`). A thrown server-function error loses its
+ * 503 `STORAGE_NOT_CONFIGURED`). A thrown server-function error loses its
  * status on the client, so the thin client (`@/lib/registration-api`)
  * maps `{ ok: false, … }` to `ApiError` and only unexpected failures
  * surface as generic 500s. Never trust a client-supplied user id:
- * registration creates its own user, uploads use the just-created ids,
- * and status-by-token looks up by token hash only.
+ * registration creates its own user and uploads use the just-created ids.
+ *
+ * FLOW (2026-11-29 redesign): registration creates a `pending_review`
+ * application and stores both ID images. There is NO OTP at
+ * registration, NO Gemini attempt, and NO status token. The applicant is
+ * sent to `/registration-submitted`; the OTP is issued only after an
+ * admin approves and the student opens the activation link (see
+ * `./activation.functions.ts`).
  */
 import { createServerFn } from "@tanstack/react-start";
-import { authMiddleware } from "@/lib/auth/middleware";
-import {
-  normalizeStatusTokenInput,
-  parseRegistrationFormData,
-} from "./registration-inputs";
-import type { VerificationStatus } from "./verification-status.server";
-import type {
-  VerificationAttemptOutcome,
-  VerificationRequestStatus,
-} from "./verification-runner.server";
-
-export type { VerificationStatus };
+import { parseRegistrationFormData } from "./registration-inputs";
 
 export type ServerFnFailure = {
   ok: false;
-  /** Machine-readable code (e.g. `DUPLICATE_REGISTRATION`, `VERIFICATION_NOT_FOUND`). */
+  /** Machine-readable code (e.g. `DUPLICATE_REGISTRATION`, `ID_CARD_SAME_IMAGE`). */
   code: string;
   /** HTTP status the page should treat this as. */
   status: number;
@@ -78,64 +70,23 @@ export type RegisterFnResult =
       userId: string;
       verificationRequestId: string;
       /**
-       * Request status AFTER the verification attempt: `pending_review`
-       * when Gemini could not run (see `verification` below),
-       * `auto_verified` / `manual_review` / `rejected` when it ran and
-       * its decision was recorded. The verification-status lookup
-       * (by token or session) is the source of truth for the page; this
-       * field reports what the submission itself concluded. The client
-       * stream (`@/lib/registration-api`) passes both `status` and
-       * `verification` through (coordinator fix 2026-11-28).
+       * Always `pending_review`: the application awaits manual admin
+       * review. There is no automated verification step, so the
+       * submission itself never concludes anything else.
        */
-      status: "pending_review" | VerificationRequestStatus;
-      /**
-       * The first-submission verification attempt (Stream C). Gemini
-       * runs after the documents are stored, exactly as in document
-       * recovery and resubmission — one policy, one runner
-       * (`./verification-runner.server.ts`). `unavailable` means Gemini
-       * could not run (no key, API down, timeout): the request stays
-       * `pending_review` for the admin queue and is retryable via
-       * document recovery. It is never reported as a success.
-       */
-      verification: VerificationAttemptOutcome;
-      /**
-       * Plaintext status token, issued once for the pending applicant's
-       * browser. `null` only when the token could not be issued (migration
-       * 0004 not applied) — registration still succeeded; the applicant
-       * falls back to the signed-in session lookup.
-       */
-      statusToken: string | null;
-      statusTokenUnavailable: boolean;
-      /**
-       * Uploaded documents (Wave 1 fix 15): side + size + hash only.
-       * Storage keys are server-side object addresses and are never
-       * returned to the browser — no client code used them.
-       */
-      documents: {
-        side: "front" | "back";
-        byteSize: number;
-        sha256Hex: string;
-      }[];
+      status: "pending_review";
     }
-  | (ServerFnFailure & {
-      /**
-       * Set when the account + verification request were created but the
-       * ID upload failed (e.g. storage unconfigured): the caller must say
-       * so honestly instead of claiming the registration failed outright.
-       * The student finishes the upload from /verification via document
-       * recovery (`./document-recovery.server.ts`).
-       */
-      partialRegistration?: { userId: string; verificationRequestId: string };
-    });
+  | ServerFnFailure;
 
 /**
  * Submit the registration as ONE multipart FormData (all fields + both
  * ID images). The ordering-sensitive core lives in
  * `./submit-registration.server.ts` (`processRegistrationSubmission`) —
- * images are validated before the account is created, and the signup
- * OTP is issued only after both images are stored, so a genuine
- * image-validation failure creates no account and sends no OTP. See
- * that module for the full order + testability note.
+ * images are validated before the account is created, and a storage
+ * failure after the account exists is compensated by deleting the
+ * just-created user row, so a genuine image-validation failure creates
+ * no account and a storage failure leaves no partial registration.
+ * See that module for the full order + testability note.
  */
 export const submitRegistration = createServerFn({ method: "POST" })
   .validator((data: unknown) => parseRegistrationFormData(data))
@@ -152,11 +103,6 @@ export const submitRegistration = createServerFn({ method: "POST" })
     );
     assertSameSiteRequest();
     const rateLimit = await import("../rate-limit.server.ts");
-    // Resolved once, used by both the registration limiter below AND
-    // the signup-OTP issue after the account exists: the OTP layer's
-    // per-IP bucket (20/hr) only applies when an IP is passed, so a
-    // missing pass-through here silently skipped it on the registration
-    // path (the resend handlers already pass it through).
     const ip = (await rateLimit.getClientIp()) ?? "unknown";
     try {
       rateLimit.checkRateLimit(
@@ -185,62 +131,4 @@ export const submitRegistration = createServerFn({ method: "POST" })
       },
       {},
     );
-  });
-
-export type VerificationStatusFnResult =
-  | ({ ok: true } & VerificationStatus)
-  | ServerFnFailure;
-
-/**
- * Verification status for a PENDING applicant, by status token (no session
- * required). Guessing another applicationId is useless — lookup is by token
- * hash only, and an unknown/expired/consumed token returns the same 404 as
- * an unknown application.
- */
-export const getVerificationStatusByToken = createServerFn({ method: "GET" })
-  .validator((data: unknown) => normalizeStatusTokenInput(data))
-  .handler(async ({ data }): Promise<VerificationStatusFnResult> => {
-    // Stream C — per-IP rate limit before the DB lookup. The token itself
-    // is 256-bit (guessing is infeasible); the limit bounds DB load from
-    // hammering, not guessing. No same-site check here: this is a read-only
-    // GET whose only credential is the token itself.
-    const rateLimit = await import("../rate-limit.server.ts");
-    try {
-      const ip = (await rateLimit.getClientIp()) ?? "unknown";
-      rateLimit.checkRateLimit(
-        `status-token:ip:${ip}`,
-        rateLimit.STATUS_TOKEN_IP_LIMIT,
-      );
-    } catch (err) {
-      if (err instanceof rateLimit.RateLimitError) return toFailure(err);
-      throw err;
-    }
-    const { getVerificationStatusByToken: lookup } = await import(
-      "./verification-status.server"
-    );
-    try {
-      const status = await lookup(data.token);
-      return { ok: true, ...status };
-    } catch (err) {
-      return toFailure(err);
-    }
-  });
-
-/**
- * Verification status for a SIGNED-IN user (session user id — never client
- * input). This is the lookup for applicants who signed in after registering
- * (or lost the status token from this browser).
- */
-export const getMyVerificationStatus = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
-  .handler(async ({ context }): Promise<VerificationStatusFnResult> => {
-    const { getVerificationStatus } = await import(
-      "./verification-status.server"
-    );
-    try {
-      const status = await getVerificationStatus(context.userId);
-      return { ok: true, ...status };
-    } catch (err) {
-      return toFailure(err);
-    }
   });

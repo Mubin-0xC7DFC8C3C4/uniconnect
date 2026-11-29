@@ -106,9 +106,10 @@ describe("backend authorization — every admin server function enforces the ADM
     "claimApplicationImpl",
     "getAuditLogImpl",
     "drainEmailOutboxImpl",
+    "resendActivationLinkImpl",
   ];
 
-  it("all 9 review.server.ts admin impls call requireAdmin(userId) in their own body", () => {
+  it("all 10 review.server.ts admin impls call requireAdmin(userId) in their own body", () => {
     const src = read("src/lib/admin/review.server.ts");
     for (const name of REVIEW_IMPLS) {
       const body = functionBody(src, name);
@@ -136,11 +137,12 @@ describe("backend authorization — every admin server function enforces the ADM
   it("every admin server function runs behind authMiddleware (401 when signed out)", () => {
     const fns = read("src/lib/admin/review.functions.ts");
     assert.ok(fns.includes("authMiddleware"));
-    // Each of the 10 wrapped functions (9 review + suspend) declares a
-    // .middleware(...) line, and every one of them includes authMiddleware
-    // (decideApplication additionally runs waitUntilMiddleware first).
+    // Each of the 11 wrapped functions (9 review + suspend +
+    // resendActivationLink) declares a .middleware(...) line, and every
+    // one of them includes authMiddleware (decideApplication
+    // additionally runs waitUntilMiddleware first).
     const middlewareLines = fns.split("\n").filter((l) => l.includes(".middleware(["));
-    assert.equal(middlewareLines.length, 10, `expected 10 .middleware lines, got ${middlewareLines.length}`);
+    assert.equal(middlewareLines.length, 11, `expected 11 .middleware lines, got ${middlewareLines.length}`);
     for (const line of middlewareLines) {
       assert.ok(line.includes("authMiddleware"), `middleware line missing authMiddleware: ${line.trim()}`);
     }

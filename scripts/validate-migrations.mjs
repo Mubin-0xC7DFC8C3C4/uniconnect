@@ -95,6 +95,8 @@ async function main() {
       "audit_logs",
       "email_outbox",
       "verification_status_tokens",
+      "activation_tokens",
+      "activation_sessions",
     ]) {
       check(`table exists: ${expected}`, tables.includes(expected));
     }
@@ -153,6 +155,90 @@ async function main() {
       secondFrontRejected = true;
     }
     check("one front document per request (second front rejected)", secondFrontRejected);
+
+    // 0013_activation: new lifecycle states, activation OTP purpose,
+    // activation token/session tables + one-live-per-request guards, and
+    // the approval-email outcome columns. (Owner brief 2026-11-29.)
+    await pg.exec(
+      `insert into verification_requests (id, user_id, status) values ('r-3', 'u-2', 'pending_email_verification')`,
+    );
+    check("verification_requests accepts 'pending_email_verification'", true);
+    await pg.exec(`update verification_requests set status = 'active' where id = 'r-3'`);
+    check("verification_requests accepts 'active'", true);
+    let badStatusRejected = false;
+    try {
+      await pg.exec(
+        `insert into verification_requests (id, user_id, status) values ('r-4', 'u-2', 'bogus')`,
+      );
+    } catch {
+      badStatusRejected = true;
+    }
+    check("verification_requests still rejects an unknown status", badStatusRejected);
+    await pg.exec(
+      `insert into otp_codes (id, user_id, identifier, channel, purpose, code_hash, code_salt, expires_at)
+       values ('o-1', 'u-1', 'a@example.com', 'email', 'activation', 'aa', 'bb', now() + interval '10 minutes')`,
+    );
+    check("otp_codes accepts purpose 'activation'", true);
+    const emailCols = (
+      await pg.query(
+        `select column_name from information_schema.columns
+          where table_name = 'verification_requests'
+            and column_name in ('activation_email_status', 'activation_email_error', 'activation_email_sent_at')`,
+      )
+    ).rows.map((r) => r.column_name);
+    check(
+      "verification_requests has activation_email_* columns",
+      emailCols.length === 3,
+      emailCols.join(", "),
+    );
+    // One live activation token per request: a second live token is
+    // rejected; consuming the first allows a fresh one (the resend path).
+    await pg.exec(
+      `insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)
+       values ('tok-1', 'r-2', 'u-1', now() + interval '7 days')`,
+    );
+    let secondLiveTokenRejected = false;
+    try {
+      await pg.exec(
+        `insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)
+         values ('tok-2', 'r-2', 'u-1', now() + interval '7 days')`,
+      );
+    } catch {
+      secondLiveTokenRejected = true;
+    }
+    check("one live activation token per request (second live rejected)", secondLiveTokenRejected);
+    await pg.exec(`update activation_tokens set consumed_at = now() where token_hash = 'tok-1'`);
+    await pg.exec(
+      `insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)
+       values ('tok-2', 'r-2', 'u-1', now() + interval '7 days')`,
+    );
+    check("fresh activation token allowed after the old one is consumed", true);
+    // One live activation session per request (same guard).
+    await pg.exec(
+      `insert into activation_sessions (session_token_hash, verification_request_id, user_id, activation_token_hash, expires_at)
+       values ('ses-1', 'r-2', 'u-1', 'tok-2', now() + interval '60 minutes')`,
+    );
+    let secondLiveSessionRejected = false;
+    try {
+      await pg.exec(
+        `insert into activation_sessions (session_token_hash, verification_request_id, user_id, activation_token_hash, expires_at)
+         values ('ses-2', 'r-2', 'u-1', 'tok-2', now() + interval '60 minutes')`,
+      );
+    } catch {
+      secondLiveSessionRejected = true;
+    }
+    check("one live activation session per request (second live rejected)", secondLiveSessionRejected);
+    // The one-open-request rule now covers 'approved' too: u-1's r-2 is
+    // pending_review, so a second request in 'approved' must be rejected.
+    let secondApprovedRejected = false;
+    try {
+      await pg.exec(
+        `insert into verification_requests (id, user_id, status) values ('r-5', 'u-1', 'approved')`,
+      );
+    } catch {
+      secondApprovedRejected = true;
+    }
+    check("one open request per user covers 'approved'", secondApprovedRejected);
   } finally {
     await pg.close();
   }

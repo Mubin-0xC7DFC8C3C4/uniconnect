@@ -8,12 +8,13 @@
  *   succeeded. Configuration presence alone reports `configured: true`
  *   with `verified: false` and state `"configured"` — never `"ok"`.
  *   The ONLY live probe this module performs is the database `select 1`
- *   (injected by the caller); storage, email, Gemini and auth are
+ *   (injected by the caller); storage, email and auth are
  *   configuration-presence checks by design:
- *   - calling Gemini from a health check would burn free-tier quota and
- *     is not a health signal the app needs per request;
  *   - sending a probe email would spam a real inbox;
  *   - R2 has no cheap read-only probe that proves the *write* path.
+ *   (Gemini was removed from the product 2026-11-29 — there is no
+ *   `gemini` check in the report any more; real student ID verification
+ *   is manual university review.)
  * - Overall status:
  *   - `"down"` — the database probe failed (or timed out). Nothing else
  *     can be trusted while the DB is unreachable.
@@ -24,14 +25,6 @@
  *   - `"ok"` — the database probe succeeded AND every required service
  *     is configured. Individual non-DB checks are still only
  *     `"configured"`, never verified — see above.
- * - Gemini has a fourth, non-degrading state: `"disabled"`. Production
- *   (owner decision 2026-11-29) runs with automated Gemini verification
- *   intentionally OFF (`GEMINI_ID_VERIFICATION_ENABLED=false`, no
- *   `GEMINI_API_KEY`) — real student ID verification is MANUAL university
- *   review. An intentionally disabled Gemini must NOT make a valid
- *   deployment unhealthy, so `"disabled"` is excluded from the degraded
- *   computation. When the gate is ON, the old fail-closed rule applies:
- *   no key -> `"not_configured"` -> degraded.
  *
  * The caller (see `./health.functions.ts`) injects the DB probe. Pure
  * callers (tests, scripts) pass a fake probe or none at all.
@@ -41,13 +34,7 @@ export type HealthCheckState =
   | "ok"
   | "configured"
   | "not_configured"
-  | "error"
-  /**
-   * Intentionally disabled by the operator — NOT a failure. Only Gemini
-   * uses this state (gate off, see below); a "disabled" check never
-   * degrades the overall status.
-   */
-  | "disabled";
+  | "error";
 
 export interface HealthCheck {
   /** "ok" only after a live probe; "configured" = present, not probed. */
@@ -73,7 +60,6 @@ export interface HealthReport {
     database: HealthCheck;
     storage: HealthCheck;
     email: HealthCheck;
-    gemini: HealthCheck;
     auth: HealthCheck;
   };
 }
@@ -240,19 +226,6 @@ const error = (detail: string): HealthCheck => ({
 });
 
 /**
- * Intentionally disabled by the operator — a deliberate configuration,
- * not a failure. `configured: false` (the service is not configured)
- * and `verified: false`, but the state is distinct from
- * "not_configured" so the aggregation can exclude it from degrading.
- */
-const disabled = (detail: string): HealthCheck => ({
-  state: "disabled",
-  configured: false,
-  verified: false,
-  detail,
-});
-
-/**
  * Build one health report. Never throws for a failed probe — a failed
  * probe is data (`status: "down"`), not an exception. Never includes any
  * environment value in the output.
@@ -348,35 +321,6 @@ export async function checkHealth(deps: CheckHealthDeps = {}): Promise<HealthRep
     email = notConfigured("EMAIL_PROVIDER is not set (resend | brevo)");
   }
 
-  // --- Gemini: intentionally disabled vs fail-closed. ----------------------
-  // Production (owner decision 2026-11-29): automated Gemini verification
-  // is OFF — `GEMINI_ID_VERIFICATION_ENABLED=false` and no
-  // `GEMINI_API_KEY` — because Google's Free Tier terms prohibit
-  // submitting personal/sensitive information to the Unpaid Services and
-  // a student's consent does not waive Google's terms. Real student ID
-  // verification is MANUAL university review. An intentionally disabled
-  // Gemini must NOT make a valid deployment unhealthy: it reports the
-  // distinct "disabled" state, which the aggregation below excludes.
-  // The gate uses the SAME "exactly 'true'" semantics as
-  // `isGeminiIdVerificationEnabled` in `./verification/gemini.server.ts`
-  // (unset / "false" / any other value = off). When the gate is ON, the
-  // old fail-closed rule applies: a missing key is "not_configured" and
-  // degrades the deployment. A probe call would burn free-tier quota.
-  const geminiGateOn =
-    env.GEMINI_ID_VERIFICATION_ENABLED?.trim().toLowerCase() === "true";
-  let gemini: HealthCheck;
-  if (!geminiGateOn) {
-    gemini = disabled(
-      "GEMINI_ID_VERIFICATION_ENABLED is not 'true' — automated Gemini verification is intentionally disabled; real student ID verification is manual university review",
-    );
-  } else if (isSet(env, "GEMINI_API_KEY")) {
-    gemini = configured("GEMINI_API_KEY is present; the Gemini API is not called by this check");
-  } else {
-    gemini = notConfigured(
-      "GEMINI_ID_VERIFICATION_ENABLED is 'true' but GEMINI_API_KEY is not set — verification will fail closed (503 VERIFICATION_UNAVAILABLE)",
-    );
-  }
-
   // --- Auth: presence only. -------------------------------------------------
   // Auth is ON unless explicitly disabled: the client (`auth/client.ts`)
   // and the server (`auth/server.ts`) both treat any value other than
@@ -405,11 +349,6 @@ export async function checkHealth(deps: CheckHealthDeps = {}): Promise<HealthRep
     storage.state === "not_configured" ||
     email.state === "error" ||
     email.state === "not_configured" ||
-    // Gemini "disabled" (gate off) is intentionally NOT listed here: an
-    // intentionally disabled Gemini does not degrade the deployment.
-    // Gate-on without a key reports "not_configured" and DOES degrade.
-    gemini.state === "not_configured" ||
-    gemini.state === "error" ||
     auth.state === "not_configured" ||
     (dbSource === "pglite" && isProduction)
   ) {
@@ -423,6 +362,6 @@ export async function checkHealth(deps: CheckHealthDeps = {}): Promise<HealthRep
     checkedAt: (deps.now ?? new Date()).toISOString(),
     dbSource,
     environment,
-    checks: { database, storage, email, gemini, auth },
+    checks: { database, storage, email, auth },
   };
 }

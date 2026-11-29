@@ -3,15 +3,12 @@ import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 /**
- * Sign Up Successful.
+ * Verification Successful!
  *
- * A standalone page reached only after the OTP check succeeds (see
- * `src/pages/verify-email-page.tsx`): it confirms the sign-up is
- * complete and sends the student back to sign in. Email verification
- * and admin approval are separate stages — a verified email does not
- * mean the application is approved; the student still waits for the
- * university to review their student ID card, and the verification
- * page explains that state when they sign in.
+ * A standalone page reached only after the activation OTP check
+ * succeeds (see `src/pages/activate-page.tsx`): the email is verified
+ * and the account is fully activated, so the student can now log in
+ * and reach the Student Dashboard. The page sends them back to sign in.
  */
 export function VerificationSuccessPage() {
   return (
@@ -32,12 +29,9 @@ export function VerificationSuccessPage() {
               <CheckCircle2 size={22} className="text-fg" />
             </span>
             <div>
-              <h1 className="type-lg font-semibold text-fg">Sign Up Successful</h1>
+              <h1 className="type-lg font-semibold text-fg">Verification Successful!</h1>
               <p className="mt-2 type-sm leading-relaxed text-muted">
-                Your email is verified and your sign-up is complete. Your
-                application is still waiting for the university to review
-                your student ID card — you will be able to sign in once it
-                is approved.
+                Your account is now activated. You can log in to UniConnect.
               </p>
             </div>
           </div>

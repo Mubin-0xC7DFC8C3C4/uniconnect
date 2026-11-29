@@ -20,16 +20,21 @@
  *   fail closed, never share one dev user on a real database.
  * - signed out -> `/login`.
  * - student routes (`/_app/*`): a student needs profile status
- *   `active`. `pending_review` / `rejected` / `suspended` -> `/verification`
- *   (the page explains the state); signed in but no student profile at
- *   all (e.g. an OAuth-only account) -> `/register`. An admin is NOT
- *   admitted to the student area at all: admins must not open or navigate
- *   to any student's personal portal/dashboard, and must not impersonate
- *   students. An admin hitting a student route -> `/admin` (the "admin"
- *   decision). The one exception is an admin who is ALSO an active
- *   student (impossible through registration — it has no role field —
- *   and the bootstrap refuses to promote an existing student); such a
- *   user is admitted as a student.
+ *   `active`. `pending_review` / `rejected` / `suspended` -> `/login`
+ *   (registration-workflow redesign, 2026-11-29: the `/verification`
+ *   page was removed; a signed-in non-active student is sent back to
+ *   sign in, and sign-in itself is denied for any user whose email is
+ *   not verified — `requireEmailVerification: true` — so a stale
+ *   session is the only way to reach this branch, and the login page
+ *   signs it out with a specific message); signed in but no student
+ *   profile at all (e.g. an OAuth-only account) -> `/register`. An admin
+ *   is NOT admitted to the student area at all: admins must not open or
+ *   navigate to any student's personal portal/dashboard, and must not
+ *   impersonate students. An admin hitting a student route -> `/admin`
+ *   (the "admin" decision). The one exception is an admin who is ALSO an
+ *   active student (impossible through registration — it has no role
+ *   field — and the bootstrap refuses to promote an existing student);
+ *   such a user is admitted as a student.
  * - admin route (`/admin`): needs a verified session AND an `admin_roles`
  *   row. A signed-in non-admin goes to `/dashboard` (which re-gates them);
  *   a signed-out visitor goes to `/admin/login` (the dedicated admin
@@ -51,6 +56,13 @@ export type SessionGate = {
   userId: string | null;
   /** `student_profiles.status`, or null when the user has no student profile. */
   studentStatus: string | null;
+  /**
+   * The latest `verification_requests.status` for the user, or null when
+   * there is no request. The login page uses it to show the precise
+   * denial for an authenticated (stale-session) user — a signed-out
+   * visitor is never told the specific state (status oracle, SEC-29).
+   */
+  requestStatus?: string | null;
   /** True when the user holds an `admin_roles` row. */
   isAdmin: boolean;
   /** True when auth is disabled while a real database is configured. */
@@ -62,7 +74,6 @@ export type GateArea = "student" | "admin";
 export type GateDecision =
   | "allow"
   | "login"
-  | "verification"
   | "register"
   | "dashboard"
   | "admin";
@@ -93,5 +104,10 @@ export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
   if (gate.isAdmin && gate.studentStatus !== "active") return "admin";
   if (gate.studentStatus === "active") return "allow";
   if (gate.studentStatus === null) return "register";
-  return "verification";
+  // A signed-in non-active student: there is no verification page any
+  // more (removed 2026-11-29), and sign-in itself is denied for
+  // unverified users — so this branch is only reachable with a stale
+  // session. The route sends them to `/login`, where the login page
+  // signs the stale session out and shows the specific denial.
+  return "login";
 }

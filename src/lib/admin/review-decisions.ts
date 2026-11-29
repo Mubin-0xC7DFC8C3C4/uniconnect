@@ -8,12 +8,24 @@
  *
  *   - an application can only be decided while it is `pending_review` or
  *     `manual_review` (the "In Review" claim state);
- *   - `approved`, `rejected`, `auto_verified` and `verification_failed` are
- *     terminal and immutable — a second decision is refused, never applied;
- *   - REJECTED always requires a human-written reason;
+ *   - `approved`, `rejected`, `auto_verified`, `verification_failed` and
+ *     `active` are terminal and immutable — a second decision is refused,
+ *     never applied. `pending_email_verification` is NOT terminal and NOT
+ *     decidable: the application is approved and awaiting the student's
+ *     activation OTP; it can only become `active` (by the OTP) — never
+ *     re-decided;
+ *   - REJECTED always requires a human-written reason, and rejection is
+ *     terminal with NO self-service reapplication (owner decision D1);
  *   - an admin role comes from the `admin_roles` table, never from a client
  *     flag or store (see `isAdminRole` — it only classifies a role string
  *     the server has already read from the DB).
+ *
+ * Lifecycle (registration-workflow redesign, 2026-11-29):
+ *   pending_review -> approved -> pending_email_verification -> active
+ *   pending_review -> rejected (terminal)
+ * Approval does NOT activate the account — it issues an activation link
+ * by email; the student opens it, enters the OTP, and only then does the
+ * account become `active`.
  */
 
 export type ReviewStatus =
@@ -22,7 +34,9 @@ export type ReviewStatus =
   | "auto_verified"
   | "verification_failed"
   | "rejected"
-  | "approved";
+  | "approved"
+  | "pending_email_verification"
+  | "active";
 
 export type ReviewDecision = "APPROVED" | "REJECTED";
 
@@ -40,6 +54,7 @@ export const TERMINAL_STATUSES: readonly ReviewStatus[] = [
   "verification_failed",
   "approved",
   "rejected",
+  "active",
 ];
 
 export const ALL_REVIEW_STATUSES: readonly ReviewStatus[] = [
@@ -49,6 +64,8 @@ export const ALL_REVIEW_STATUSES: readonly ReviewStatus[] = [
   "verification_failed",
   "approved",
   "rejected",
+  "pending_email_verification",
+  "active",
 ];
 
 export function isReviewStatus(value: unknown): value is ReviewStatus {

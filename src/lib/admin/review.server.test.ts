@@ -8,7 +8,6 @@ import {
   RateLimitError,
   STATUS_TOKEN_IP_LIMIT,
 } from "../rate-limit.server.ts";
-import { revokeVerificationStatusTokens } from "../registration/verification-status.server.ts";
 
 // ── Scope notes (what ran, what is pinned by source, and why) ──────────────
 // This file owns the Wave 1 remediation tests for `@/lib/admin/review.server`
@@ -18,10 +17,12 @@ import { revokeVerificationStatusTokens } from "../registration/verification-sta
 // - `isValidAdminScope` (fix 1): the pure rule `requireAdmin` enforces —
 //   moderator + NULL/blank university -> invalid; moderator + university
 //   -> valid; platform_admin (unscoped by design) -> always valid.
-// - `revokeVerificationStatusTokens` (fix 3): the shared function the
-//   decision path now calls — the exact UPDATE text + params against a
-//   fake DbPort, and its best-effort contract (a throwing DB never fails
-//   the caller).
+// - `decideApplicationImpl` (section 3, source pins): an APPROVE inserts
+//   an activation-token hash (and only an approve does), leaves the
+//   applicant's profile at `pending_review` (approval does NOT activate),
+//   never touches `activated_at`, and enqueues NO approval email in the
+//   outbox — only a rejection email is enqueued; the approval email is
+//   sent directly after commit (its plaintext token is never stored).
 // - The real rate limiter with the wrapper's EXACT keys + presets
 //   (fix 2): `admin-review:ip:<ip>` / `admin-review:user:<user>` at the
 //   60/hr sensitive preset (60 pass, 61st -> 429 RATE_LIMITED, per-user
@@ -33,10 +34,7 @@ import { revokeVerificationStatusTokens } from "../registration/verification-sta
 //   test runner): `Cannot find package '@/lib'` (reproduced 2026-11-28).
 //   Node has no tsconfig-paths support and there is no loader in the
 //   project. The impl-level behaviour is therefore pinned by source
-//   below, following the precedent in
-//   `./registration/student-images.functions.test.ts` (which pins the
-//   student-image wrapper the same way) and
-//   `./registration/document-recovery-guards.test.ts`.
+//   below.
 // - A live-DB run of `requireAdmin` / `decideApplicationImpl` /
 //   `claimApplicationImpl` / the image impls remains a staging check:
 //   no Postgres database is configured in this environment, and the impls
@@ -218,64 +216,88 @@ describe("admin review rate limits — real limiter, wrapper's exact keys + pres
   });
 });
 
-// ── (3) Status tokens are revoked by an admin decision ──────────────────────
+// ── (3) An approval mints an activation token and does NOT activate ────────
+// (2026-11-29 registration-workflow redesign: the status-token system is
+// deleted — `src/lib/registration/verification-status.server.ts` is gone —
+// and approval no longer activates the account. The profile stays
+// `pending_review` until the student completes the activation OTP; the
+// approval email is sent directly after commit, never via the outbox,
+// because the plaintext activation token is never stored.)
 
-describe("revokeVerificationStatusTokens — called by the decision path", () => {
-  it("marks every live token for the request consumed (exact UPDATE + params)", async () => {
-    const calls: { text: string; params: unknown[] }[] = [];
-    const fakeDb = {
-      query: async (text: string, params: unknown[] = []) => {
-        calls.push({ text, params });
-        return [];
-      },
-    };
-    await revokeVerificationStatusTokens("req-1", { db: fakeDb });
-    assert.equal(calls.length, 1);
-    assert.ok(
-      calls[0].text.includes("update verification_status_tokens set consumed_at = now()"),
-      "must consume tokens, not delete them",
-    );
-    assert.ok(
-      calls[0].text.includes("where verification_request_id = $1 and consumed_at is null"),
-      "must scope to the decided request and only live tokens",
-    );
-    assert.deepEqual(calls[0].params, ["req-1"]);
-  });
-
-  it("never throws: a missing token table cannot fail a committed decision", async () => {
-    const throwingDb = {
-      query: async () => {
-        throw new Error('relation "verification_status_tokens" does not exist');
-      },
-    };
-    const logged: unknown[][] = [];
-    const originalError = console.error;
-    console.error = (...args: unknown[]) => {
-      logged.push(args);
-    };
-    try {
-      await revokeVerificationStatusTokens("req-1", { db: throwingDb });
-    } finally {
-      console.error = originalError;
-    }
-    assert.ok(logged.length >= 1, "the failure is logged, not thrown");
-  });
-
-  it("decideApplicationImpl calls the revoker after a successful decision", () => {
+describe("decideApplicationImpl — approval mints an activation token, never activates", () => {
+  it("the decision statement inserts an activation-token hash on approve ONLY", () => {
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
-    const decidedThrow = block.indexOf("ALREADY_DECIDED: application was already decided");
-    const revokeCall = block.indexOf("await revokeVerificationStatusTokens(id);");
-    assert.ok(decidedThrow >= 0, "decision still reports ALREADY_DECIDED on a lost race");
-    assert.ok(revokeCall >= 0, "decision must call revokeVerificationStatusTokens");
     assert.ok(
-      revokeCall > decidedThrow,
-      "revocation runs only after the decision is known to have committed",
+      block.includes(
+        "insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)",
+      ),
+      "an approve must insert the token hash (the plaintext is handed to the direct email send only)",
     );
     assert.ok(
-      reviewServerSrc.includes(
-        'import { revokeVerificationStatusTokens } from "@/lib/registration/verification-status.server"',
+      block.includes("where $2 = 'approved' and $13 is not null"),
+      "the token row lands only when the decision commits as APPROVED",
+    );
+    assert.ok(
+      !reviewServerSrc.includes("verification_status_tokens"),
+      "no status-token table is referenced anywhere any more",
+    );
+    assert.ok(
+      !reviewServerSrc.includes("revokeVerificationStatusTokens"),
+      "the deleted status-token revoker must not be called",
+    );
+  });
+
+  it("an approval leaves the profile at pending_review; only a reject flips it", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    assert.ok(
+      block.includes(
+        "set status = case when $2 = 'rejected' then 'rejected' else status end",
       ),
-      "revoker is imported from the registration module (no import cycle: that module has no runtime path back to review.server)",
+      "approve must leave the profile status untouched; reject sets 'rejected'",
+    );
+    assert.ok(
+      block.includes(
+        "rejection_reason = case when $2 = 'approved' then null else $3 end",
+      ),
+      "approve clears any rejection reason; reject records it",
+    );
+  });
+
+  it("the decision statement never sets activated_at (activation is a later step)", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    assert.ok(
+      !block.includes("activated_at ="),
+      "activated_at must never be assigned by the decision — the account becomes active only when the student completes the activation OTP",
+    );
+  });
+
+  it("only a rejection email is enqueued in the outbox — never an approval email", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    const outboxAt = block.indexOf("insert into email_outbox");
+    assert.ok(outboxAt >= 0, "the outbox INSERT must exist for rejections");
+    const outboxCte = block.slice(outboxAt, block.indexOf("),", outboxAt));
+    assert.ok(
+      outboxCte.includes("where $7 is not null and $2 = 'rejected'"),
+      "the outbox INSERT selects from `decided` only for rejections — an approval enqueues nothing",
+    );
+    assert.ok(
+      !outboxCte.includes("'approved'"),
+      "no approval branch exists in the outbox CTE",
+    );
+    // The approval email is sent directly after commit, not enqueued:
+    // the decide path calls sendApprovalEmail (which records the outcome
+    // in activation_email_*) instead of building an outbox row.
+    assert.ok(
+      block.includes("await sendApprovalEmail({"),
+      "approval email is sent directly via sendApprovalEmail",
+    );
+  });
+
+  it("a lost race still reports ALREADY_DECIDED", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    assert.ok(
+      block.includes("ALREADY_DECIDED: application was already decided"),
+      "decision still reports ALREADY_DECIDED on a lost race",
     );
   });
 });
@@ -295,11 +317,14 @@ describe("decideApplicationImpl — reject revokes sessions", () => {
     );
   });
 
-  it("activated_at is NOT cleared on reject (owner decision pending — left as-is)", () => {
+  it("activated_at is never set by the decision (approval does NOT activate)", () => {
+    // The decision statement's profile flip only touches status /
+    // rejection_reason / updated_at. `activated_at` is set only when the
+    // student later completes the activation OTP — see section (3).
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(
-      block.includes("activated_at = case when $2 = 'approved' then now() else activated_at end"),
-      "reject must leave activated_at untouched",
+      !block.includes("activated_at ="),
+      "no assignment to activated_at may appear in the decision statement",
     );
   });
 });
