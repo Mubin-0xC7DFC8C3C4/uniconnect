@@ -335,7 +335,19 @@ export async function issueSignupOtp(
         `It expires in ${OTP_CODE_TTL_MINUTES} minutes. ` +
         `If you did not register, ignore this email.`,
     });
-  } catch {
+  } catch (err) {
+    // Log the underlying provider cause (HTTP status + sanitized
+    // provider error) so a failed send is diagnosable from the server
+    // logs — previously this catch swallowed the cause entirely, so a
+    // live Brevo rejection surfaced only as a bare EMAIL_SEND_FAILED.
+    // The adapter's error never contains the OTP code or credentials
+    // (see sanitizeProviderErrorDetail in ../email.server.ts), and the
+    // code itself is never logged here.
+    console.error(
+      `[registration] signup OTP send failed for user ${userId}: ${
+        err instanceof Error ? err.message : "unknown error"
+      }`,
+    );
     // The code was never delivered: invalidate the just-created row so a
     // live, never-delivered code cannot be guessed later, and report the
     // failure honestly as 503 EMAIL_SEND_FAILED instead of a raw 500.

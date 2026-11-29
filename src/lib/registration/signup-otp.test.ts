@@ -235,7 +235,7 @@ describe("issueSignupOtp", () => {
     assert.equal(sent.length, 21);
   });
 
-  it("failed send invalidates the just-created OTP row and throws 503 EMAIL_SEND_FAILED", async () => {
+  it("failed send invalidates the just-created OTP row, logs the underlying cause, and throws 503 EMAIL_SEND_FAILED", async () => {
     const dbQueries: { text: string; params: unknown[] }[] = [];
     const { run, queries: txQueries } = recordingTx();
     const fakeDb: DbPort = {
@@ -247,20 +247,36 @@ describe("issueSignupOtp", () => {
     };
     const failingEmail = {
       send: async () => {
-        throw new Error("SMTP connection refused");
+        throw new Error("Brevo email send failed (HTTP 401): unauthorized: Key not found");
       },
     };
-    await assert.rejects(
-      () =>
-        issueSignupOtp(
-          { userId: "user-1", email: "student@example.com" },
-          { email: failingEmail, db: fakeDb, tx: run, ip: "10.0.0.5" },
-        ),
-      (err: unknown) =>
-        err instanceof SignupOtpError &&
-        err.status === 503 &&
-        err.code === "EMAIL_SEND_FAILED",
-    );
+    const errorLines: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      errorLines.push(args.map(String).join(" "));
+    };
+    try {
+      await assert.rejects(
+        () =>
+          issueSignupOtp(
+            { userId: "user-1", email: "student@example.com" },
+            { email: failingEmail, db: fakeDb, tx: run, ip: "10.0.0.5" },
+          ),
+        (err: unknown) =>
+          err instanceof SignupOtpError &&
+          err.status === 503 &&
+          err.code === "EMAIL_SEND_FAILED",
+      );
+    } finally {
+      console.error = originalError;
+    }
+    // The underlying provider cause must reach the server logs, so a
+    // live Brevo rejection is diagnosable — previously it was swallowed.
+    assert.equal(errorLines.length, 1);
+    assert.match(errorLines[0], /signup OTP send failed for user user-1/);
+    assert.match(errorLines[0], /HTTP 401/);
+    assert.match(errorLines[0], /unauthorized/);
+    assert.doesNotMatch(errorLines[0], /\b\d{6}\b/, "the OTP code must never be logged");
     const insert = txQueries.find((q) => q.text.includes("insert into otp_codes"));
     assert.ok(insert, "otp row must have been created before the send");
     const createdId = insert?.params[0];

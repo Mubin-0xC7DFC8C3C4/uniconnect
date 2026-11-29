@@ -55,6 +55,45 @@ export function parseEmailFrom(raw: string): ParsedFrom {
   return { email: raw.trim() };
 }
 
+/**
+ * Extract a short, safe summary of a provider error response for the
+ * server logs. Only the provider's own `code`/`message` (or a short
+ * plain-text excerpt when the body is not JSON) is kept, capped in
+ * length, with any 6-digit run redacted — so an OTP code can never leak
+ * through a provider error that echoes the request. The API key and
+ * the request body are never in a provider error response and are
+ * never read here. Returns `undefined` when the body carries nothing
+ * usable, so the caller falls back to the bare HTTP status.
+ */
+function sanitizeProviderErrorDetail(bodyText: string): string | undefined {
+  const text = bodyText.slice(0, 1000);
+  let code: string | undefined;
+  let message: string | undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.code === "string") code = record.code;
+      if (typeof record.message === "string") message = record.message;
+    }
+  } catch {
+    // Not JSON — fall through to a plain-text excerpt.
+  }
+  let detail: string;
+  if (code || message) {
+    detail = [code, message].filter(Boolean).join(": ");
+  } else {
+    detail = text.replace(/[^\x20-\x7E]+/g, " ").trim();
+  }
+  if (!detail) return undefined;
+  detail = detail
+    .replace(/\b\d{6}\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  return detail || undefined;
+}
+
 async function postJson(
   url: string,
   headers: Record<string, string>,
@@ -82,7 +121,20 @@ async function postJson(
         parseRetryAfterSeconds(res.headers.get("retry-after")),
       );
     }
-    throw new Error(`${provider} email send failed (HTTP ${res.status})`);
+    // Capture the provider's own error code/message (sanitized) so a
+    // failed send is diagnosable from the server logs — previously the
+    // body was discarded here and the caller swallowed the error, so a
+    // live Brevo rejection surfaced only as a bare HTTP status, or not
+    // at all. The detail never contains the request body or credentials.
+    let detail: string | undefined;
+    try {
+      detail = sanitizeProviderErrorDetail(await res.text());
+    } catch {
+      detail = undefined;
+    }
+    throw new Error(
+      `${provider} email send failed (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+    );
   }
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   return data;

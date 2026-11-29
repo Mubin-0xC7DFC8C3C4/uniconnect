@@ -143,7 +143,7 @@ describe("provider adapters (fetch stubbed — no network)", () => {
     }
   });
 
-  it("a non-2xx provider response throws without leaking the body", async () => {
+  it("a non-2xx provider response throws with the sanitized provider error, never the request body or credentials", async () => {
     const originalFetch = globalThis.fetch;
     (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () =>
       new Response(JSON.stringify({ message: "bad key" }), {
@@ -152,7 +152,97 @@ describe("provider adapters (fetch stubbed — no network)", () => {
     try {
       await assert.rejects(
         new ResendEmailAdapter("re_bad", "noreply@example.com").send(MSG),
-        /HTTP 401/,
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          // The provider's own error message is carried for diagnosis.
+          assert.match(err.message, /HTTP 401/);
+          assert.match(err.message, /bad key/);
+          // The request body (which holds the OTP code) and the API key
+          // must never appear in the error.
+          assert.doesNotMatch(err.message, /123456/);
+          assert.doesNotMatch(err.message, /re_bad/);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("a Brevo-style 401 carries the provider error code and message", async () => {
+    const originalFetch = globalThis.fetch;
+    (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({ code: "unauthorized", message: "Key not found" }),
+        { status: 401 },
+      )) as typeof fetch;
+    try {
+      await assert.rejects(
+        new BrevoEmailAdapter("xkeysib-bad", "noreply@example.com").send(MSG),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /HTTP 401/);
+          assert.match(err.message, /unauthorized/);
+          assert.match(err.message, /Key not found/);
+          assert.doesNotMatch(err.message, /123456/);
+          assert.doesNotMatch(err.message, /xkeysib-bad/);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("a Brevo-style 400 carries the provider error code (e.g. unverified sender)", async () => {
+    const originalFetch = globalThis.fetch;
+    (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: "invalid_parameter",
+          message: "sender not verified",
+        }),
+        { status: 400 },
+      )) as typeof fetch;
+    try {
+      await assert.rejects(
+        new BrevoEmailAdapter("xkeysib-test", "noreply@example.com").send(MSG),
+        /HTTP 400.*invalid_parameter/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("a non-JSON error body falls back to a short plain-text excerpt", async () => {
+    const originalFetch = globalThis.fetch;
+    (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response("Service temporarily unavailable", {
+        status: 503,
+      })) as typeof fetch;
+    try {
+      await assert.rejects(
+        new BrevoEmailAdapter("xkeysib-test", "noreply@example.com").send(MSG),
+        /HTTP 503.*Service temporarily unavailable/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("an empty error body leaves just the bare HTTP status", async () => {
+    const originalFetch = globalThis.fetch;
+    (globalThis as unknown as { fetch: typeof fetch }).fetch = (async () =>
+      new Response("", { status: 502 })) as typeof fetch;
+    try {
+      await assert.rejects(
+        new BrevoEmailAdapter("xkeysib-test", "noreply@example.com").send(MSG),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /HTTP 502/);
+          assert.doesNotMatch(err.message, /: $/);
+          return true;
+        },
       );
     } finally {
       globalThis.fetch = originalFetch;
