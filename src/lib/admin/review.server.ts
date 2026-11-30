@@ -1003,7 +1003,7 @@ export async function decideApplicationImpl(
      ),
      activation_token as (
        insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)
-       select $13, id, user_id, now() + interval '7 days' from decided
+       select $13::text, id, user_id, now() + interval '7 days' from decided
        where $2 = 'approved' and $13 is not null
        returning token_hash
      ),
