@@ -323,11 +323,12 @@ export const auth = betterAuth({
   // `authClient.signUp.email` has no legitimate caller in this app.
   //
   // `requireEmailVerification: true` (registration-workflow redesign,
-  // 2026-11-29): Better Auth denies sign-in for any user whose
-  // `"emailVerified"` is false — pending review, rejected, or
-  // approved-but-not-yet-activated — and no session is created. Only an
-  // activated account (email verified by the activation OTP) can sign
-  // in. The bootstrap admin has `emailVerified = true`
+  // 2026-11-29; kept by the 2026-11-30 owner correction): Better Auth
+  // denies sign-in for any user whose `"emailVerified"` is false —
+  // pending review or rejected — and no session is created. Only an
+  // approved account (email verified by the approval decision itself,
+  // which also flips the profile to `active`) can sign in. The
+  // bootstrap admin has `emailVerified = true`
   // (`scripts/bootstrap-admin.mjs`), so the admin is unaffected.
   ...(emailAndPasswordEnabled
     ? {

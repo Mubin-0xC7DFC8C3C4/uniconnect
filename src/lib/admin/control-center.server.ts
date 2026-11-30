@@ -154,7 +154,7 @@ export interface OverviewResult {
   counts: OverviewCounts;
   recentActivity: ActivityEntry[];
   failedNotifications: FailedNotification[];
-  activationEmailFailures: number;
+  approvalEmailFailures: number;
   jobStatus: JobStatus;
   warnings: string[];
   policiesMissing: string[];
@@ -257,7 +257,7 @@ export async function getOverviewImpl(
     attempts: toNum(r.attempts),
     createdAt: toIso(r.created_at),
   }));
-  const activationEmailFailures = await count(
+  const approvalEmailFailures = await count(
     db,
     `select count(*)::int as count from verification_requests where activation_email_status = 'failed'`,
   );
@@ -327,9 +327,9 @@ export async function getOverviewImpl(
   if (jobStatus.outboxFailed > 0) {
     warnings.push(`${jobStatus.outboxFailed} notification(s) failed to send.`);
   }
-  if (activationEmailFailures > 0) {
+  if (approvalEmailFailures > 0) {
     warnings.push(
-      `${activationEmailFailures} approved application(s) have a failed activation email — resend from the Applications queue.`,
+      `${approvalEmailFailures} approved application(s) have a failed approval email — resend from the Applications queue.`,
     );
   }
   const failedRoutine = jobStatus.routineUploads.find((s) => s.status === "failed");
@@ -350,7 +350,7 @@ export async function getOverviewImpl(
     counts,
     recentActivity,
     failedNotifications,
-    activationEmailFailures,
+    approvalEmailFailures,
     jobStatus,
     warnings,
     policiesMissing,

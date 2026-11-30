@@ -19,17 +19,18 @@
 import type { RegisterFnResult } from "./registration.functions.ts";
 
 /**
- * ORDER (2026-11-29, registration-workflow redesign): the ID images are
- * validated BEFORE the account is created, and the account + images are
- * created atomically from the applicant's point of view — there is NO
- * OTP at registration (the OTP is issued only after an admin approves
- * the application and the student opens the activation link), NO Gemini
- * attempt (Gemini is permanently out of scope; content verification is
- * manual university review), and NO status token. A genuine
- * image-validation failure (wrong type, too large, empty, front == back)
- * therefore creates NO account. A storage failure after the account was
- * created is COMPENSATED by deleting the just-created user row (FK
- * cascades remove the profile, request and account), so the applicant
+ * ORDER (2026-11-29, registration-workflow redesign; student activation
+ * removed 2026-11-30): the ID images are validated BEFORE the account is
+ * created, and the account + images are created atomically from the
+ * applicant's point of view — there is NO OTP at registration (on admin
+ * approval the account becomes immediately login-eligible and the
+ * student signs in directly), NO Gemini attempt (Gemini is permanently
+ * out of scope; content verification is manual university review), and
+ * NO status token. A genuine image-validation failure (wrong type, too
+ * large, empty, front == back) therefore creates NO account. A storage
+ * failure after the account was created is COMPENSATED by deleting the
+ * just-created user row (FK cascades remove the profile, request and
+ * account), so the applicant
  * simply re-submits the form — no partial registration, no recovery
  * page, no way to be stranded with an account that has no photos.
  */
@@ -123,7 +124,7 @@ export async function processRegistrationSubmission(
   // the form instead of being stranded with an account that has no
   // photos. The storage error is returned honestly; the compensation
   // itself is best-effort and logged if it fails (a stranded account
-  // would then need an admin to remove it — it can never be activated
+  // would then need an admin to remove it — it can never be approved
   // without photos, and the duplicate guard would block re-registration,
   // so a failed compensation is logged loudly, never silently).
   try {

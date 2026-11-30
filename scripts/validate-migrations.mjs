@@ -37,6 +37,14 @@
  *    the outbox CHECKs accept the six new purposes, and
  *    fac_marks_sheets / fac_marks_submission_history accept the
  *    APPROVED / REOPENED states.
+ * 8. Direct login on approval (0019, 2026-11-30 owner correction):
+ *    re-applying 0019 after seeding an `approved` row and a legacy
+ *    `pending_email_verification` row (both with a `pending_review`
+ *    profile and `emailVerified = false`) normalises both requests to
+ *    `approved` and backfills both accounts to login-eligible
+ *    (profile `active` + `activated_at`, user `emailVerified = true`);
+ *    an already-active account is untouched (re-runnable); the 0013
+ *    legacy tables/columns and the `activation` OTP purpose still exist.
  *
  * Usage: `node scripts/validate-migrations.mjs` (or `npm run db:validate`).
  * Exit 0 = all checks passed; exit 1 = failure, with the failing check
@@ -450,6 +458,109 @@ async function main() {
                ('mh-2','ms-1','REOPENED','u-1',now())`,
     );
     check("fac_marks_submission_history accepts 'APPROVED' / 'REOPENED'", true);
+
+    // --- Direct login on approval (0019) backfill checks ---
+    // Seed an approved row AND a legacy pending_email_verification row,
+    // both with a pending_review profile + unverified email (the state
+    // an approval under the old workflow left behind), plus an
+    // already-active account (must be untouched by a re-run).
+    await pg.exec(
+      `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
+       values ('u-3', 'C', 'c@example.com', false, now(), now()),
+              ('u-4', 'D', 'd@example.com', false, now(), now()),
+              ('u-5', 'E', 'e@example.com', true, now(), now()),
+              ('u-6', 'F', 'f@example.com', false, now(), now());
+       insert into student_profiles (user_id, full_name, phone, personal_email, student_id, status)
+         values ('u-3', 'C', '01700000003', 'c@example.com', 'mu-103', 'pending_review'),
+                ('u-4', 'D', '01700000004', 'd@example.com', 'mu-104', 'pending_review'),
+                ('u-5', 'E', '01700000005', 'e@example.com', 'mu-105', 'active');
+       update student_profiles set activated_at = '2026-11-30 05:20:56+00' where user_id = 'u-5';
+       insert into verification_requests (id, user_id, status) values ('r-6', 'u-3', 'approved'),
+              ('r-7', 'u-4', 'pending_email_verification'),
+              ('r-8', 'u-5', 'approved')`,
+    );
+    // Re-apply 0019 itself (the file as shipped — this is the backfill
+    // under test, not a copy of its statements).
+    await pg.exec(await readFile(join(migrationsDir, "0019_direct_login_on_approval.sql"), "utf8"));
+    const backfilled = (
+      await pg.query(
+        `select vr.id, vr.status as request_status,
+                sp.status as profile_status, sp.activated_at,
+                u."emailVerified" as email_verified
+           from verification_requests vr
+           join student_profiles sp on sp.user_id = vr.user_id
+           join "user" u on u.id = vr.user_id
+          where vr.id in ('r-6', 'r-7')
+          order by vr.id`,
+      )
+    ).rows;
+    check(
+      "0019 normalises 'pending_email_verification' to 'approved'",
+      backfilled.length === 2 &&
+        backfilled.every((r) => r.request_status === "approved"),
+      backfilled.map((r) => `${r.id}=${r.request_status}`).join(", "),
+    );
+    check(
+      "0019 backfills approved students to profile 'active' + activated_at + emailVerified",
+      backfilled.every(
+        (r) =>
+          r.profile_status === "active" &&
+          r.activated_at !== null &&
+          r.email_verified === true,
+      ),
+      backfilled.map((r) => `${r.id}: ${r.profile_status}/${r.email_verified}`).join(", "),
+    );
+    const untouched = (
+      await pg.query(
+        `select sp.status as profile_status, sp.activated_at
+           from student_profiles sp where sp.user_id = 'u-5'`,
+      )
+    ).rows[0];
+    // PGLite returns timestamptz as a Date — compare via ISO, not String().
+    const untouchedActivatedAt =
+      untouched?.activated_at instanceof Date
+        ? untouched.activated_at.toISOString()
+        : String(untouched?.activated_at ?? "");
+    check(
+      "0019 leaves an already-active account untouched (re-runnable)",
+      untouched?.profile_status === "active" &&
+        untouchedActivatedAt === "2026-11-30T05:20:56.000Z",
+      untouchedActivatedAt,
+    );
+    // 0013 legacy artefacts are retained (no destructive drop).
+    const legacyTables = (
+      await pg.query(
+        `select table_name from information_schema.tables
+          where table_schema = 'public'
+            and table_name in ('activation_tokens', 'activation_sessions')`,
+      )
+    ).rows.map((r) => r.table_name);
+    check(
+      "0013 activation_tokens / activation_sessions tables still exist (retained legacy)",
+      legacyTables.length === 2,
+      legacyTables.join(", "),
+    );
+    const legacyCols = (
+      await pg.query(
+        `select column_name from information_schema.columns
+          where table_name = 'verification_requests'
+            and column_name in ('activation_email_status', 'activation_email_error', 'activation_email_sent_at')`,
+      )
+    ).rows.map((r) => r.column_name);
+    check(
+      "0013 activation_email_* columns still exist (retained legacy)",
+      legacyCols.length === 3,
+      legacyCols.join(", "),
+    );
+    await pg.exec(
+      `insert into verification_requests (id, user_id, status) values ('r-9', 'u-6', 'pending_email_verification')`,
+    );
+    check("verification_requests still accepts legacy 'pending_email_verification'", true);
+    await pg.exec(
+      `insert into otp_codes (id, user_id, identifier, channel, purpose, code_hash, code_salt, expires_at)
+       values ('o-2', 'u-3', 'c@example.com', 'email', 'activation', 'cc', 'dd', now() + interval '10 minutes')`,
+    );
+    check("otp_codes still accepts purpose 'activation' (faculty flow)", true);
   } finally {
     await pg.close();
   }

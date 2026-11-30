@@ -14,9 +14,9 @@ import { RegistrationError } from "./register.server.ts";
  * failure creates NO account, and a storage/upload failure after the
  * account was created is COMPENSATED by deleting the just-created user
  * row — there is no partial registration, no status token, and no OTP
- * at registration at all. The OTP is issued only after an admin
- * approves the application and the student opens the activation link.
- * The happy-path result is exactly
+ * at registration at all. On admin approval the account becomes
+ * immediately login-eligible (owner correction 2026-11-30) — no
+ * activation link or OTP. The happy-path result is exactly
  * `{ ok: true, userId, verificationRequestId, status: "pending_review" }`
  * — no `verification`, no `statusToken`, no `documents` keys.
  *

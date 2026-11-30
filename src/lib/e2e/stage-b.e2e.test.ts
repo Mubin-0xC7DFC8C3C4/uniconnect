@@ -10,7 +10,8 @@
  *
  * WHAT THIS FILE PROVES (gaps the module tests do not chain together):
  * - SB-01 student REJECTION state: a rejected application can never
- *   activate (even a leaked token is refused by `openActivationLink`),
+ *   become login-eligible (the student activation workflow is deleted
+ *   — no token can be minted at all — and the email stays unverified),
  *   cannot sign in, and the route gate refuses it; the identity stays
  *   reserved (re-registration is a 409).
  * - SB-02 faculty full chain: register -> admin approve -> activation
@@ -89,12 +90,6 @@ import {
   registerStudent,
   type DbPort,
 } from "../registration/register.server.ts";
-import {
-  ACTIVATION_LINK_INVALID,
-  ActivationError,
-  issueActivationToken,
-  openActivationLink,
-} from "../registration/activation.server.ts";
 import {
   __resetRateLimitsForTests as resetActivationOtpLimits,
   issueActivationOtp,
@@ -363,20 +358,15 @@ describe("SB-01 student rejection state (real handlers, SIMULATED decision effec
     const request = await db.query(`select status, decision_reason from verification_requests where id = $1`, [reg.verificationRequestId]);
     assert.equal(request[0]?.status, "rejected");
     assert.equal(request[0]?.decision_reason, "ID photo unreadable");
-    // No activation token was minted for this request.
-    const tokens = await db.query(`select token_hash from activation_tokens where verification_request_id = $1`, [reg.verificationRequestId]);
-    assert.equal(tokens.length, 0);
-    // Even if a token leaked (minted out of band), the open refuses it:
-    // the request must be `approved` for a fresh open.
-    const leaked = await issueActivationToken(reg.verificationRequestId, reg.userId, { tx });
-    await assert.rejects(
-      () => openActivationLink(leaked, { db, tx }),
-      (err: unknown) => {
-        assert.ok(err instanceof ActivationError);
-        assert.equal((err as { code?: string }).code, ACTIVATION_LINK_INVALID);
-        return true;
-      },
-    );
+    // No activation token was minted for this request — and none can
+    // be: the student activation workflow is deleted (owner correction
+    // 2026-11-30), so there is no token, session, or OTP row at all.
+    const activationTokens = await db.query(`select token_hash from activation_tokens where verification_request_id = $1`, [reg.verificationRequestId]);
+    assert.equal(activationTokens.length, 0);
+    const activationSessions = await db.query(`select session_token_hash from activation_sessions where verification_request_id = $1`, [reg.verificationRequestId]);
+    assert.equal(activationSessions.length, 0);
+    const activationOtps = await db.query(`select id from otp_codes where user_id = $1 and purpose = 'activation'`, [reg.userId]);
+    assert.equal(activationOtps.length, 0);
     // Sign-in is denied: the email was never verified.
     const denied = await attemptSignIn(auth, input.personalEmail, input.password);
     assert.equal(denied.ok, false, "rejected student sign-in must be denied");

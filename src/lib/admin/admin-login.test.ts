@@ -106,7 +106,7 @@ describe("backend authorization — every admin server function enforces the ADM
     "claimApplicationImpl",
     "getAuditLogImpl",
     "drainEmailOutboxImpl",
-    "resendActivationLinkImpl",
+    "resendApprovalEmailImpl",
   ];
 
   it("all 10 review.server.ts admin impls call requireAdmin(userId) in their own body", () => {
@@ -138,7 +138,7 @@ describe("backend authorization — every admin server function enforces the ADM
     const fns = read("src/lib/admin/review.functions.ts");
     assert.ok(fns.includes("authMiddleware"));
     // Each of the 11 wrapped functions (9 review + suspend +
-    // resendActivationLink) declares a .middleware(...) line, and every
+    // resendApprovalEmail) declares a .middleware(...) line, and every
     // one of them includes authMiddleware (decideApplication
     // additionally runs waitUntilMiddleware first).
     const middlewareLines = fns.split("\n").filter((l) => l.includes(".middleware(["));

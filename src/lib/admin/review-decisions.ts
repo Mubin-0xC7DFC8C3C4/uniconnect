@@ -11,21 +11,27 @@
  *   - `approved`, `rejected`, `auto_verified`, `verification_failed` and
  *     `active` are terminal and immutable — a second decision is refused,
  *     never applied. `pending_email_verification` is NOT terminal and NOT
- *     decidable: the application is approved and awaiting the student's
- *     activation OTP; it can only become `active` (by the OTP) — never
- *     re-decided;
+ *     decidable: it is a LEGACY status for applications approved under
+ *     the removed 2026-11-29 activation workflow (migration 0019
+ *     normalises such rows to `approved`); no new transition into it
+ *     exists, and it can never be re-decided;
  *   - REJECTED always requires a human-written reason, and rejection is
  *     terminal with NO self-service reapplication (owner decision D1);
  *   - an admin role comes from the `admin_roles` table, never from a client
  *     flag or store (see `isAdminRole` — it only classifies a role string
  *     the server has already read from the DB).
  *
- * Lifecycle (registration-workflow redesign, 2026-11-29):
- *   pending_review -> approved -> pending_email_verification -> active
+ * Lifecycle (owner correction 2026-11-30 — supersedes the 2026-11-29
+ * activation-link redesign):
+ *   pending_review -> approved (account immediately login-eligible:
+ *   profile `active` + `activated_at`, `"user"."emailVerified" = true`,
+ *   all set by the decision transaction itself) -> student logs in
+ *   directly with the email + password from registration.
  *   pending_review -> rejected (terminal)
- * Approval does NOT activate the account — it issues an activation link
- * by email; the student opens it, enters the OTP, and only then does the
- * account become `active`.
+ * There is no activation link, no activation OTP, and no second step
+ * after approval. The `pending_email_verification` and `active`
+ * request statuses are retained in the type only for rows decided
+ * under the old workflow — nothing transitions into them any more.
  */
 
 export type ReviewStatus =

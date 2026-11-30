@@ -36,8 +36,9 @@ function outboxRow(overrides: Partial<OutboxRow> = {}): OutboxRow {
     id: "outbox-1",
     recipient: "student@example.com",
     // Only the REJECTION email goes through the outbox now (2026-11-29
-    // redesign): the approval email is sent directly because it carries
-    // the plaintext activation token, which must never be persisted.
+    // redesign): the approval email is sent directly (it is a plain
+    // approval email — no token, no code — and must never be persisted
+    // in the outbox).
     subject: "Your UniConnect registration decision",
     purpose: "rejection",
     template: "rejection",

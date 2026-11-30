@@ -17,12 +17,15 @@ import {
 // - `isValidAdminScope` (fix 1): the pure rule `requireAdmin` enforces —
 //   moderator + NULL/blank university -> invalid; moderator + university
 //   -> valid; platform_admin (unscoped by design) -> always valid.
-// - `decideApplicationImpl` (section 3, source pins): an APPROVE inserts
-//   an activation-token hash (and only an approve does), leaves the
-//   applicant's profile at `pending_review` (approval does NOT activate),
-//   never touches `activated_at`, and enqueues NO approval email in the
-//   outbox — only a rejection email is enqueued; the approval email is
-//   sent directly after commit (its plaintext token is never stored).
+// - `decideApplicationImpl` (section 3, source pins): an APPROVE
+//   activates the account IMMEDIATELY in the same decision statement
+//   (request `approved`, profile `active` + `activated_at`,
+//   `"user"."emailVerified" = true` — owner correction 2026-11-30, no
+//   activation token is minted, no $13 parameter exists any more), a
+//   reject flips the profile to `rejected` and revokes sessions, and
+//   only a rejection email is enqueued in the outbox — the plain
+//   approval email (approved + you can now log in, no token/link/code)
+//   is sent directly after commit.
 // - The real rate limiter with the wrapper's EXACT keys + presets
 //   (fix 2): `admin-review:ip:<ip>` / `admin-review:user:<user>` at the
 //   60/hr sensitive preset (60 pass, 61st -> 429 RATE_LIMITED, per-user
@@ -216,26 +219,40 @@ describe("admin review rate limits — real limiter, wrapper's exact keys + pres
   });
 });
 
-// ── (3) An approval mints an activation token and does NOT activate ────────
-// (2026-11-29 registration-workflow redesign: the status-token system is
-// deleted — `src/lib/registration/verification-status.server.ts` is gone —
-// and approval no longer activates the account. The profile stays
-// `pending_review` until the student completes the activation OTP; the
+// ── (3) An approval activates the account immediately (direct login) ─────
+// (Owner correction 2026-11-30 — supersedes the 2026-11-29
+// activation-link workflow: approval no longer mints a token or waits
+// for an OTP. The decision statement itself flips the profile to
+// `active` with `activated_at`, verifies the email, and the plain
 // approval email is sent directly after commit, never via the outbox,
-// because the plaintext activation token is never stored.)
+// because there is no token to carry.)
 
-describe("decideApplicationImpl — approval mints an activation token, never activates", () => {
-  it("the decision statement inserts an activation-token hash on approve ONLY", () => {
+describe("decideApplicationImpl — approval activates immediately, no token", () => {
+  it("the decision statement mints NO activation token and has no $13 parameter", () => {
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(
-      block.includes(
-        "insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)",
-      ),
-      "an approve must insert the token hash (the plaintext is handed to the direct email send only)",
+      !block.includes("insert into activation_tokens"),
+      "no activation-token row may be inserted any more — the student activation workflow is deleted",
     );
     assert.ok(
-      block.includes("where $2 = 'approved' and $13 is not null"),
-      "the token row lands only when the decision commits as APPROVED",
+      !block.includes("$13"),
+      "the $13 parameter (the old token-hash site) must be gone",
+    );
+    assert.ok(
+      !reviewServerSrc.includes("generateActivationToken"),
+      "no activation token may be generated in the review module",
+    );
+    assert.ok(
+      !reviewServerSrc.includes("issueActivationToken"),
+      "no activation token may be issued from the review module",
+    );
+    assert.ok(
+      !reviewServerSrc.includes("revokeActivationLinkAndSession"),
+      "no activation link may be revoked — there is no link any more",
+    );
+    assert.ok(
+      !reviewServerSrc.includes("hasLiveActivationLink"),
+      "no live-link check may remain in the review module",
     );
     assert.ok(
       !reviewServerSrc.includes("verification_status_tokens"),
@@ -247,13 +264,19 @@ describe("decideApplicationImpl — approval mints an activation token, never ac
     );
   });
 
-  it("an approval leaves the profile at pending_review; only a reject flips it", () => {
+  it("an approval flips the profile to active (guarded) and sets activated_at", () => {
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(
       block.includes(
-        "set status = case when $2 = 'rejected' then 'rejected' else status end",
+        "when $2 = 'approved' and status = 'pending_review' then 'active'",
       ),
-      "approve must leave the profile status untouched; reject sets 'rejected'",
+      "approve must flip a pending_review profile to active",
+    );
+    assert.ok(
+      block.includes(
+        "activated_at = case when $2 = 'approved' and status = 'pending_review' then now() else activated_at end",
+      ),
+      "approve must set activated_at (guarded on pending_review)",
     );
     assert.ok(
       block.includes(
@@ -261,13 +284,25 @@ describe("decideApplicationImpl — approval mints an activation token, never ac
       ),
       "approve clears any rejection reason; reject records it",
     );
+    assert.ok(
+      block.includes("set status = case when $2 = 'rejected' then 'rejected'"),
+      "reject must still flip the profile to rejected",
+    );
   });
 
-  it("the decision statement never sets activated_at (activation is a later step)", () => {
+  it("an approval verifies the email in the same statement", () => {
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(
-      !block.includes("activated_at ="),
-      "activated_at must never be assigned by the decision — the account becomes active only when the student completes the activation OTP",
+      block.includes('update "user"'),
+      "the decision must update the user row on approve",
+    );
+    assert.ok(
+      block.includes('set "emailVerified" = true'),
+      "approve must set emailVerified = true",
+    );
+    assert.ok(
+      block.includes("where id = (select user_id from decided) and $2 = 'approved'"),
+      "the email verification must be scoped to the decided user AND to approve decisions only",
     );
   });
 
@@ -293,11 +328,86 @@ describe("decideApplicationImpl — approval mints an activation token, never ac
     );
   });
 
+  it("the approval email carries no token, link, or code", () => {
+    // The builder is the single place the approval text is composed;
+    // pin its shape so no token/link can creep back in.
+    const start = reviewServerSrc.indexOf("function buildApprovalEmailMessage");
+    assert.ok(start >= 0, "buildApprovalEmailMessage must exist");
+    const end = reviewServerSrc.indexOf("\n}\n", start);
+    const builder = reviewServerSrc.slice(start, end);
+    assert.ok(
+      builder.includes("You can now log in to UniConnect"),
+      "the approval email must say the student can now log in",
+    );
+    assert.ok(
+      builder.includes("with the email and password you registered with"),
+      "the approval email must name the existing credentials",
+    );
+    assert.ok(
+      !builder.includes("token"),
+      "the approval email must not mention a token",
+    );
+    assert.ok(
+      !builder.includes("activate"),
+      "the approval email must not mention activation",
+    );
+    assert.ok(
+      !builder.includes("/activate?"),
+      "the approval email must not contain an activation link",
+    );
+    assert.ok(
+      !builder.includes("verification code"),
+      "the approval email must not mention a verification code",
+    );
+    // The sender never takes a token: the call sites pass no
+    // activationToken, and the function signature has no such param.
+    assert.ok(
+      !reviewServerSrc.includes("activationToken"),
+      "no activationToken may be passed or referenced in the review module",
+    );
+  });
+
   it("a lost race still reports ALREADY_DECIDED", () => {
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(
       block.includes("ALREADY_DECIDED: application was already decided"),
       "decision still reports ALREADY_DECIDED on a lost race",
+    );
+  });
+});
+
+// ── (3b) Resend sends the same plain approval email, only for approved ───
+
+describe("resendApprovalEmailImpl — plain resend, approved only, no token", () => {
+  it("only an approved application may be resent", () => {
+    const block = functionBlock(reviewServerSrc, "resendApprovalEmailImpl");
+    assert.ok(
+      block.includes('if (status !== "approved")'),
+      "resend must refuse any non-approved status",
+    );
+    assert.ok(
+      block.includes("ALREADY_ACTIVE: this account is already active"),
+      "an already-active account must be told it can log in directly",
+    );
+  });
+
+  it("the resend mints no token and sends the plain approval email", () => {
+    const block = functionBlock(reviewServerSrc, "resendApprovalEmailImpl");
+    assert.ok(
+      !block.includes("issueActivationToken"),
+      "resend must not mint a token",
+    );
+    assert.ok(
+      !block.includes("revokeActivationLinkAndSession"),
+      "resend must not revoke a link",
+    );
+    assert.ok(
+      block.includes("await sendApprovalEmail({"),
+      "resend must send via sendApprovalEmail",
+    );
+    assert.ok(
+      block.includes('"approval_email.resent"'),
+      "resend must audit as approval_email.resent",
     );
   });
 });
@@ -317,14 +427,16 @@ describe("decideApplicationImpl — reject revokes sessions", () => {
     );
   });
 
-  it("activated_at is never set by the decision (approval does NOT activate)", () => {
-    // The decision statement's profile flip only touches status /
-    // rejection_reason / updated_at. `activated_at` is set only when the
-    // student later completes the activation OTP — see section (3).
+  it("approval sets activated_at (guarded) — reject never does", () => {
+    // The decision statement's profile flip sets `activated_at` ONLY
+    // on approve (guarded on the profile still being
+    // `pending_review`); a reject leaves it untouched.
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(
-      !block.includes("activated_at ="),
-      "no assignment to activated_at may appear in the decision statement",
+      block.includes(
+        "activated_at = case when $2 = 'approved' and status = 'pending_review' then now() else activated_at end",
+      ),
+      "activated_at may be assigned only on approve, guarded on pending_review",
     );
   });
 });

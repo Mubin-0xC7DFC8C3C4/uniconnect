@@ -19,7 +19,7 @@ import {
   getIdImage,
   getIdImageBytes as getIdImageBytesFn,
   getReviewQueue,
-  resendActivationLink as resendActivationLinkFn,
+  resendApprovalEmail as resendApprovalEmailFn,
   type AdminAccess,
   type ApplicationDetail,
   type AuditLogEntry,
@@ -28,7 +28,7 @@ import {
   type GetReviewQueueInput,
   type IdImageBytesResult,
   type IdImageResult,
-  type ResendActivationLinkResult,
+  type ResendApprovalEmailResult,
   type ReviewQueueResult,
   type ReviewStatus,
 } from "@/lib/admin/review.functions";
@@ -43,7 +43,7 @@ export type {
   GetReviewQueueInput,
   IdImageBytesResult,
   IdImageResult,
-  ResendActivationLinkResult,
+  ResendApprovalEmailResult,
   ReviewQueueResult,
   ReviewStatus,
 };
@@ -101,14 +101,15 @@ export async function decideApplication(
 }
 
 /**
- * Resend the activation link email for an approved application
- * (admin-only, rate-limited server-side). Returns whether the email
- * was actually delivered by the provider.
+ * Resend the approval email for an approved application (admin-only,
+ * rate-limited server-side). Returns whether the email was actually
+ * delivered by the provider. The email is plain — approved + you can
+ * now log in — with no token, link, or code.
  */
-export async function resendActivationLink(
+export async function resendApprovalEmail(
   id: string,
-): Promise<ResendActivationLinkResult> {
-  return resendActivationLinkFn({ data: { id } });
+): Promise<ResendApprovalEmailResult> {
+  return resendApprovalEmailFn({ data: { id } });
 }
 
 export async function claimApplication(

@@ -36,17 +36,18 @@ import { Field, TextInput } from "@/components/ui/field";
  * After sign-in the destination depends on the account's standing:
  * active -> /dashboard; admin -> /admin (an admin is never sent to a
  * student dashboard); signed in but no student profile -> /register.
- * A pending / rejected / approved-but-unverified student can never reach
- * sign-in success at all: Better Auth denies sign-in for any user whose
- * email is not verified (`requireEmailVerification: true`, 2026-11-29
- * redesign) and no session is created, so the sign-in error is mapped to
- * the generic denial below (never the specific state — a status oracle,
- * SEC-29). The ONLY way to arrive here already signed in but non-active
- * is a stale session (created before the account left `active`, or a
- * session that survived a rejection); the mount effect signs that
- * session out and shows the SPECIFIC denial (the visitor is
- * authenticated, so the specific status may be shown — it comes from
- * `getSessionGate`, which also returns the latest request status).
+ * A pending / rejected student can never reach sign-in success at all:
+ * Better Auth denies sign-in for any user whose email is not verified
+ * (`requireEmailVerification: true`, 2026-11-29 redesign, kept by the
+ * 2026-11-30 owner correction — approval itself verifies the email) and
+ * no session is created, so the sign-in error is mapped to the generic
+ * denial below (never the specific state — a status oracle, SEC-29).
+ * The ONLY way to arrive here already signed in but non-active is a
+ * stale session (created before the account left `active`, or a session
+ * that survived a rejection); the mount effect signs that session out
+ * and shows the SPECIFIC denial (the visitor is authenticated, so the
+ * specific status may be shown — it comes from `getSessionGate`, which
+ * also returns the latest request status).
  */
 /**
  * Specific denial for an AUTHENTICATED (stale-session) user, from the
@@ -65,8 +66,12 @@ function denialMessageForGate(gate: {
   if (request === "rejected" || profile === "rejected") {
     return "Your application was not approved. Contact the university administration.";
   }
-  if (request === "pending_email_verification" || request === "approved") {
-    return "Your application was approved. Use the activation link in your approval email to verify your email first.";
+  if (request === "approved" || request === "pending_email_verification") {
+    // `pending_email_verification` is a legacy status (rows approved
+    // under the removed activation workflow; migration 0019 normalises
+    // them to `approved`). Either way the account is approved and the
+    // student can now log in with their email and password.
+    return "Your application was approved. You can now log in with your email and password.";
   }
   if (request === "pending_review" || profile === "pending_review") {
     return "Your application is still awaiting admin review. You will receive an email once it has been reviewed.";
@@ -74,12 +79,12 @@ function denialMessageForGate(gate: {
   if (profile === "suspended") {
     return "Your account is suspended. Contact the university administration.";
   }
-  return "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, use the activation link in your approval email to verify your email first.";
+  return "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, you can now log in with your email and password.";
 }
 
 /** Generic denial for a FAILED sign-in — never reveals the specific state (SEC-29). */
 const NOT_ACTIVE_MESSAGE =
-  "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, use the activation link in your approval email to verify your email first.";
+  "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, you can now log in with your email and password.";
 
 export function LoginPage() {
   const hydrated = useAppStore((state) => state.hydrated);
@@ -177,10 +182,10 @@ export function LoginPage() {
       if (error) {
         const message = error.message ?? "Sign-in failed.";
         // Better Auth denies sign-in for an unverified email
-        // (`requireEmailVerification: true`): the account is pending,
-        // rejected, or approved-but-not-yet-activated. The specific state
-        // is NEVER revealed for a failed sign-in (a status oracle —
-        // SEC-29), so every unverified case gets the one generic denial.
+        // (`requireEmailVerification: true`): the account is pending
+        // or rejected. The specific state is NEVER revealed for a
+        // failed sign-in (a status oracle — SEC-29), so every
+        // unverified case gets the one generic denial.
         // A wrong password stays "Incorrect email or password." (The old
         // regex turned Better Auth's "Invalid email or password" into
         // the misleading "Email sign-in is not available yet" — fixed
@@ -199,9 +204,9 @@ export function LoginPage() {
       }
       // Backend confirmed the session. Check the account's standing
       // server-side before choosing the destination — only an active
-      // student may land on the dashboard (a pending / rejected /
-      // approved-but-unverified student can never reach sign-in success
-      // at all, so any non-active gate here is a stale session).
+      // student may land on the dashboard (a pending / rejected student
+      // can never reach sign-in success at all, so any non-active gate
+      // here is a stale session).
       let destination: "/dashboard" | "/register" | "/admin" = "/dashboard";
       try {
         const gate = await getSessionGate();

@@ -12,9 +12,9 @@ import {
 /**
  * System monitoring (Phase 2 Stage B): a searchable, timestamped
  * activity log drawn from the real `audit_logs` table (student/faculty
- * activity, registration/activation/login events, routine/result
+ * activity, registration/login events, routine/result
  * uploads, academic changes, approval history). External integration
- * failures surface here as failed outbox rows and failed activation
+ * failures surface here as failed outbox rows and failed approval
  * emails — never as invented log lines.
  *
  * Job / notification status (outbox, routine/result uploads, failed

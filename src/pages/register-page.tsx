@@ -16,8 +16,9 @@ import { FileUpload } from "@/components/ui/file-upload";
  * `@/lib/registration-api`. On success the student is sent to
  * `/registration-submitted` — the application is `pending_review` and
  * awaits manual admin review. There is NO OTP at registration and no
- * status token: the OTP is issued only after an admin approves and the
- * student opens the activation link (see `./activate-page.tsx`).
+ * status token: on approval the account becomes immediately
+ * login-eligible (owner correction 2026-11-30) and the student signs
+ * in directly with the email and password from registration.
  *
  * No account is created locally and no success is claimed before the
  * backend confirms it — a failed submit stays on this page with the
@@ -161,7 +162,7 @@ export function RegisterPage() {
           <p className="type-label text-muted">Sign up</p>
           <h1 className="mt-2 type-2xl font-semibold text-fg">Create your student account</h1>
           <p className="mt-2 type-sm text-muted">
-            Enter your details and upload both sides of your student ID card. We verify your student ID card before activating your account. Your images are only used for verification.
+            Enter your details and upload both sides of your student ID card. We verify your student ID card before approving your account. Your images are only used for verification.
           </p>
 
           <form onSubmit={onSubmit} noValidate className="mt-6 flex flex-col gap-4">
