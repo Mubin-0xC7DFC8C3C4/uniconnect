@@ -6,19 +6,20 @@ import { EmptyState } from "@/components/empty-state";
 import { formatDateLabel } from "@/lib/format";
 import {
   fetchAdminActivity,
-  fetchAdminOverview,
   type ActivityEntry,
-  type OverviewResult,
 } from "@/lib/admin/control-center";
 
 /**
  * System monitoring (Phase 2 Stage B): a searchable, timestamped
  * activity log drawn from the real `audit_logs` table (student/faculty
  * activity, registration/activation/login events, routine/result
- * uploads, academic changes, approval history) plus live background
- * job status and notification failures from the overview endpoint.
- * External integration failures surface here as failed outbox rows
- * and failed activation emails — never as invented log lines.
+ * uploads, academic changes, approval history). External integration
+ * failures surface here as failed outbox rows and failed activation
+ * emails — never as invented log lines.
+ *
+ * Job / notification status (outbox, routine/result uploads, failed
+ * notifications) lives on the Overview tab only — it was duplicated
+ * here and made this log harder to scan.
  */
 export function AdminActivity() {
   const [query, setQuery] = useState("");
@@ -29,7 +30,6 @@ export function AdminActivity() {
   const [pageSize, setPageSize] = useState(30);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [overview, setOverview] = useState<OverviewResult | null>(null);
 
   const load = useCallback(async (p: number, q: string, a: string) => {
     setLoading(true);
@@ -51,12 +51,6 @@ export function AdminActivity() {
     return () => clearTimeout(timer);
   }, [page, query, action, load]);
 
-  useEffect(() => {
-    fetchAdminOverview()
-      .then(setOverview)
-      .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "Failed to load job status."));
-  }, []);
-
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   return (
@@ -64,56 +58,11 @@ export function AdminActivity() {
       <div>
         <h2 className="type-xl font-semibold text-fg">System Monitoring</h2>
         <p className="type-sm text-muted">
-          Searchable, timestamped activity from the audit log, plus
-          background processing and notification-delivery status. Every
-          row below is a real recorded event.
+          Searchable, timestamped activity from the audit log. Every
+          row below is a real recorded event. Background-job and
+          notification-delivery status is on the Overview tab.
         </p>
       </div>
-
-      {overview ? (
-        <dl className="grid grid-cols-2 gap-px border border-line bg-line sm:grid-cols-4">
-          <div className="bg-bg p-4">
-            <dt className="type-label">Outbox queued</dt>
-            <dd className="mt-2 type-2xl font-semibold tabular-nums text-fg">{overview.jobStatus.outboxQueued}</dd>
-          </div>
-          <div className="bg-bg p-4">
-            <dt className="type-label">Outbox sending</dt>
-            <dd className="mt-2 type-2xl font-semibold tabular-nums text-fg">{overview.jobStatus.outboxSending}</dd>
-          </div>
-          <div className="bg-bg p-4">
-            <dt className="type-label">Outbox failed</dt>
-            <dd className={`mt-2 type-2xl font-semibold tabular-nums ${overview.jobStatus.outboxFailed > 0 ? "text-danger" : "text-fg"}`}>{overview.jobStatus.outboxFailed}</dd>
-          </div>
-          <div className="bg-bg p-4">
-            <dt className="type-label">Failed activation emails</dt>
-            <dd className={`mt-2 type-2xl font-semibold tabular-nums ${overview.activationEmailFailures > 0 ? "text-danger" : "text-fg"}`}>{overview.activationEmailFailures}</dd>
-          </div>
-          <div className="bg-bg p-4">
-            <dt className="type-label">Routine uploads</dt>
-            <dd className="mt-2 type-sm font-medium text-fg">
-              {overview.jobStatus.routineUploads.length === 0
-                ? "none yet"
-                : overview.jobStatus.routineUploads.map((s) => `${s.status}: ${s.count}`).join(" · ")}
-            </dd>
-          </div>
-          <div className="bg-bg p-4">
-            <dt className="type-label">Result uploads</dt>
-            <dd className="mt-2 type-sm font-medium text-fg">
-              {overview.jobStatus.resultUploads.length === 0
-                ? "none yet"
-                : overview.jobStatus.resultUploads.map((s) => `${s.status}: ${s.count}`).join(" · ")}
-            </dd>
-          </div>
-          <div className="bg-bg p-4 sm:col-span-2">
-            <dt className="type-label">Failed notifications</dt>
-            <dd className="mt-2 type-sm text-fg">
-              {overview.failedNotifications.length === 0
-                ? "No failed notifications."
-                : overview.failedNotifications.map((n) => `${n.subject} → ${n.recipient}`).join("; ")}
-            </dd>
-          </div>
-        </dl>
-      ) : null}
 
       <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface p-4 sm:flex-row sm:items-center">
         <div className="relative flex-1">

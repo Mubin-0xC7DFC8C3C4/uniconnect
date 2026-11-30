@@ -116,6 +116,7 @@ export function AdminAcademic() {
   const [form, setForm] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [policies, setPolicies] = useState<{ key: string; value: unknown }[]>([]);
   const [policiesMissing, setPoliciesMissing] = useState<string[]>([]);
@@ -163,6 +164,26 @@ export function AdminAcademic() {
   function openCreate() {
     setEditing({});
     setForm({});
+  }
+
+  // Record IDs are the foreign keys the create/edit forms ask for
+  // (Department ID, Program ID, Batch ID, …). They were never shown
+  // anywhere, so a linked record could not be created from this UI.
+  // Copying the ID here makes those fields usable.
+  async function copyId(id: string) {
+    try {
+      await navigator.clipboard.writeText(id);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = id;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopiedId(id);
+    toast.success("Record ID copied — paste it into the linked record's ID field.");
+    window.setTimeout(() => setCopiedId((c) => (c === id ? null : c)), 2000);
   }
 
   function openEdit(item: Record<string, unknown>) {
@@ -335,7 +356,17 @@ export function AdminAcademic() {
                         .join(" · ");
                       return (
                         <tr key={id} className="transition-ui hover:bg-sunken/40">
-                          <td className="px-4 py-3.5 font-medium text-fg">{title}</td>
+                          <td className="px-4 py-3.5 font-medium text-fg">
+                            {title}
+                            <button
+                              type="button"
+                              title={id}
+                              onClick={() => void copyId(id)}
+                              className="mt-0.5 block font-mono text-[11px] font-normal text-muted hover:text-fg"
+                            >
+                              {copiedId === id ? "Copied ✓" : `ID ${id.slice(0, 8)}… · copy`}
+                            </button>
+                          </td>
                           <td className="px-4 py-3.5 type-xs text-muted">{details || "—"}</td>
                           <td className="px-4 py-3.5 text-right whitespace-nowrap">
                             <Button variant="secondary" className="h-8 px-3 text-xs mr-2" onClick={() => openEdit(item)}>Edit</Button>

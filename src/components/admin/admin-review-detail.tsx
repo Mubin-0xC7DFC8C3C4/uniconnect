@@ -139,6 +139,7 @@ function IdImage({
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [fallbackUsed, setFallbackUsed] = useState(false);
 
   useEffect(() => {
     // Load on demand only, through the authorized image endpoint — an
@@ -153,6 +154,7 @@ function IdImage({
     setLoading(true);
     setError(null);
     setSrc(null);
+    setFallbackUsed(false);
     fetchIdImage(applicationId, side)
       .then(async (result) => {
         if (cancelled) return;
@@ -177,6 +179,26 @@ function IdImage({
     };
   }, [applicationId, side, hasDocument]);
 
+  // If the signed-URL image fails to load or decode (e.g. the signed
+  // URL itself is unusable), fall back to the authorized bytes endpoint
+  // and render as a data URL. Only once — a second failure shows an
+  // error instead of looping.
+  async function handleImgError() {
+    if (fallbackUsed) {
+      setError("ID image could not be displayed.");
+      setSrc(null);
+      return;
+    }
+    setFallbackUsed(true);
+    try {
+      const bytes = await fetchIdImageBytes(applicationId, side);
+      setSrc(`data:${bytes.contentType};base64,${bytes.base64}`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to load ID image.");
+      setSrc(null);
+    }
+  }
+
   return (
     <div>
       <p className="type-xs font-medium text-muted uppercase tracking-wider mb-2">
@@ -192,7 +214,7 @@ function IdImage({
         ) : error ? (
           <p className="px-4 py-8 text-center type-sm text-danger">{error}</p>
         ) : src ? (
-          <img src={src} alt={`ID card ${side}`} className="w-full object-contain" />
+          <img src={src} alt={`ID card ${side}`} className="w-full object-contain" onError={handleImgError} />
         ) : null}
       </div>
     </div>
