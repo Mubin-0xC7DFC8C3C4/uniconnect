@@ -1,9 +1,15 @@
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { notifications, type NotificationKind } from "@/data/demo";
 import { formatDateLabel } from "@/lib/format";
 import { cn } from "@/lib/cn";
 import { useAppStore, type NotifPrefs } from "@/lib/store";
+import {
+  fetchMyNotifications,
+  markAllMyNotificationsRead,
+  markMyNotificationRead,
+  type NotificationRow,
+} from "@/lib/notifications-client";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { PrefsFields } from "@/components/prefs-fields";
@@ -26,6 +32,53 @@ export function NotificationsPage() {
   const markNotificationsRead = useAppStore((state) => state.markNotificationsRead);
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all");
   const [showPrefs, setShowPrefs] = useState(false);
+
+  // Server-side inbox (Notification Gap Fix, migration 0018): real
+  // routine / result / marks notifications for the signed-in user.
+  // Loaded best-effort — the sample list below is untouched and the
+  // page still renders if the inbox cannot be reached.
+  const [serverNotes, setServerNotes] = useState<NotificationRow[] | null>(null);
+  const [serverUnread, setServerUnread] = useState(0);
+  const [serverError, setServerError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetchMyNotifications()
+      .then((res) => {
+        if (cancelled) return;
+        setServerNotes(res.notifications);
+        setServerUnread(res.unreadCount);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setServerError(err instanceof Error ? err.message : "Could not load your notifications.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function markServerRead(id: string) {
+    try {
+      await markMyNotificationRead(id);
+    } catch {
+      // Read state is a nicety, not the notification itself — a
+      // failed mark must not hide the notification.
+    }
+    setServerNotes((notes) =>
+      (notes ?? []).map((n) => (n.id === id ? { ...n, isRead: true } : n)),
+    );
+    setServerUnread((n) => Math.max(0, n - 1));
+  }
+
+  async function markServerAllRead() {
+    try {
+      await markAllMyNotificationsRead();
+    } catch {
+      // See markServerRead: never hide notifications over read state.
+    }
+    setServerNotes((notes) => (notes ?? []).map((n) => ({ ...n, isRead: true })));
+    setServerUnread(0);
+  }
 
   const visible = useMemo(() => {
     return notifications.filter((item) => {
@@ -51,6 +104,48 @@ export function NotificationsPage() {
           </Button>
         }
       />
+      {/* Server-side inbox: real routine / result / marks notifications
+          for the signed-in user (Notification Gap Fix). The sample list
+          below is unchanged; this section is the live inbox. */}
+      <section aria-label="Your notifications">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="type-lg font-medium text-fg">
+            Your notifications{serverUnread > 0 ? ` (${serverUnread} unread)` : ""}
+          </h2>
+          {serverNotes && serverNotes.length > 0 ? (
+            <Button variant="secondary" onClick={() => void markServerAllRead()} disabled={serverUnread === 0}>
+              Mark all as read
+            </Button>
+          ) : null}
+        </div>
+        {serverError ? (
+          <p className="mt-2 type-sm text-muted">Your notifications could not be loaded ({serverError}). The sample list below is still available.</p>
+        ) : serverNotes === null ? (
+          <p className="mt-2 type-sm text-muted">Loading your notifications…</p>
+        ) : serverNotes.length === 0 ? (
+          <p className="mt-2 type-sm text-muted">No notifications yet — routine publications, results, and marks decisions will appear here.</p>
+        ) : (
+          <ul className="mt-2 border-t border-line">
+            {serverNotes.map((item) => (
+              <li key={item.id} className="border-b border-line">
+                <button
+                  type="button"
+                  onClick={() => void markServerRead(item.id)}
+                  className="block w-full py-4 text-left"
+                >
+                  <p className="type-xs text-faint">
+                    {item.isRead ? "Read · " : "Unread · "}
+                    {item.type.replaceAll("_", " ")}
+                    {item.createdAt ? ` · ${formatDateLabel(item.createdAt)}` : ""}
+                  </p>
+                  <p className="mt-1 type-sm font-medium text-fg">{item.title}</p>
+                  <p className="mt-1 type-sm text-muted">{item.body}</p>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
       <div className="flex gap-2 overflow-x-auto" role="tablist" aria-label="Notification type">
         {FILTERS.map((item) => {
           const selected = filter === item.id;

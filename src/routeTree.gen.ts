@@ -28,9 +28,18 @@ import { Route as AppResultsRouteImport } from './routes/_app/results'
 import { Route as AppRoutineRouteImport } from './routes/_app/routine'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AdminIndexRouteImport } from './routes/admin/index'
+import { Route as AdminAssignmentsRouteImport } from './routes/admin/assignments'
+import { Route as AdminFacultyRouteImport } from './routes/admin/faculty'
 import { Route as AdminLoginRouteImport } from './routes/admin/login'
+import { Route as AdminMarksSheetsRouteImport } from './routes/admin/marks-sheets'
+import { Route as AdminResultsRouteImport } from './routes/admin/results'
+import { Route as AdminRoutineRouteImport } from './routes/admin/routine'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
+import { Route as FacultyDashboardRouteImport } from './routes/faculty/dashboard'
+import { Route as FacultyRegisterRouteImport } from './routes/faculty/register'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiFacultySplatRouteImport } from './routes/api/faculty/$'
+import { Route as FacultySectionsIdRouteImport } from './routes/faculty/sections/$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -126,9 +135,34 @@ const AdminIndexRoute = AdminIndexRouteImport.update({
   path: '/admin/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AdminAssignmentsRoute = AdminAssignmentsRouteImport.update({
+  id: '/admin/assignments',
+  path: '/admin/assignments',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AdminFacultyRoute = AdminFacultyRouteImport.update({
+  id: '/admin/faculty',
+  path: '/admin/faculty',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AdminLoginRoute = AdminLoginRouteImport.update({
   id: '/admin/login',
   path: '/admin/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AdminMarksSheetsRoute = AdminMarksSheetsRouteImport.update({
+  id: '/admin/marks-sheets',
+  path: '/admin/marks-sheets',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AdminResultsRoute = AdminResultsRouteImport.update({
+  id: '/admin/results',
+  path: '/admin/results',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AdminRoutineRoute = AdminRoutineRouteImport.update({
+  id: '/admin/routine',
+  path: '/admin/routine',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiHealthRoute = ApiHealthRouteImport.update({
@@ -136,9 +170,29 @@ const ApiHealthRoute = ApiHealthRouteImport.update({
   path: '/api/health',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FacultyDashboardRoute = FacultyDashboardRouteImport.update({
+  id: '/faculty/dashboard',
+  path: '/faculty/dashboard',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FacultyRegisterRoute = FacultyRegisterRouteImport.update({
+  id: '/faculty/register',
+  path: '/faculty/register',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   id: '/api/auth/$',
   path: '/api/auth/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiFacultySplatRoute = ApiFacultySplatRouteImport.update({
+  id: '/api/faculty/$',
+  path: '/api/faculty/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FacultySectionsIdRoute = FacultySectionsIdRouteImport.update({
+  id: '/faculty/sections/$id',
+  path: '/faculty/sections/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
 
@@ -160,10 +214,19 @@ export interface FileRoutesByFullPath {
   '/results': typeof AppResultsRoute
   '/routine': typeof AppRoutineRoute
   '/settings': typeof AppSettingsRoute
+  '/admin/assignments': typeof AdminAssignmentsRoute
+  '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
+  '/admin/marks-sheets': typeof AdminMarksSheetsRoute
+  '/admin/results': typeof AdminResultsRoute
+  '/admin/routine': typeof AdminRoutineRoute
   '/api/health': typeof ApiHealthRoute
+  '/faculty/dashboard': typeof FacultyDashboardRoute
+  '/faculty/register': typeof FacultyRegisterRoute
   '/admin/': typeof AdminIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/faculty/$': typeof ApiFacultySplatRoute
+  '/faculty/sections/$id': typeof FacultySectionsIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -183,10 +246,19 @@ export interface FileRoutesByTo {
   '/results': typeof AppResultsRoute
   '/routine': typeof AppRoutineRoute
   '/settings': typeof AppSettingsRoute
+  '/admin/assignments': typeof AdminAssignmentsRoute
+  '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
+  '/admin/marks-sheets': typeof AdminMarksSheetsRoute
+  '/admin/results': typeof AdminResultsRoute
+  '/admin/routine': typeof AdminRoutineRoute
   '/api/health': typeof ApiHealthRoute
+  '/faculty/dashboard': typeof FacultyDashboardRoute
+  '/faculty/register': typeof FacultyRegisterRoute
   '/admin': typeof AdminIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/faculty/$': typeof ApiFacultySplatRoute
+  '/faculty/sections/$id': typeof FacultySectionsIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -208,10 +280,19 @@ export interface FileRoutesById {
   '/_app/results': typeof AppResultsRoute
   '/_app/routine': typeof AppRoutineRoute
   '/_app/settings': typeof AppSettingsRoute
+  '/admin/assignments': typeof AdminAssignmentsRoute
+  '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
+  '/admin/marks-sheets': typeof AdminMarksSheetsRoute
+  '/admin/results': typeof AdminResultsRoute
+  '/admin/routine': typeof AdminRoutineRoute
   '/api/health': typeof ApiHealthRoute
+  '/faculty/dashboard': typeof FacultyDashboardRoute
+  '/faculty/register': typeof FacultyRegisterRoute
   '/admin/': typeof AdminIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/faculty/$': typeof ApiFacultySplatRoute
+  '/faculty/sections/$id': typeof FacultySectionsIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -233,10 +314,19 @@ export interface FileRouteTypes {
     | '/results'
     | '/routine'
     | '/settings'
+    | '/admin/assignments'
+    | '/admin/faculty'
     | '/admin/login'
+    | '/admin/marks-sheets'
+    | '/admin/results'
+    | '/admin/routine'
     | '/api/health'
+    | '/faculty/dashboard'
+    | '/faculty/register'
     | '/admin/'
     | '/api/auth/$'
+    | '/api/faculty/$'
+    | '/faculty/sections/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -256,10 +346,19 @@ export interface FileRouteTypes {
     | '/results'
     | '/routine'
     | '/settings'
+    | '/admin/assignments'
+    | '/admin/faculty'
     | '/admin/login'
+    | '/admin/marks-sheets'
+    | '/admin/results'
+    | '/admin/routine'
     | '/api/health'
+    | '/faculty/dashboard'
+    | '/faculty/register'
     | '/admin'
     | '/api/auth/$'
+    | '/api/faculty/$'
+    | '/faculty/sections/$id'
   id:
     | '__root__'
     | '/'
@@ -280,10 +379,19 @@ export interface FileRouteTypes {
     | '/_app/results'
     | '/_app/routine'
     | '/_app/settings'
+    | '/admin/assignments'
+    | '/admin/faculty'
     | '/admin/login'
+    | '/admin/marks-sheets'
+    | '/admin/results'
+    | '/admin/routine'
     | '/api/health'
+    | '/faculty/dashboard'
+    | '/faculty/register'
     | '/admin/'
     | '/api/auth/$'
+    | '/api/faculty/$'
+    | '/faculty/sections/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -295,10 +403,19 @@ export interface RootRouteChildren {
   RegisterRoute: typeof RegisterRoute
   RegistrationSubmittedRoute: typeof RegistrationSubmittedRoute
   VerificationSuccessRoute: typeof VerificationSuccessRoute
+  AdminAssignmentsRoute: typeof AdminAssignmentsRoute
+  AdminFacultyRoute: typeof AdminFacultyRoute
   AdminLoginRoute: typeof AdminLoginRoute
+  AdminMarksSheetsRoute: typeof AdminMarksSheetsRoute
+  AdminResultsRoute: typeof AdminResultsRoute
+  AdminRoutineRoute: typeof AdminRoutineRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  FacultyDashboardRoute: typeof FacultyDashboardRoute
+  FacultyRegisterRoute: typeof FacultyRegisterRoute
   AdminIndexRoute: typeof AdminIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiFacultySplatRoute: typeof ApiFacultySplatRoute
+  FacultySectionsIdRoute: typeof FacultySectionsIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -436,11 +553,46 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/admin/assignments': {
+      id: '/admin/assignments'
+      path: '/admin/assignments'
+      fullPath: '/admin/assignments'
+      preLoaderRoute: typeof AdminAssignmentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/admin/faculty': {
+      id: '/admin/faculty'
+      path: '/admin/faculty'
+      fullPath: '/admin/faculty'
+      preLoaderRoute: typeof AdminFacultyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/admin/login': {
       id: '/admin/login'
       path: '/admin/login'
       fullPath: '/admin/login'
       preLoaderRoute: typeof AdminLoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/admin/marks-sheets': {
+      id: '/admin/marks-sheets'
+      path: '/admin/marks-sheets'
+      fullPath: '/admin/marks-sheets'
+      preLoaderRoute: typeof AdminMarksSheetsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/admin/results': {
+      id: '/admin/results'
+      path: '/admin/results'
+      fullPath: '/admin/results'
+      preLoaderRoute: typeof AdminResultsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/admin/routine': {
+      id: '/admin/routine'
+      path: '/admin/routine'
+      fullPath: '/admin/routine'
+      preLoaderRoute: typeof AdminRoutineRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/health': {
@@ -450,11 +602,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiHealthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/faculty/dashboard': {
+      id: '/faculty/dashboard'
+      path: '/faculty/dashboard'
+      fullPath: '/faculty/dashboard'
+      preLoaderRoute: typeof FacultyDashboardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/faculty/register': {
+      id: '/faculty/register'
+      path: '/faculty/register'
+      fullPath: '/faculty/register'
+      preLoaderRoute: typeof FacultyRegisterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/auth/$': {
       id: '/api/auth/$'
       path: '/api/auth/$'
       fullPath: '/api/auth/$'
       preLoaderRoute: typeof ApiAuthSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/faculty/$': {
+      id: '/api/faculty/$'
+      path: '/api/faculty/$'
+      fullPath: '/api/faculty/$'
+      preLoaderRoute: typeof ApiFacultySplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/faculty/sections/$id': {
+      id: '/faculty/sections/$id'
+      path: '/faculty/sections/$id'
+      fullPath: '/faculty/sections/$id'
+      preLoaderRoute: typeof FacultySectionsIdRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -497,10 +677,19 @@ const rootRouteChildren: RootRouteChildren = {
   RegisterRoute: RegisterRoute,
   RegistrationSubmittedRoute: RegistrationSubmittedRoute,
   VerificationSuccessRoute: VerificationSuccessRoute,
+  AdminAssignmentsRoute: AdminAssignmentsRoute,
+  AdminFacultyRoute: AdminFacultyRoute,
   AdminLoginRoute: AdminLoginRoute,
+  AdminMarksSheetsRoute: AdminMarksSheetsRoute,
+  AdminResultsRoute: AdminResultsRoute,
+  AdminRoutineRoute: AdminRoutineRoute,
   ApiHealthRoute: ApiHealthRoute,
+  FacultyDashboardRoute: FacultyDashboardRoute,
+  FacultyRegisterRoute: FacultyRegisterRoute,
   AdminIndexRoute: AdminIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiFacultySplatRoute: ApiFacultySplatRoute,
+  FacultySectionsIdRoute: FacultySectionsIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

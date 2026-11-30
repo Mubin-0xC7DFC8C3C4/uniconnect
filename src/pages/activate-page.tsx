@@ -7,20 +7,31 @@ import {
   resendActivationOtp,
   verifyActivationOtp,
 } from "@/lib/registration-api";
+import {
+  ACTIVATION_KIND_STORAGE_KEY,
+  openFacultyActivationLink,
+  resendFacultyActivationOtp,
+  verifyFacultyActivationOtp,
+} from "@/lib/faculty/activation-api";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { OtpInput } from "@/components/ui/otp-input";
 
 /**
  * Activation — the OTP page for an admin-approved application
- * (registration-workflow redesign, owner brief 2026-11-29).
+ * (registration-workflow redesign, owner brief 2026-11-29; faculty
+ * flow added Phase 2 Stage B).
  *
- * The student arrives here from the activation LINK in the approval
- * email (`/activate?token=…`). Opening the link consumes it, creates a
- * 60-minute activation SESSION, and issues the OTP. The OTP form uses
- * the SESSION token — kept in the browser's localStorage so a refresh,
- * tab close, or network failure does not strand the student (the page
- * resumes from the stored session token and never re-opens the link).
+ * The applicant arrives here from the activation LINK in the approval
+ * email (`/activate?token=…`). Opening the link creates a 60-minute
+ * activation SESSION, and issues the OTP. The OTP form uses the
+ * SESSION token — kept in the browser's localStorage so a refresh,
+ * tab close, or network failure does not strand the applicant (the
+ * page resumes from the stored session token and never re-opens the
+ * link). Student and faculty links share this page: the student open
+ * is tried first, and a 404 falls through to the faculty open; the
+ * flow kind is stored next to the session token so verify/resend use
+ * the right endpoints. The copy is generic for both flows.
  *
  * On mount:
  * - a stored session token exists -> resume directly (show the OTP form);
@@ -40,6 +51,12 @@ import { OtpInput } from "@/components/ui/otp-input";
 export function ActivatePage({ linkToken }: { linkToken?: string }) {
   const navigate = useNavigate();
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  // Which activation flow this session belongs to: the student flow
+  // (Phase 1) or the faculty flow (Phase 2 Stage B). The two flows
+  // share this page and the OTP copy is generic; only the open /
+  // verify / resend endpoints differ. Stored in localStorage next to
+  // the session token so a refresh resumes with the right endpoints.
+  const [kind, setKind] = useState<"student" | "faculty">("student");
   const [phase, setPhase] = useState<"loading" | "otp" | "invalid" | "active">(
     "loading",
   );
@@ -76,6 +93,15 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
       stored = null;
     }
     if (stored) {
+      // Resume with the stored kind (default `student` for sessions
+      // stored before faculty activation existed).
+      try {
+        if (window.localStorage.getItem(ACTIVATION_KIND_STORAGE_KEY) === "faculty") {
+          setKind("faculty");
+        }
+      } catch {
+        /* storage unavailable — student is the safe default */
+      }
       setSessionToken(stored);
       setPhase("otp");
       return;
@@ -92,6 +118,7 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
             ACTIVATION_SESSION_STORAGE_KEY,
             opened.sessionToken,
           );
+          window.localStorage.setItem(ACTIVATION_KIND_STORAGE_KEY, "student");
         } catch {
           // Storage unavailable — the session token is still usable for
           // this page load; a refresh would need the link again.
@@ -106,8 +133,47 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
       } catch (err) {
         if (err instanceof ApiError && err.code === "ACTIVATION_ALREADY_ACTIVE") {
           setPhase("active");
-        } else {
+          return;
+        }
+        // Not a student link (only a 404 falls through — a 429 or 503
+        // stays "invalid" rather than burning the faculty bucket):
+        // try the faculty flow before giving up.
+        if (
+          !(err instanceof ApiError) ||
+          err.code !== "ACTIVATION_LINK_INVALID"
+        ) {
           setPhase("invalid");
+          return;
+        }
+        try {
+          const opened = await openFacultyActivationLink(linkToken);
+          try {
+            window.localStorage.setItem(
+              ACTIVATION_SESSION_STORAGE_KEY,
+              opened.sessionToken,
+            );
+            window.localStorage.setItem(ACTIVATION_KIND_STORAGE_KEY, "faculty");
+          } catch {
+            // Storage unavailable — the session token is still usable
+            // for this page load; a refresh would need the link again.
+          }
+          setKind("faculty");
+          setSessionToken(opened.sessionToken);
+          setPhase("otp");
+          if (!opened.otpSent) {
+            setNotice(
+              "We could not send the code just now — use Resend below to request a new one.",
+            );
+          }
+        } catch (facultyErr) {
+          if (
+            facultyErr instanceof ApiError &&
+            facultyErr.code === "ACTIVATION_ALREADY_ACTIVE"
+          ) {
+            setPhase("active");
+          } else {
+            setPhase("invalid");
+          }
         }
       }
     })();
@@ -145,9 +211,14 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
     setNotice(null);
     setError(null);
     try {
-      await verifyActivationOtp({ sessionToken, code });
+      if (kind === "faculty") {
+        await verifyFacultyActivationOtp({ sessionToken, code });
+      } else {
+        await verifyActivationOtp({ sessionToken, code });
+      }
       try {
         window.localStorage.removeItem(ACTIVATION_SESSION_STORAGE_KEY);
+        window.localStorage.removeItem(ACTIVATION_KIND_STORAGE_KEY);
       } catch {
         /* storage unavailable — the session is consumed server-side */
       }
@@ -166,7 +237,10 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
     setNotice(null);
     setError(null);
     try {
-      const result = await resendActivationOtp(sessionToken);
+      const result =
+        kind === "faculty"
+          ? await resendFacultyActivationOtp(sessionToken)
+          : await resendActivationOtp(sessionToken);
       if (result.alreadyVerified) {
         setNotice("Your account is already activated.");
         void navigate({ to: "/verification-success" });

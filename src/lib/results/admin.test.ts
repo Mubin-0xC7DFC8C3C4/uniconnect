@@ -1,0 +1,303 @@
+/**
+ * Result Admin + student results tests (Phase 2 Stage B).
+ *
+ * The extraction test runs against the REAL supplied Result PDF, PAGE 1
+ * ONLY, and is skipped gracefully if the file is absent. Extraction now
+ * runs in-process via tesseract.js (WASM) — no native `tesseract`
+ * binary is needed — and the shared OCR worker is terminated in the
+ * `after` hook below so the test process can exit (see
+ * `src/lib/results/ocr.server.ts`).
+ * All other tests use synthetic data on a fresh PGLite DB. The real
+ * application c25b3803 is never referenced.
+ */
+import { describe, it, beforeEach, after } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { createTestPglite, type TestPglite } from "../test-pglite.ts";
+import { terminateOcrWorker } from "./ocr.server.ts";
+import type { DbPort } from "../registration/register.server.ts";
+import { createSqlResultDb } from "./match.server.ts";
+import { setPolicyImpl } from "../admin/control-center.server.ts";
+import {
+  correctResultRecordImpl,
+  createResultUploadImpl,
+  finalizeCgpaImpl,
+  getResultUploadImpl,
+  publishResultsImpl,
+  runResultExtraction,
+  type ResultStorage,
+} from "./admin.server.ts";
+import { getMyResultsImpl } from "./student.server.ts";
+
+const RESULT_PDF = "/home/hatch/workspace/user/files/resultt.pdf";
+const ADMIN = "admin-1";
+
+let t: TestPglite;
+let db: DbPort;
+
+// The tesseract.js OCR worker (shared per process, see ocr.server.ts)
+// keeps the event loop alive; terminate it once all tests in this file
+// are done so the test process can exit.
+after(async () => {
+  await terminateOcrWorker();
+});
+
+async function seed() {
+  t = await createTestPglite();
+  db = { query: async (text, params = []) => t.sql.query(text, params) };
+  await t.pg.exec(`
+    insert into "user"(id, name, email, "emailVerified") values
+      ('${ADMIN}','Admin','admin@e2e-test.example', true),
+      ('stu-a','Student A','a@e2e-test.example', true),
+      ('stu-b','Student B','b@e2e-test.example', true);
+    insert into admin_roles(user_id, role, university) values ('${ADMIN}','platform_admin', null);
+    insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
+      values ('stu-a','Student A','01000000001','a@e2e-test.example','Metropolitan University','CSE','60','232-115-001','active'),
+             ('stu-b','Student B','01000000002','b@e2e-test.example','Metropolitan University','CSE','60','232-115-002','active');
+    insert into departments(id, name, code) values ('d1','CSE','CSE');
+    insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
+    insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th');
+    insert into academic_sessions(id, name, term, year, status) values ('as1','Spring 2026','Spring',2026,'active');
+    insert into semesters(id, academic_session_id, name, year_no, term_no) values ('sem1','as1','3rd year 1st term',3,1);
+    insert into courses(id, code, title, short_form, credit) values
+      ('c-134','CSE-134','Data Structure Lab','DSP',1.5),
+      ('c-238','CSE-238','Microprocessor and Interfacing Lab','MPL',1.5);
+  `);
+}
+
+function fakeStorage(pdf: Buffer): ResultStorage {
+  return {
+    put: async () => undefined,
+    get: async () => ({ body: new Uint8Array(pdf), contentType: "application/pdf" }),
+  };
+}
+
+async function setPolicies() {
+  await setPolicyImpl(
+    ADMIN,
+    {
+      key: "grading_scale",
+      value: {
+        scale: [
+          { grade: "A+", point: 4 },
+          { grade: "A", point: 3.75 },
+          { grade: "A-", point: 3.5 },
+          { grade: "B+", point: 3.25 },
+          { grade: "B", point: 3 },
+          { grade: "F", point: 0 },
+        ],
+        passing_grades: ["A+", "A", "A-", "B+", "B"],
+        retake: "latest",
+        max_point: 4,
+      },
+    },
+    { db },
+  );
+  await setPolicyImpl(ADMIN, { key: "pass_mark", value: { minimum_grade: "D" } }, { db });
+  await setPolicyImpl(ADMIN, { key: "retake_policy", value: { mode: "latest" } }, { db });
+}
+
+describe("result admin against the real PDF (page 1 only)", () => {
+  beforeEach(seed);
+
+  it("extracts page 1, flags ambiguous records, and blocks publishing + CGPA", { timeout: 300000 }, async (tt) => {
+    if (!existsSync(RESULT_PDF)) {
+      tt.skip("real Result PDF not present");
+      return;
+    }
+    const pdf = readFileSync(RESULT_PDF);
+    const { uploadId } = await createResultUploadImpl(
+      ADMIN,
+      { filename: "result.pdf", base64: pdf.toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { db, storage: fakeStorage(pdf) },
+    );
+    // Page 1 only: run the real extractor directly for a bounded test.
+    const { extractResultPdf } = await import("./extract.server.ts");
+    const { matchResultRecords } = await import("./match.server.ts");
+    const first = await extractResultPdf(RESULT_PDF, { pages: [1] });
+    // Extraction-level numbers are asserted as BOUNDS, not exact
+    // counts: the OCR engine changed from the native `tesseract` binary
+    // to in-process tesseract.js (WASM), which reads the same page
+    // slightly differently (18 ambiguous on this machine vs 17 with the
+    // native binary). What matters for this test is that records are
+    // found, ambiguous ones are flagged (never silently accepted), and
+    // the one unreadable grade is flagged — matching the extractor
+    // owner's own bounds in `results.test.ts`.
+    assert.ok(first.records.length >= 50, `only ${first.records.length} records`);
+    const ambiguousCount = first.records.filter((r) => r.ambiguous).length;
+    assert.ok(ambiguousCount >= 1 && ambiguousCount <= 20, `${ambiguousCount}/${first.records.length} records ambiguous`);
+    const noGradeCount = first.records.filter((r) => r.letterGrade === null).length;
+    assert.ok(noGradeCount <= 2, `${noGradeCount} records lack a letter grade`);
+    // Store page 1 through the job path (fake extractor returns page 1
+    // and reports a single-page document, so the job completes fast).
+    await runResultExtraction(uploadId, {
+      db,
+      storage: fakeStorage(pdf),
+      resultDb: createSqlResultDb(async () => t.sql),
+      extractResult: async () => ({ ...first, header: { ...first.header, pageCount: 1 } }),
+    });
+    const preview = await getResultUploadImpl(ADMIN, uploadId, { db });
+    assert.equal(preview.records.length, first.records.length);
+    // None of the page-1 roll numbers exist as student profiles in this
+    // empty test DB, so matching (by Student ID only) flags all graded
+    // records as unknown_student; records with no readable grade stay
+    // inconsistent. The extraction-level ambiguous count is asserted
+    // above on the raw extraction.
+    assert.equal(preview.validation.unknownStudent, first.records.length - noGradeCount);
+    assert.equal(preview.validation.inconsistent, noGradeCount);
+    assert.equal(preview.validation.publishable, false);
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    await assert.rejects(
+      finalizeCgpaImpl(ADMIN, { academicSessionId: "as1", semesterId: "sem1" }, { db }),
+      /CGPA_BLOCKED/,
+    );
+    await t.pg.close();
+  });
+});
+
+describe("result correction, publish, retake and CGPA", () => {
+  beforeEach(seed);
+
+  async function syntheticUpload(): Promise<string> {
+    const { uploadId } = await createResultUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    await t.pg.exec(`
+      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
+        values ('rr-1','${uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
+               ('rr-2','${uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'F','0','regular','sem1','as1',1,95,'matched'),
+               ('rr-3','${uploadId}',null,'232-115-999','c-134','CSE-134','Data Structure Lab',1.5,'B','3','regular','sem1','as1',1,40,'unknown_student');
+    `);
+    return uploadId;
+  }
+
+  it("ambiguous/unknown records block publishing until corrected; retakes are new attempts", async () => {
+    const uploadId = await syntheticUpload();
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    // Correct the unknown student ID to the real student's ID.
+    const corrected = await correctResultRecordImpl(
+      ADMIN,
+      { recordId: "rr-3", studentIdRaw: "232-115-001", reason: "roll number misread" },
+      { db, resultDb: createSqlResultDb(async () => t.sql) },
+    );
+    // rr-3 duplicates rr-1 (same student/course/semester/attempt 1).
+    assert.equal(corrected.matchStatus, "duplicate");
+    // Confirm it as a retake: a NEW attempt_no, never an overwrite.
+    const retake = await correctResultRecordImpl(
+      ADMIN,
+      { recordId: "rr-3", confirmRetake: true, reason: "retake confirmed" },
+      { db, resultDb: createSqlResultDb(async () => t.sql) },
+    );
+    assert.equal(retake.matchStatus, "matched");
+    assert.equal(retake.attemptNo, 2);
+    const published = await publishResultsImpl(ADMIN, uploadId, { db });
+    assert.equal(published.published, 3);
+    const preview = await getResultUploadImpl(ADMIN, uploadId, { db });
+    assert.ok(preview.records.every((r) => r.isPublished));
+    assert.equal(preview.publications.length, 1);
+    assert.equal(preview.publications[0].isCurrent, true);
+    // Attempt 1 is still there: the retake never overwrote it.
+    const attempts = await t.sql.query<{ attempt_no: number }>(
+      `select attempt_no from result_records where student_user_id = 'stu-a' and course_id = 'c-134' order by attempt_no`,
+    );
+    assert.deepEqual(attempts.map((r) => r.attempt_no), [1, 2]);
+    await t.pg.close();
+  });
+
+  it("a failed publication insert must not strand the session+semester with no current publication", async () => {
+    const mkUpload = async (suffix: string, student: string, course: string, code: string, title: string): Promise<string> => {
+      const { uploadId } = await createResultUploadImpl(
+        ADMIN,
+        { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+        { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+      );
+      await t.pg.exec(`
+        insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
+          values ('rr-${suffix}','${uploadId}','${student}','232-115-00${suffix === "a" ? "1" : "2"}','${course}','${code}','${title}',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched');
+      `);
+      return uploadId;
+    };
+    const a = await mkUpload("a", "stu-a", "c-134", "CSE-134", "Data Structure Lab");
+    const b = await mkUpload("b", "stu-b", "c-238", "CSE-238", "Microprocessor and Interfacing Lab");
+    await publishResultsImpl(ADMIN, a, { db });
+    // Fault injection: the second publish's publication insert fails,
+    // as it would when a concurrent publish wins the race. The old
+    // clear-then-insert sequence had already cleared the first
+    // publication by then, stranding the session+semester with NO
+    // current publication; the new insert-first sequence changes
+    // nothing on failure.
+    const failingDb: DbPort = {
+      query: async (text, params = []) => {
+        if (text.includes("insert into result_publications")) {
+          throw new Error("duplicate key value violates unique constraint");
+        }
+        return t.sql.query(text, params);
+      },
+    };
+    await assert.rejects(publishResultsImpl(ADMIN, b, { db: failingDb }), /duplicate key/);
+    const current = await t.sql.query<{ result_upload_id: string }>(
+      `select result_upload_id from result_publications where academic_session_id = 'as1' and semester_id = 'sem1' and is_current`,
+    );
+    assert.equal(current.length, 1);
+    assert.equal(current[0].result_upload_id, a);
+    await t.pg.close();
+  });
+
+  it("CGPA is blocked until policies exist, then finalises with F excluded from completed credit", async () => {
+    const uploadId = await syntheticUpload();
+    await t.pg.exec(`delete from result_records where id = 'rr-3'`);
+    await publishResultsImpl(ADMIN, uploadId, { db });
+    await assert.rejects(
+      finalizeCgpaImpl(ADMIN, { academicSessionId: "as1", semesterId: "sem1" }, { db }),
+      /CGPA_BLOCKED.*grading_scale/,
+    );
+    await setPolicies();
+    const done = await finalizeCgpaImpl(ADMIN, { academicSessionId: "as1", semesterId: "sem1" }, { db });
+    assert.equal(done.finalized, 1);
+    const rows = await t.sql.query<{ gpa: string; cgpa: string; credits_completed: string; credits_attempted: string }>(
+      `select gpa, cgpa, credits_completed, credits_attempted from cgpa_records where student_user_id = 'stu-a'`,
+    );
+    assert.equal(rows.length, 1);
+    // A- (3.5 x 1.5) + F (0 x 1.5) over 3 attempted credits = 1.75.
+    assert.equal(Number(rows[0].gpa), 1.75);
+    // Only the A- course counts as completed credit.
+    assert.equal(Number(rows[0].credits_completed), 1.5);
+    assert.equal(Number(rows[0].credits_attempted), 3);
+    await t.pg.close();
+  });
+});
+
+describe("student results access", () => {
+  beforeEach(seed);
+
+  it("serves only the student's own published records; another student gets none", async () => {
+    const { uploadId } = await createResultUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    await t.pg.exec(`
+      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status, is_published)
+        values ('rr-1','${uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,'matched',true),
+               ('rr-2','${uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'B','3','regular','sem1','as1',1,'matched',false);
+      insert into result_publications(id, academic_session_id, semester_id, result_upload_id, is_current)
+        values ('rp-1','as1','sem1','${uploadId}',true);
+      update result_uploads set status = 'published' where id = '${uploadId}';
+    `);
+    const mine = await getMyResultsImpl("stu-a", { db });
+    assert.equal(mine.semesters.length, 1);
+    // Only the PUBLISHED record is visible; the unpublished one is not.
+    assert.equal(mine.semesters[0].records.length, 1);
+    assert.equal(mine.semesters[0].records[0].courseCode, "CSE-134");
+    assert.equal(mine.semesters[0].records[0].letterGrade, "A-");
+    // CGPA is blocked (no policies) — reported, never invented.
+    assert.equal(mine.overallCgpa, null);
+    assert.match(mine.cgpaBlockedReason ?? "", /not finalised/);
+    const other = await getMyResultsImpl("stu-b", { db });
+    assert.equal(other.semesters.length, 0);
+    assert.equal(other.overallCgpa, null);
+    await t.pg.close();
+  });
+});

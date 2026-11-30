@@ -1,0 +1,514 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Modal } from "@/components/ui/modal";
+import { EmptyState } from "@/components/empty-state";
+import { PageHeader } from "@/components/page-header";
+import { formatDateLabel } from "@/lib/format";
+import {
+  correctResultRecord,
+  fetchResultUpload,
+  fetchResultUploads,
+  fileToBase64,
+  finalizeCgpa,
+  publishResults,
+  startResultExtraction,
+  uploadResultPdf,
+  type ResultPreview,
+  type ResultUploadRow,
+} from "@/lib/results/results-client";
+import { fetchAcademicRecords } from "@/lib/admin/control-center";
+import {
+  fetchExtractionJobStatus,
+  resumeExtractionJob,
+  type ExtractionJobStatus,
+} from "@/lib/jobs/extraction-jobs-client";
+
+function matchBadge(status: string): string {
+  switch (status) {
+    case "matched":
+      return "border-emerald-500/30 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400";
+    case "ambiguous":
+      return "border-amber-500/30 bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400";
+    default:
+      return "border-rose-500/30 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400";
+  }
+}
+
+/**
+ * Result Admin (Phase 2 Stage B): upload an official semester Result
+ * PDF → background OCR extraction, one page at a time with progress
+ * (about 30 seconds per page — the full 14-page sheet takes minutes
+ * and never blocks the request) → preview records with match status
+ * and OCR confidence → Admin correction of ambiguous/unknown records
+ * → validation → publish (retakes are new attempts, never overwrites;
+ * previous semesters are never erased) → CGPA finalisation, blocked
+ * until the grading scale, pass mark and retake policy are all
+ * configured. Matching is by UNIQUE Student ID only, never by name.
+ * Extraction is a background job (see
+ * `src/lib/jobs/extraction-jobs.server.ts`): the page polls the
+ * derived job status every 5 s while queued or processing; a stalled
+ * or failed job shows Resume, which re-runs extraction from page 1.
+ */
+export function AdminResultsPage() {
+  const [uploads, setUploads] = useState<ResultUploadRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<{ id: string; name: string }[]>([]);
+  const [semesters, setSemesters] = useState<{ id: string; name: string }[]>([]);
+  const [sessionId, setSessionId] = useState("");
+  const [semesterId, setSemesterId] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<ResultPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [correcting, setCorrecting] = useState<string | null>(null);
+  const [correctForm, setCorrectForm] = useState({ studentId: "", courseCode: "", letterGrade: "", gradePoint: "", reason: "", confirmRetake: false });
+  const [publishing, setPublishing] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
+  const [job, setJob] = useState<ExtractionJobStatus | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const loadUploads = useCallback(async () => {
+    try {
+      const res = await fetchResultUploads();
+      setUploads(res.uploads);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load result uploads.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUploads();
+    fetchAcademicRecords("session")
+      .then((res) => setSessions(res.items.map((s) => ({ id: String(s.id), name: String(s.name) }))))
+      .catch(() => undefined);
+    fetchAcademicRecords("semester")
+      .then((res) => setSemesters(res.items.map((s) => ({ id: String(s.id), name: String(s.name) }))))
+      .catch(() => undefined);
+  }, [loadUploads]);
+
+  const loadJob = useCallback(async (id: string) => {
+    try {
+      const status = await fetchExtractionJobStatus("result", id);
+      setJob(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const loadPreview = useCallback(async (id: string) => {
+    setPreviewLoading(true);
+    try {
+      setPreview(await fetchResultUpload(id));
+      await loadJob(id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load the upload.");
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, [loadJob]);
+
+  // Poll the derived job status every 5 s while the selected upload's
+  // extraction is queued or processing (contract in
+  // `src/lib/jobs/extraction-jobs.server.ts`). When the job leaves
+  // queued/processing, reload the full preview once and stop polling.
+  const jobState = job?.jobState ?? null;
+  useEffect(() => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    const active =
+      selectedId !== null &&
+      (jobState === "queued" ||
+        jobState === "processing" ||
+        (job === null &&
+          (preview?.upload.status === "processing" || preview?.upload.status === "uploaded")));
+    if (active && selectedId) {
+      pollRef.current = setInterval(async () => {
+        const status = await loadJob(selectedId);
+        if (status && status.jobState !== "queued" && status.jobState !== "processing") {
+          void loadPreview(selectedId);
+        }
+      }, 5000);
+    }
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current);
+    };
+  }, [selectedId, job, jobState, preview?.upload.status, loadJob, loadPreview]);
+
+  useEffect(() => {
+    if (selectedId) {
+      setJob(null);
+      void loadPreview(selectedId);
+    }
+  }, [selectedId, loadPreview]);
+
+  async function handleUpload() {
+    if (!file) {
+      toast.error("Choose a Result PDF first.");
+      return;
+    }
+    setUploading(true);
+    try {
+      const base64 = await fileToBase64(file);
+      const { uploadId } = await uploadResultPdf(file.name, base64, sessionId || null, semesterId || null);
+      toast.success("Result PDF uploaded — OCR extraction started in the background.");
+      setFile(null);
+      await loadUploads();
+      setSelectedId(uploadId);
+      await startResultExtraction(uploadId);
+      void loadPreview(uploadId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleResumeExtraction(id: string) {
+    setResuming(true);
+    try {
+      await resumeExtractionJob("result", id);
+      toast.success("Extraction resumed — running from page 1.");
+      void loadPreview(id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not resume extraction.");
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  async function handleCorrect(recordId: string) {
+    try {
+      const res = await correctResultRecord(recordId, {
+        studentIdRaw: correctForm.studentId || undefined,
+        courseCodeRaw: correctForm.courseCode || undefined,
+        letterGrade: correctForm.letterGrade === "" ? undefined : correctForm.letterGrade || null,
+        gradePoint: correctForm.gradePoint === "" ? undefined : correctForm.gradePoint || null,
+        confirmRetake: correctForm.confirmRetake,
+        reason: correctForm.reason,
+      });
+      toast.success(`Record corrected — now ${res.matchStatus} (attempt ${res.attemptNo}).`);
+      setCorrecting(null);
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Correction failed.");
+    }
+  }
+
+  async function handlePublish() {
+    if (!selectedId) return;
+    setPublishing(true);
+    try {
+      const res = await publishResults(selectedId);
+      toast.success(`Published ${res.published} result records.`);
+      void loadUploads();
+      void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Publishing failed.");
+    } finally {
+      setPublishing(false);
+    }
+  }
+
+  async function handleFinalize() {
+    if (!preview?.upload.academicSessionId || !preview.upload.semesterId) return;
+    setFinalizing(true);
+    try {
+      const res = await finalizeCgpa(preview.upload.academicSessionId, preview.upload.semesterId);
+      toast.success(`CGPA finalised for ${res.finalized} student(s).`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "CGPA finalisation failed.");
+    } finally {
+      setFinalizing(false);
+    }
+  }
+
+  const shownRecords = (preview?.records ?? []).filter(
+    (r) => statusFilter === "all" || r.matchStatus === statusFilter,
+  );
+  const summary = preview?.upload.summary;
+  const progress =
+    job !== null
+      ? job.progress
+      : typeof summary?.progress === "number"
+        ? (summary.progress as number)
+        : null;
+  const pagesProcessed =
+    job?.pagesProcessed ??
+    (typeof summary?.pagesProcessed === "number" ? (summary.pagesProcessed as number) : null);
+  const totalPages =
+    job?.totalPages ??
+    (typeof summary?.totalPages === "number" ? (summary.totalPages as number) : null);
+  const extractError =
+    job?.error ??
+    (typeof summary?.error === "string" ? (summary.error as string) : null);
+  const isStalled = jobState === "stalled";
+  const isFailed = jobState === "failed" || preview?.upload.status === "failed";
+  const header = summary?.header as Record<string, unknown> | undefined;
+
+  return (
+    <div className="flex flex-col gap-8">
+      <PageHeader
+        kicker="Admin · Results"
+        title="Result Administration"
+        lede="Upload the official semester Result PDF, review the OCR-extracted records, correct uncertain ones, publish, and finalise CGPA. Ambiguous records are never published silently."
+      />
+
+      {/* Upload */}
+      <section className="rounded-xl border border-line bg-surface p-5">
+        <h2 className="type-sm font-medium text-fg">Upload a Result PDF</h2>
+        <p className="mt-1 type-xs text-muted">
+          The PDF is a scanned image, so extraction uses OCR (about 30
+          seconds per page with the in-process tesseract.js engine — no
+          server binary is needed). It runs as a background job — this
+          page polls its progress. If extraction fails, the job reports
+          the reason and nothing is extracted.
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="block flex-1">
+            <span className="type-label">Academic session</span>
+            <select value={sessionId} onChange={(e) => setSessionId(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none">
+              <option value="">No session</option>
+              {sessions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="block flex-1">
+            <span className="type-label">Semester</span>
+            <select value={semesterId} onChange={(e) => setSemesterId(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none">
+              <option value="">No semester</option>
+              {semesters.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="block flex-1">
+            <span className="type-label">Result PDF</span>
+            <input type="file" accept="application/pdf" onChange={(e) => setFile(e.target.files?.[0] ?? null)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <Button className="h-10 px-4 text-sm" disabled={!file || uploading} onClick={() => void handleUpload()}>
+            {uploading ? "Uploading…" : "Upload & extract"}
+          </Button>
+        </div>
+      </section>
+
+      {/* Upload list */}
+      {loading ? (
+        <p className="type-sm text-muted">Loading uploads…</p>
+      ) : error ? (
+        <EmptyState title="Result uploads could not be loaded." body={error} />
+      ) : uploads.length === 0 ? (
+        <EmptyState title="No result uploads yet." body="Upload the official semester Result PDF above to begin." />
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left type-sm border-collapse">
+              <thead>
+                <tr className="border-b border-line bg-sunken/60 text-xs font-semibold text-muted uppercase tracking-wider">
+                  <th className="px-4 py-3.5">File</th>
+                  <th className="px-4 py-3.5">Status</th>
+                  <th className="px-4 py-3.5">Records</th>
+                  <th className="px-4 py-3.5 whitespace-nowrap">Uploaded</th>
+                  <th className="px-4 py-3.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {uploads.map((u) => (
+                  <tr key={u.id} className={`transition-ui hover:bg-sunken/40 cursor-pointer ${selectedId === u.id ? "bg-sunken/40" : ""}`} onClick={() => setSelectedId(u.id)}>
+                    <td className="px-4 py-3.5 font-medium text-fg">{u.originalFilename}</td>
+                    <td className="px-4 py-3.5"><span className="inline-block rounded-full border border-line bg-sunken px-2.5 py-0.5 text-[11px] font-medium capitalize text-muted">{u.status}</span></td>
+                    <td className="px-4 py-3.5 tabular-nums">{typeof u.summary.recordsSoFar === "number" ? String(u.summary.recordsSoFar) : "—"}</td>
+                    <td className="px-4 py-3.5 text-xs text-muted whitespace-nowrap tabular-nums">{u.createdAt ? formatDateLabel(u.createdAt) : "—"}</td>
+                    <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                      <Button variant="secondary" className="h-8 px-3 text-xs" onClick={(e) => { e.stopPropagation(); setSelectedId(u.id); }}>Preview</Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Preview */}
+      {selectedId && previewLoading && !preview ? <p className="type-sm text-muted">Loading preview…</p> : null}
+      {selectedId && preview ? (
+        <section className="space-y-6">
+          <div className="rounded-xl border border-line bg-surface p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="type-lg font-medium text-fg">{preview.upload.originalFilename}</h2>
+                <p className="mt-1 type-sm text-muted">
+                  Status: <strong className="text-fg capitalize">{preview.upload.status}</strong>
+                  {header?.examination ? ` · ${String(header.examination)}` : ""}
+                  {header?.programme ? ` · ${String(header.programme)}` : ""}
+                  {header?.yearTerm ? ` · ${String(header.yearTerm)}` : ""}
+                  {header?.batch ? ` · Batch ${String(header.batch)}` : ""}
+                </p>
+                <p className="mt-1 type-sm text-muted">
+                  {preview.validation.total} records · {preview.validation.matched} matched · {preview.validation.ambiguous} ambiguous · {preview.validation.unknownStudent} unknown student · {preview.validation.duplicate} duplicate · {preview.validation.missingField} missing field · {preview.validation.invalidCourse} invalid course · {preview.validation.wrongSemester} wrong semester · {preview.validation.inconsistent} inconsistent
+                </p>
+                {jobState === "processing" || jobState === "queued" ? (
+                  <div className="mt-3">
+                    <div className="h-2 w-full max-w-md overflow-hidden rounded-full bg-sunken">
+                      <div className="h-full bg-accent transition-all" style={{ width: `${progress ?? 5}%` }} />
+                    </div>
+                    <p className="mt-1 type-xs text-muted">
+                      OCR in progress{pagesProcessed !== null && totalPages !== null ? ` — page ${pagesProcessed} of ${totalPages}` : ""}. This page updates automatically; the full sheet takes several minutes.
+                    </p>
+                  </div>
+                ) : null}
+                {isStalled ? (
+                  <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
+                    Extraction stalled — the server stopped during the run. No records were published. Resume to re-run the extraction from page 1.
+                  </p>
+                ) : null}
+                {extractError ? <p className="mt-3 type-sm text-danger">{extractError}</p> : null}
+                {preview.policiesMissing.length > 0 ? (
+                  <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
+                    CGPA finalisation is blocked — grading policies not configured: {preview.policiesMissing.join(", ")}. Configure them in Academic management → Policies.
+                  </p>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {isStalled || isFailed ? (
+                  <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Resuming…" : "Resume extraction"}</Button>
+                ) : null}
+                <Button
+                  className="h-9 px-3.5 text-xs"
+                  disabled={publishing || !preview.validation.publishable || preview.upload.status === "published"}
+                  title={!preview.validation.publishable ? "Correct every non-matched record before publishing" : undefined}
+                  onClick={() => void handlePublish()}
+                >
+                  {preview.upload.status === "published" ? "Published" : publishing ? "Publishing…" : "Publish results"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  className="h-9 px-3.5 text-xs"
+                  disabled={finalizing || preview.upload.status !== "published" || preview.policiesMissing.length > 0}
+                  title={preview.policiesMissing.length > 0 ? "Configure the grading policies first" : preview.upload.status !== "published" ? "Publish the results first" : undefined}
+                  onClick={() => void handleFinalize()}
+                >
+                  {finalizing ? "Finalising…" : "Finalise CGPA"}
+                </Button>
+              </div>
+            </div>
+            {preview.publications.length > 0 ? (
+              <div className="mt-4">
+                <h3 className="type-sm font-medium text-fg">Publication history</h3>
+                <ul className="mt-2 space-y-1 type-sm text-muted">
+                  {preview.publications.map((p) => (
+                    <li key={p.id}>Published {p.publishedAt ? formatDateLabel(p.publishedAt) : "—"}{p.isCurrent ? " (current)" : ""}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Records table */}
+          <div className="rounded-xl border border-line bg-surface p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="type-sm font-medium text-fg">Extracted records</h3>
+              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="rounded-lg border border-line bg-bg px-2.5 py-1.5 type-sm text-fg focus:outline-none">
+                <option value="all">All match statuses</option>
+                <option value="matched">Matched</option>
+                <option value="ambiguous">Ambiguous</option>
+                <option value="unknown_student">Unknown student</option>
+                <option value="duplicate">Duplicate</option>
+                <option value="missing_field">Missing field</option>
+                <option value="invalid_course">Invalid course</option>
+                <option value="wrong_semester">Wrong semester</option>
+                <option value="inconsistent">Inconsistent</option>
+              </select>
+            </div>
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full text-left type-sm border-collapse">
+                <thead>
+                  <tr className="border-b border-line text-xs font-semibold uppercase tracking-wider text-muted">
+                    <th className="px-3 py-2.5 whitespace-nowrap">Student ID</th>
+                    <th className="px-3 py-2.5">Course</th>
+                    <th className="px-3 py-2.5">Letter grade</th>
+                    <th className="px-3 py-2.5">Grade point</th>
+                    <th className="px-3 py-2.5">Status</th>
+                    <th className="px-3 py-2.5">OCR conf.</th>
+                    <th className="px-3 py-2.5 text-center">Match</th>
+                    <th className="px-3 py-2.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {shownRecords.slice(0, 100).map((r) => (
+                    <tr key={r.id} className="transition-ui hover:bg-sunken/40">
+                      <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{r.studentIdRaw}</td>
+                      <td className="px-3 py-2.5">{r.courseCodeRaw ?? "—"}{r.courseTitleRaw ? <span className="block type-xs text-muted">{r.courseTitleRaw}</span> : null}</td>
+                      <td className="px-3 py-2.5">{r.letterGrade ?? "—"}</td>
+                      <td className="px-3 py-2.5">{r.gradePoint === null ? "—" : String(r.gradePoint)}</td>
+                      <td className="px-3 py-2.5 capitalize">{r.status}{r.attemptNo > 1 ? ` · attempt ${r.attemptNo}` : ""}</td>
+                      <td className="px-3 py-2.5 tabular-nums">{r.ocrConfidence === null ? "—" : `${r.ocrConfidence.toFixed(0)}%`}</td>
+                      <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                        <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${matchBadge(r.matchStatus)}`}>{r.matchStatus.replace("_", " ")}</span>
+                        {r.matchNotes ? <span className="block max-w-56 truncate type-xs text-muted" title={r.matchNotes}>{r.matchNotes}</span> : null}
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <Button
+                          variant="secondary"
+                          className="h-8 px-3 text-xs"
+                          disabled={r.isPublished}
+                          onClick={() => {
+                            setCorrecting(r.id);
+                            setCorrectForm({ studentId: r.studentIdRaw, courseCode: r.courseCodeRaw ?? "", letterGrade: r.letterGrade ?? "", gradePoint: r.gradePoint === null ? "" : String(r.gradePoint), reason: "", confirmRetake: false });
+                          }}
+                        >
+                          Correct
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-3 type-xs text-muted">Showing {Math.min(shownRecords.length, 100)} of {shownRecords.length} records in this filter. Every ambiguous or unknown record must be corrected before publishing.</p>
+          </div>
+        </section>
+      ) : null}
+
+      {/* Correction modal */}
+      <Modal
+        open={correcting !== null}
+        onOpenChange={(open) => { if (!open) setCorrecting(null); }}
+        title="Correct result record"
+        description="The corrected Student ID is matched against real student profiles — never by name. A duplicate can be confirmed as a retake, which creates a new attempt instead of overwriting."
+      >
+        <div className="space-y-4">
+          <label className="block"><span className="type-label">Student ID (Roll Number)</span>
+            <input value={correctForm.studentId} onChange={(e) => setCorrectForm((f) => ({ ...f, studentId: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <label className="block"><span className="type-label">Course code</span>
+            <input value={correctForm.courseCode} onChange={(e) => setCorrectForm((f) => ({ ...f, courseCode: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block"><span className="type-label">Letter grade</span>
+              <input value={correctForm.letterGrade} onChange={(e) => setCorrectForm((f) => ({ ...f, letterGrade: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. A-" />
+            </label>
+            <label className="block"><span className="type-label">Grade point</span>
+              <input value={correctForm.gradePoint} onChange={(e) => setCorrectForm((f) => ({ ...f, gradePoint: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. 3.5" />
+            </label>
+          </div>
+          <label className="flex items-center gap-2 type-sm text-fg">
+            <input type="checkbox" checked={correctForm.confirmRetake} onChange={(e) => setCorrectForm((f) => ({ ...f, confirmRetake: e.target.checked }))} />
+            Confirm as a retake (new attempt — never overwrites attempt 1)
+          </label>
+          <label className="block"><span className="type-label">Reason (recorded in the correction history)</span>
+            <input value={correctForm.reason} onChange={(e) => setCorrectForm((f) => ({ ...f, reason: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setCorrecting(null)}>Cancel</Button>
+            <Button className="h-9 px-3.5 text-xs" disabled={!correcting} onClick={() => correcting && void handleCorrect(correcting)}>Save correction</Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

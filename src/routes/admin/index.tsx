@@ -2,19 +2,13 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import { classifyGate } from "@/lib/auth/session-gate";
-import {
-  INITIAL_STUDENTS,
-  courses,
-  events,
-  notices,
-  saveStudents,
-  sessions,
-  students,
-} from "@/data/demo";
-import { useAppStore } from "@/lib/store";
 import { AdminHeader, type AdminTab } from "@/components/admin/admin-header";
 import { AdminOverview } from "@/components/admin/admin-overview";
 import { AdminReview } from "@/components/admin/admin-review";
+import { AdminStudents } from "@/components/admin/admin-students";
+import { AdminAcademic } from "@/components/admin/admin-academic";
+import { AdminApprovals } from "@/components/admin/admin-approvals";
+import { AdminActivity } from "@/components/admin/admin-activity";
 
 /**
  * Route-level admin guard (server-side, not component-only): `/admin`
@@ -24,19 +18,22 @@ import { AdminReview } from "@/components/admin/admin-review";
  * The component-level access check inside `AdminReview` remains as
  * defence in depth for the review tab itself.
  *
- * Dev behaviour: with auth disabled and no DATABASE_URL the gate runs in
- * dev mode and allows, so the demo admin pages render exactly as before.
- * With a DATABASE_URL set but auth disabled it fails closed.
- *
- * Tabs, 2026-11-28: only Overview and Applications (Review) remain.
- * The nine demo-only CRUD tabs (Courses, Notices, Students, Routines,
- * Results, Events, Complaints, Broadcasts, Data & System) were removed:
- * their edits only ever touched sample data in this browser and could
- * never reach a real registrar record, while their copy claimed real
- * operations ("Register New Student", "updated successfully",
- * "Database restored successfully"). The Review tab + outbox drain are
- * untouched.
+ * Tabs (Phase 2 Stage B): Overview, Applications (Review), Students,
+ * Academic, Approvals, Activity — every one backed by real database
+ * records. Routine and Results live on their own admin routes
+ * (/admin/routine, /admin/results), linked from the header, as do
+ * Faculty, Assignments and Marks Sheets. The nine demo-only CRUD tabs
+ * removed 2026-11-28 stay removed.
  */
+const VALID_TABS: AdminTab[] = [
+  "overview",
+  "review",
+  "students",
+  "academic",
+  "approvals",
+  "activity",
+];
+
 export const Route = createFileRoute("/admin/")({
   beforeLoad: async () => {
     let gate;
@@ -53,19 +50,28 @@ export const Route = createFileRoute("/admin/")({
 });
 
 function AdminControlCenterPage() {
-  const [currentTab, setCurrentTab] = useState<AdminTab>("overview");
+  // The tab is read from `?tab=` in the URL (set by the Routine /
+  // Results admin pages when they link back here). It is read from
+  // `window.location` rather than a router `validateSearch`, so adding
+  // it never changes the route's search type for other callers.
+  const initialTab = (): AdminTab => {
+    if (typeof window === "undefined") return "overview";
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    return tab !== null && (VALID_TABS as string[]).includes(tab)
+      ? (tab as AdminTab)
+      : "overview";
+  };
+  const [currentTab, setCurrentTab] = useState<AdminTab>(initialTab);
   // Live count of pending applications, fed by the review queue itself.
   // 0 until the queue loads (or the viewer is not an admin, in which case
   // the review tab shows the access-denied state and the badge stays hidden).
   const [pendingReviewCount, setPendingReviewCount] = useState(0);
 
-  const complaints = useAppStore((state) => state.complaints);
-
   useEffect(() => {
-    // Automatically migrate legacy cached student records to Mubin's updated record
-    if (students.some((s) => s.studentId === "DEMO-2022-0148" || s.name === "Rahim Ahmed")) {
-      saveStudents(INITIAL_STUDENTS);
-    }
+    if (typeof window === "undefined") return;
+    const onPopState = () => setCurrentTab(initialTab());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
   return (
@@ -79,21 +85,21 @@ function AdminControlCenterPage() {
 
       {/* Main Administrative Control Workspace */}
       <main className="flex-1 mx-auto w-full max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-        {currentTab === "overview" && (
-          <AdminOverview
-            onNavigateTab={setCurrentTab}
-            coursesCount={courses.length}
-            noticesCount={notices.length}
-            studentsCount={students.length}
-            sessionsCount={sessions.length}
-            eventsCount={events.length}
-            complaintsCount={complaints.length}
-          />
-        )}
+        {currentTab === "overview" && <AdminOverview onNavigateTab={setCurrentTab} />}
 
         {currentTab === "review" && (
           <AdminReview onPendingCountChange={setPendingReviewCount} />
         )}
+
+        {currentTab === "students" && <AdminStudents />}
+
+        {currentTab === "academic" && <AdminAcademic />}
+
+        {currentTab === "approvals" && (
+          <AdminApprovals onNavigateTab={setCurrentTab} />
+        )}
+
+        {currentTab === "activity" && <AdminActivity />}
       </main>
 
       {/* Admin Footer */}
@@ -103,7 +109,7 @@ function AdminControlCenterPage() {
             UniConnect Registrar &amp; Academic Administration Control Center · Metropolitan University
           </p>
           <p className="type-xs text-muted">
-            Sample data in this browser only — except the Applications queue
+            Every figure and queue on this page comes from the university database
           </p>
         </div>
       </footer>

@@ -149,3 +149,28 @@ services:
         sync: false
       - key: STORAGE_DRIVER
         value: supabase
+      # Google Classroom (Faculty module — OPTIONAL, disabled until
+      # configured). Until all five are set, every Google operation
+      # fails closed with GOOGLE_NOT_CONNECTED and the rest of the
+      # Faculty module keeps working. Owner steps (provider dashboard,
+      # never in chat): see
+      # ~/workspace/goals/uniconnect-platform-build/files/google-classroom-setup.md.
+      # GOOGLE_REDIRECT_URI must match the "Authorized redirect URI"
+      # registered in the Google Cloud Console OAuth client EXACTLY
+      # (workers.dev origin + /api/faculty/google/callback). The
+      # Faculty API mounts at /api/faculty; if that mount ever moves,
+      # this value and the Console entry must move together.
+      # TOKEN_ENCRYPTION_KEY is a 32-byte base64 key
+      # (`openssl rand -base64 32`); the app NEVER generates it.
+      # FACULTY_ALLOWED_EMAIL_DOMAINS is the university domain(s),
+      # comma-separated; EMPTY rejects every faculty domain.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        value: https://uniconnect.tahmidanwarmubin.workers.dev/api/faculty/google/callback
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false
+      - key: FACULTY_ALLOWED_EMAIL_DOMAINS
+        sync: false

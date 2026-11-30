@@ -1,0 +1,709 @@
+/**
+ * Routine Admin — upload / extract / correct / resolve / publish
+ * (Phase 2 Stage B).
+ *
+ * Background-job contract (see the Stage B report): extraction runs in a
+ * fire-and-forget async job on the long-lived Node server
+ * (`startRoutineExtraction` returns immediately with status
+ * `processing`); progress and the outcome are persisted on the
+ * `routine_uploads` row (`status` + `extraction_summary`), and the Admin
+ * UI polls `getRoutineUpload` until the status leaves `processing`.
+ * Routine extraction is pure JavaScript (pdfjs-dist, no server binary)
+ * and fast, so the job normally completes before the first poll. If the
+ * server restarts mid-run the row stays `processing` with a stale `updated_at` — the UI surfaces
+ * that and offers Retry, which re-runs the job. Nothing is ever
+ * auto-published: `publishRoutine` re-validates from the stored rows
+ * and refuses while any error-severity issue remains.
+ *
+ * PDF bytes arrive as base64 from the Admin upload form (the storage
+ * adapter only takes bytes). The PDF is stored in private object storage
+ * as the official source and written to a temp file only for the
+ * extractor, then removed.
+ */
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DbPort } from "../registration/register.server.ts";
+import { requireAdmin, type JsonValue } from "../admin/control-center.server.ts";
+import {
+  extractRoutinePdf,
+  type RoutineEntry,
+  type RoutineExtraction,
+} from "./extract.server.ts";
+import {
+  createSqlRoutineDb,
+  matchRoutineEntries,
+  type RoutineDb,
+} from "./match.server.ts";
+import { validateRoutineEntries } from "./validate.server.ts";
+import {
+  notifyRoutinePublished,
+  runNotificationBestEffort,
+  type DispatchResult,
+  type RoutinePublishedInput,
+} from "../notifications.server.ts";
+
+export type { DbPort };
+
+const MAX_ROUTINE_PDF_BYTES = 20 * 1024 * 1024;
+
+export interface RoutineStorage {
+  put(key: string, body: Uint8Array, contentType: string): Promise<unknown>;
+  get(key: string): Promise<{ body: Uint8Array; contentType: string }>;
+}
+
+export interface RoutineAdminDeps {
+  db?: DbPort;
+  storage?: RoutineStorage;
+  extractRoutine?: (pdfPath: string) => Promise<RoutineExtraction>;
+  routineDb?: RoutineDb;
+  /**
+   * Test seam for the post-publish notification step. Defaults to the
+   * real dispatcher (`notifyRoutinePublished`). The publish itself
+   * never depends on it: `publishRoutineImpl` runs it through
+   * `runNotificationBestEffort` AFTER the version + audit rows have
+   * committed, so a throwing/stubbed dispatcher cannot fail the
+   * publish — the failure is only audited.
+   */
+  notifyPublished?: (
+    db: DbPort,
+    input: RoutinePublishedInput,
+  ) => Promise<DispatchResult>;
+}
+
+async function resolveDb(deps: RoutineAdminDeps): Promise<DbPort> {
+  if (deps.db) return deps.db;
+  const { getSql } = await import("../db.ts");
+  const sql = await getSql();
+  return { query: async (text, params = []) => sql.query(text, params) };
+}
+
+async function resolveStorage(deps: RoutineAdminDeps): Promise<RoutineStorage> {
+  if (deps.storage) return deps.storage;
+  const { getStorage } = await import("../storage.server.ts");
+  return getStorage() as unknown as RoutineStorage;
+}
+
+function toIso(value: unknown): string | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "string") return value;
+  return String(value);
+}
+
+function toNum(value: unknown): number | null {
+  if (value == null) return null;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sanitizeFilename(name: string): string {
+  return name.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120) || "routine.pdf";
+}
+
+export interface RoutineUploadRow {
+  id: string;
+  originalFilename: string;
+  storageKey: string;
+  academicSessionId: string | null;
+  status: string;
+  summary: Record<string, JsonValue>;
+  publishedAt: string | null;
+  publishedBy: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export function rowToUpload(r: Record<string, unknown>): RoutineUploadRow {
+  return {
+    id: String(r.id),
+    originalFilename: String(r.original_filename),
+    storageKey: String(r.storage_key),
+    academicSessionId: (r.academic_session_id as string | null) ?? null,
+    status: String(r.status),
+    summary:
+      typeof r.extraction_summary === "object" && r.extraction_summary !== null
+        ? (r.extraction_summary as unknown as Record<string, JsonValue>)
+        : {},
+    publishedAt: toIso(r.published_at),
+    publishedBy: (r.published_by as string | null) ?? null,
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
+async function loadUpload(
+  db: DbPort,
+  uploadId: string,
+): Promise<Record<string, unknown>> {
+  const rows = await db.query(
+    `select * from routine_uploads where id = $1 limit 1`,
+    [uploadId],
+  );
+  if (!rows[0]) throw new Error("NOT_FOUND: routine upload not found.");
+  return rows[0];
+}
+
+export async function createRoutineUploadImpl(
+  adminUserId: string,
+  input: { filename: string; base64: string; academicSessionId?: string | null },
+  deps: RoutineAdminDeps = {},
+): Promise<{ uploadId: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const filename = sanitizeFilename(input.filename || "routine.pdf");
+  if (!/\.pdf$/i.test(filename)) {
+    throw new Error("INVALID_FILE: only PDF files can be uploaded as a routine.");
+  }
+  let body: Buffer;
+  try {
+    body = Buffer.from(input.base64, "base64");
+  } catch {
+    throw new Error("INVALID_FILE: the uploaded file could not be decoded.");
+  }
+  if (body.byteLength === 0 || body.byteLength > MAX_ROUTINE_PDF_BYTES) {
+    throw new Error(
+      `INVALID_FILE: routine PDF must be between 1 byte and ${MAX_ROUTINE_PDF_BYTES / 1024 / 1024} MiB.`,
+    );
+  }
+  if (body[0] !== 0x25 || body[1] !== 0x50 || body[2] !== 0x44 || body[3] !== 0x46) {
+    throw new Error("INVALID_FILE: the uploaded file is not a PDF (missing %PDF header).");
+  }
+  const sessionId = input.academicSessionId?.trim() || null;
+  if (sessionId) {
+    const s = await db.query(
+      `select id from academic_sessions where id = $1 limit 1`,
+      [sessionId],
+    );
+    if (!s[0]) throw new Error("NOT_FOUND: academic session not found.");
+  }
+  const id = randomUUID();
+  const storageKey = `routine-uploads/${id}/${filename}`;
+  const storage = await resolveStorage(deps);
+  await storage.put(storageKey, new Uint8Array(body), "application/pdf");
+  await db.query(
+    `insert into routine_uploads (id, uploaded_by, original_filename, storage_key, academic_session_id, status)
+     values ($1, $2, $3, $4, $5, 'uploaded')`,
+    [id, adminUserId, filename, storageKey, sessionId],
+  );
+  return { uploadId: id };
+}
+
+export async function listRoutineUploadsImpl(
+  adminUserId: string,
+  deps: RoutineAdminDeps = {},
+): Promise<{ uploads: RoutineUploadRow[] }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select * from routine_uploads order by created_at desc limit 50`,
+  );
+  return { uploads: rows.map(rowToUpload) };
+}
+
+/**
+ * Run the extraction job for one upload (called fire-and-forget by
+ * `startRoutineExtractionImpl`; tests call it directly and await it).
+ * Idempotent on retry: previously stored entries for the upload are
+ * replaced. An extraction failure fails CLOSED: status `failed` with
+ * the plain-language reason in the summary — never an empty extraction
+ * presented as success.
+ */
+export async function runRoutineExtraction(
+  uploadId: string,
+  deps: RoutineAdminDeps = {},
+): Promise<{ status: string; total: number }> {
+  const db = await resolveDb(deps);
+  const upload = await loadUpload(db, uploadId);
+  const sessionId = (upload.academic_session_id as string | null) ?? null;
+  const storageKey = String(upload.storage_key);
+  await db.query(
+    `update routine_uploads set status = 'processing',
+       extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
+    [uploadId, JSON.stringify({ progress: 0, stage: "extracting" })],
+  );
+  try {
+    const storage = await resolveStorage(deps);
+    const { body } = await storage.get(storageKey);
+    const dir = await mkdtemp(join(tmpdir(), "routine-admin-"));
+    const pdfPath = join(dir, "routine.pdf");
+    try {
+      await writeFile(pdfPath, body);
+      const extract = deps.extractRoutine ?? extractRoutinePdf;
+      const extraction = await extract(pdfPath);
+      const routineDb = deps.routineDb ?? createSqlRoutineDb();
+      const { entries, summary } = await matchRoutineEntries(
+        extraction.entries,
+        routineDb,
+        sessionId,
+      );
+      const report = validateRoutineEntries(entries);
+      await db.query(`delete from routine_entries where routine_upload_id = $1`, [
+        uploadId,
+      ]);
+      for (const e of entries) {
+        await db.query(
+          `insert into routine_entries
+             (routine_upload_id, course_offering_id, day_of_week, start_time, end_time,
+              room, batch_id, section_id, faculty_profile_id,
+              course_code_raw, course_short_form_raw, faculty_short_form_raw, room_raw,
+              match_status, match_notes)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          [
+            uploadId,
+            e.courseOfferingId,
+            e.dayOfWeek,
+            e.startTime,
+            e.endTime,
+            e.room,
+            e.batchId,
+            e.sectionId,
+            e.facultyProfileId,
+            null,
+            e.courseShortForm,
+            e.facultyShortForm,
+            e.room,
+            e.matchStatus,
+            e.matchNotes,
+          ],
+        );
+      }
+      await db.query(
+        `update routine_uploads set status = 'extracted',
+           extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
+        [
+          uploadId,
+          JSON.stringify({
+            progress: 100,
+            stage: "extracted",
+            total: summary.total,
+            matched: summary.matched,
+            unknownCourse: summary.unknownCourse,
+            unknownFaculty: summary.unknownFaculty,
+            missingBatchSection: summary.missingBatchSection,
+            ambiguous: summary.ambiguous,
+            warnings: extraction.warnings,
+            validationErrors: report.errors,
+            validationWarnings: report.warnings,
+            publishable: report.publishable,
+            university: extraction.university,
+            sessionName: extraction.sessionName,
+            days: extraction.days,
+            slots: extraction.slots,
+          }),
+        ],
+      );
+      return { status: "extracted", total: summary.total };
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Routine extraction failed.";
+    await db
+      .query(
+        `update routine_uploads set status = 'failed',
+           extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
+        [
+          uploadId,
+          JSON.stringify({ progress: 0, stage: "failed", error: message }),
+        ],
+      )
+      .catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function startRoutineExtractionImpl(
+  adminUserId: string,
+  uploadId: string,
+  deps: RoutineAdminDeps = {},
+): Promise<{ uploadId: string; status: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const upload = await loadUpload(db, uploadId);
+  const status = String(upload.status);
+  if (!["uploaded", "failed", "extracted"].includes(status)) {
+    throw new Error(
+      `INVALID_STATUS: extraction can only start from an uploaded, failed or extracted upload (current: ${status}).`,
+    );
+  }
+  // Fire-and-forget on the long-lived Node server; the row carries the
+  // outcome and the UI polls it. The promise never rejects unobserved.
+  void runRoutineExtraction(uploadId, deps).catch((err: unknown) => {
+    console.error(
+      `[routine] background extraction failed for upload ${uploadId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  });
+  return { uploadId, status: "processing" };
+}
+
+export interface RoutineEntryRow {
+  id: string;
+  dayOfWeek: number;
+  startTime: string;
+  endTime: string;
+  room: string | null;
+  batchNo: number | null;
+  batchLabel: string | null;
+  section: string | null;
+  courseShortForm: string | null;
+  facultyShortForm: string | null;
+  courseOfferingId: string | null;
+  facultyProfileId: string | null;
+  matchStatus: string;
+  matchNotes: string | null;
+}
+
+export interface RoutinePreview {
+  upload: RoutineUploadRow;
+  entries: RoutineEntryRow[];
+  validation: ReturnType<typeof validateRoutineEntries>;
+  versions: {
+    id: string;
+    versionNo: number;
+    publishedAt: string | null;
+    publishedBy: string | null;
+    isCurrent: boolean;
+  }[];
+}
+
+export async function getRoutineUploadImpl(
+  adminUserId: string,
+  uploadId: string,
+  deps: RoutineAdminDeps = {},
+): Promise<RoutinePreview> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const upload = rowToUpload(await loadUpload(db, uploadId));
+  const rows = await db.query(
+    `select re.*, b.batch_no, s.name as section_name
+     from routine_entries re
+     left join batches b on b.id = re.batch_id
+     left join sections s on s.id = re.section_id
+     where re.routine_upload_id = $1
+     order by re.day_of_week, re.start_time, b.batch_no, s.name`,
+    [uploadId],
+  );
+  const entries: RoutineEntryRow[] = rows.map((r) => ({
+    id: String(r.id),
+    dayOfWeek: toNum(r.day_of_week) ?? 0,
+    startTime: String(r.start_time),
+    endTime: String(r.end_time),
+    room: (r.room as string | null) ?? null,
+    batchNo: toNum(r.batch_no),
+    batchLabel:
+      r.batch_no == null
+        ? null
+        : `${r.batch_no} ${(r.section_name as string | null) ?? ""}`.trim(),
+    section: (r.section_name as string | null) ?? null,
+    courseShortForm: (r.course_short_form_raw as string | null) ?? null,
+    facultyShortForm: (r.faculty_short_form_raw as string | null) ?? null,
+    courseOfferingId: (r.course_offering_id as string | null) ?? null,
+    facultyProfileId: (r.faculty_profile_id as string | null) ?? null,
+    matchStatus: String(r.match_status),
+    matchNotes: (r.match_notes as string | null) ?? null,
+  }));
+  // Re-validate from the stored rows (the source of truth at publish
+  // time, after any Admin corrections). Slot index is derived from the
+  // distinct start times, since the table stores times, not indexes.
+  const slotOrder = [...new Set(entries.map((e) => e.startTime))].sort();
+  const validation = validateRoutineEntries(
+    entries.map((e) => ({
+      // Entries whose batch/section did not resolve get a unique key:
+      // they already carry a missing_batch_section error, and sharing
+      // an empty key would false-report them as duplicates of each
+      // other.
+      batchNo: e.batchNo == null ? `unresolved-${e.id}` : String(e.batchNo),
+      batchLabel: e.batchLabel ?? "",
+      section: e.section ?? `unresolved-${e.id}`,
+      studentCount: null,
+      dayOfWeek: e.dayOfWeek,
+      dayName: (["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"] as const)[e.dayOfWeek] ?? "Sunday",
+      slotIndex: slotOrder.indexOf(e.startTime),
+      startTime: e.startTime,
+      endTime: e.endTime,
+      courseShortForm: e.courseShortForm ?? "",
+      room: e.room,
+      facultyShortForm: e.facultyShortForm,
+      rawCourse: e.courseShortForm ?? "",
+      rawRoom: e.room,
+      rawFaculty: e.facultyShortForm,
+      page: 1,
+      matchStatus: e.matchStatus,
+    })),
+  );
+  const versions: RoutinePreview["versions"] = [];
+  if (upload.academicSessionId) {
+    const vRows = await db.query(
+      `select id, version_no, published_at, published_by, is_current
+       from routine_versions where academic_session_id = $1 order by version_no desc`,
+      [upload.academicSessionId],
+    );
+    for (const v of vRows) {
+      versions.push({
+        id: String(v.id),
+        versionNo: toNum(v.version_no) ?? 0,
+        publishedAt: toIso(v.published_at),
+        publishedBy: (v.published_by as string | null) ?? null,
+        isCurrent: v.is_current === true,
+      });
+    }
+  }
+  return { upload, entries, validation, versions };
+}
+
+/**
+ * Admin correction of one entry: the raw short forms are re-matched
+ * against the academic DB, so a correction can only become `matched`
+ * when the course, faculty and batch/section really exist. The
+ * correction is audited.
+ */
+export async function correctRoutineEntryImpl(
+  adminUserId: string,
+  input: {
+    entryId: string;
+    courseShortForm?: string;
+    room?: string | null;
+    facultyShortForm?: string | null;
+    reason?: string;
+  },
+  deps: RoutineAdminDeps = {},
+): Promise<{ entryId: string; matchStatus: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select re.*, ru.academic_session_id, b.batch_no, s.name as section_name
+     from routine_entries re
+     join routine_uploads ru on ru.id = re.routine_upload_id
+     left join batches b on b.id = re.batch_id
+     left join sections s on s.id = re.section_id
+     where re.id = $1 limit 1`,
+    [input.entryId],
+  );
+  const row = rows[0];
+  if (!row) throw new Error("NOT_FOUND: routine entry not found.");
+  if (String((await loadUpload(db, String(row.routine_upload_id))).status) === "published") {
+    throw new Error("INVALID_STATUS: entries of a published upload cannot be corrected — upload a new routine instead.");
+  }
+  const course = (input.courseShortForm ?? String(row.course_short_form_raw ?? "")).trim();
+  const room = input.room !== undefined ? (input.room?.trim() || null) : ((row.room as string | null) ?? null);
+  const faculty = (input.facultyShortForm ?? String(row.faculty_short_form_raw ?? "")).trim() || null;
+  if (!course) throw new Error("INVALID_INPUT: course short form is required.");
+  const entry: RoutineEntry = {
+    batchNo: String(row.batch_no ?? ""),
+    batchLabel: `${row.batch_no ?? ""} ${(row.section_name as string | null) ?? ""}`.trim(),
+    section: (row.section_name as string | null) ?? "",
+    studentCount: null,
+    dayOfWeek: toNum(row.day_of_week) ?? 0,
+    dayName: (["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"] as const)[toNum(row.day_of_week) ?? 0] ?? "Sunday",
+    slotIndex: 0,
+    startTime: String(row.start_time),
+    endTime: String(row.end_time),
+    courseShortForm: course,
+    room,
+    facultyShortForm: faculty,
+    rawCourse: course,
+    rawRoom: room,
+    rawFaculty: faculty,
+    page: 1,
+  };
+  const routineDb = deps.routineDb ?? createSqlRoutineDb();
+  const { entries } = await matchRoutineEntries(
+    [entry],
+    routineDb,
+    (row.academic_session_id as string | null) ?? null,
+  );
+  const matched = entries[0];
+  await db.query(
+    `update routine_entries
+        set course_short_form_raw = $2, room = $3, room_raw = $3,
+            faculty_short_form_raw = $4, faculty_profile_id = $5,
+            course_offering_id = $6, batch_id = $7, section_id = $8,
+            match_status = $9, match_notes = $10,
+            corrected_by = $11, corrected_at = now()
+      where id = $1`,
+    [
+      input.entryId,
+      course,
+      room,
+      faculty,
+      matched.facultyProfileId,
+      matched.courseOfferingId,
+      matched.batchId,
+      matched.sectionId,
+      matched.matchStatus,
+      matched.matchNotes,
+      adminUserId,
+    ],
+  );
+  await db.query(
+    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+     values ($1, 'routine_entry.corrected', null, 'routine_entry', $2, $3::jsonb, now())`,
+    [
+      adminUserId,
+      input.entryId,
+      JSON.stringify({
+        reason: (input.reason ?? "").trim() || null,
+        courseShortForm: course,
+        room,
+        facultyShortForm: faculty,
+      }),
+    ],
+  );
+  return { entryId: input.entryId, matchStatus: matched.matchStatus };
+}
+
+/**
+ * Resolve one validation conflict: delete the offending entry, or move
+ * it to a different room. The entry (not the whole upload) is the unit
+ * of resolution, and the resolution is audited with the reason.
+ */
+export async function resolveRoutineConflictImpl(
+  adminUserId: string,
+  input: { entryId: string; action: "delete_entry" | "change_room"; newRoom?: string; reason?: string },
+  deps: RoutineAdminDeps = {},
+): Promise<{ entryId: string; action: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select re.id, re.routine_upload_id, ru.status as upload_status
+     from routine_entries re
+     join routine_uploads ru on ru.id = re.routine_upload_id
+     where re.id = $1 limit 1`,
+    [input.entryId],
+  );
+  if (!rows[0]) throw new Error("NOT_FOUND: routine entry not found.");
+  if (String(rows[0].upload_status) === "published") {
+    throw new Error("INVALID_STATUS: entries of a published upload cannot be changed — upload a new routine instead.");
+  }
+  const reason = (input.reason ?? "").trim();
+  if (input.action === "delete_entry") {
+    await db.query(`delete from routine_entries where id = $1`, [input.entryId]);
+  } else {
+    const newRoom = (input.newRoom ?? "").trim();
+    if (!newRoom) throw new Error("INVALID_INPUT: a new room is required to move the class.");
+    await db.query(
+      `update routine_entries set room = $2, room_raw = $2, corrected_by = $3, corrected_at = now() where id = $1`,
+      [input.entryId, newRoom, adminUserId],
+    );
+  }
+  await db.query(
+    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+     values ($1, 'routine_conflict.resolved', null, 'routine_entry', $2, $3::jsonb, now())`,
+    [
+      adminUserId,
+      input.entryId,
+      JSON.stringify({ action: input.action, newRoom: input.newRoom ?? null, reason: reason || null }),
+    ],
+  );
+  return { entryId: input.entryId, action: input.action };
+}
+
+/**
+ * Publish: re-validate from the stored rows and refuse while any
+ * error-severity issue remains (that includes the 8 genuine conflicts
+ * in the supplied Autumn 2026 routine until Admin resolves them), while
+ * any entry is unmatched, or while any entry has no course offering.
+ * On success a new `routine_versions` row becomes the session's current
+ * version; the previous current version stays in history.
+ */
+export async function publishRoutineImpl(
+  adminUserId: string,
+  uploadId: string,
+  deps: RoutineAdminDeps = {},
+): Promise<{ versionNo: number; entries: number }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const preview = await getRoutineUploadImpl(adminUserId, uploadId, { db });
+  const { upload, entries, validation } = preview;
+  if (upload.status === "published") {
+    throw new Error("ALREADY_PUBLISHED: this upload is already published.");
+  }
+  if (!upload.academicSessionId) {
+    throw new Error("PUBLISH_BLOCKED: no academic session is set for this upload — set one before publishing.");
+  }
+  if (entries.length === 0) {
+    throw new Error("PUBLISH_BLOCKED: this upload has no entries to publish.");
+  }
+  if (!validation.publishable) {
+    const first = validation.issues
+      .filter((i) => i.severity === "error")
+      .slice(0, 5)
+      .map((i) => i.message)
+      .join("; ");
+    throw new Error(
+      `PUBLISH_BLOCKED: ${validation.errors} error(s) remain — resolve them before publishing. ${first}`,
+    );
+  }
+  const unmatched = entries.filter((e) => e.matchStatus !== "matched");
+  if (unmatched.length > 0) {
+    throw new Error(
+      `PUBLISH_BLOCKED: ${unmatched.length} entr${unmatched.length === 1 ? "y is" : "ies are"} not matched — correct them before publishing. Uncertain records are never auto-published.`,
+    );
+  }
+  const noOffering = entries.filter((e) => !e.courseOfferingId);
+  if (noOffering.length > 0) {
+    throw new Error(
+      `PUBLISH_BLOCKED: ${noOffering.length} matched entr${noOffering.length === 1 ? "y has" : "ies have"} no course offering — create the offering in Academic management first.`,
+    );
+  }
+  const maxRows = await db.query(
+    `select coalesce(max(version_no), 0)::int as max_no from routine_versions where academic_session_id = $1`,
+    [upload.academicSessionId],
+  );
+  const versionNo = (toNum(maxRows[0]?.max_no) ?? 0) + 1;
+  // Insert the new version as NOT current first, then flip current in
+  // ONE statement. The old sequence (clear-all-current, then insert)
+  // left a window with no current version — and if the insert failed
+  // (e.g. a concurrent publish won the same version_no), the session
+  // was left with NO current version at all. With the flip, a failed
+  // insert changes nothing and exactly one version is current.
+  const inserted = await db.query(
+    `insert into routine_versions (academic_session_id, routine_upload_id, version_no, published_by, is_current)
+     values ($1, $2, $3, $4, false) returning id`,
+    [upload.academicSessionId, uploadId, versionNo, adminUserId],
+  );
+  const newVersionId = String(inserted[0].id);
+  await db.query(
+    `update routine_versions set is_current = (id = $2) where academic_session_id = $1`,
+    [upload.academicSessionId, newVersionId],
+  );
+  await db.query(
+    `update routine_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
+    [uploadId, adminUserId],
+  );
+  await db.query(
+    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+     values ($1, 'routine.published', null, 'routine_upload', $2, $3::jsonb, now())`,
+    [
+      adminUserId,
+      uploadId,
+      JSON.stringify({ versionNo, entries: entries.length, sessionId: upload.academicSessionId }),
+    ],
+  );
+  // Notification AFTER the publish committed (version + upload +
+  // audit rows above). Best effort only: a dispatcher failure is
+  // audited as `notification.failed` and swallowed — it can never
+  // roll back or report this publish as failed.
+  const notify = deps.notifyPublished ?? notifyRoutinePublished;
+  await runNotificationBestEffort(
+    db,
+    () =>
+      notify(db, {
+        uploadId,
+        versionNo,
+        entries: entries.length,
+        sessionId: upload.academicSessionId,
+      }),
+    {
+      actorUserId: adminUserId,
+      targetType: "routine_upload",
+      targetId: uploadId,
+      detail: `routine_published version ${versionNo}`,
+    },
+  );
+  return { versionNo, entries: entries.length };
+}

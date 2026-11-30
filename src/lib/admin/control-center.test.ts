@@ -1,0 +1,211 @@
+/**
+ * Admin Control Center server tests (Phase 2 Stage B).
+ *
+ * Fresh PGLite per file, synthetic data only. The real application
+ * c25b3803 is never referenced.
+ */
+import { describe, it, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { createTestPglite, type TestPglite } from "../test-pglite.ts";
+import type { DbPort } from "../registration/register.server.ts";
+import {
+  deleteAcademicImpl,
+  getOverviewImpl,
+  getPoliciesImpl,
+  getStudentDetailImpl,
+  listAcademicImpl,
+  listActivityImpl,
+  listApprovalsImpl,
+  listStudentsImpl,
+  saveAcademicImpl,
+  setPolicyImpl,
+  setStudentStatusImpl,
+} from "./control-center.server.ts";
+
+let t: TestPglite;
+let db: DbPort;
+const ADMIN = "admin-1";
+const STUDENT = "student-1";
+const STUDENT2 = "student-2";
+
+async function seed() {
+  t = await createTestPglite();
+  db = { query: async (text, params = []) => t.sql.query(text, params) };
+  await t.pg.exec(`
+    insert into "user"(id, name, email, "emailVerified") values
+      ('${ADMIN}','Admin One','admin@e2e-test.example', true),
+      ('${STUDENT}','Test One','one@e2e-test.example', true),
+      ('${STUDENT2}','Test Two','two@e2e-test.example', true),
+      ('fac-1','Faculty One','fac@e2e-test.example', true);
+    insert into admin_roles(user_id, role, university) values ('${ADMIN}','platform_admin', null);
+    insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
+      values ('${STUDENT}','Test One','01000000001','one@e2e-test.example','Metropolitan University','CSE','60','232-115-001','active'),
+             ('${STUDENT2}','Test Two','01000000002','two@e2e-test.example','Metropolitan University','CSE','60','232-115-002','pending_review');
+    insert into verification_requests(id, user_id, status) values ('vr-1','${STUDENT2}','pending_review');
+    insert into departments(id, name, code) values ('d1','Computer Science & Engineering','CSE');
+    insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
+    insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th');
+    insert into sections(id, batch_id, name) values ('s60a','b60','A');
+    insert into academic_sessions(id, name, term, year, status) values ('as1','Autumn 2026','Autumn',2026,'active');
+    insert into courses(id, code, title, short_form, credit) values ('c1','CSE-134','Data Structure Lab','DSP',1.5);
+    insert into faculty_profiles(id, user_id, short_form, approval_status) values ('fp1','fac-1','SAS','PENDING');
+    insert into audit_logs(actor_user_id, action, target_user_id, target_type, target_id, created_at)
+      values ('${ADMIN}','APPLICATION_APPROVED','${STUDENT2}','verification_request','vr-1', now());
+    insert into email_outbox(id, recipient, subject, purpose, template, status, last_error)
+      values ('eo-1','x@e2e-test.example','Test','rejection','rejection','failed','provider refused');
+  `);
+}
+
+describe("control center overview", () => {
+  beforeEach(seed);
+
+  it("returns real counts from the DB, never invented figures", async () => {
+    const o = await getOverviewImpl(ADMIN, { db });
+    assert.equal(o.counts.studentsTotal, 2);
+    assert.equal(o.counts.studentsActive, 1);
+    assert.equal(o.counts.studentsPending, 1);
+    assert.equal(o.counts.facultyPending, 1);
+    assert.equal(o.counts.departments, 1);
+    assert.equal(o.counts.batches, 1);
+    assert.equal(o.counts.sections, 1);
+    assert.equal(o.counts.courses, 1);
+    assert.equal(o.counts.academicSessions, 1);
+    assert.equal(o.counts.pendingApprovals, 2); // 1 registration + 1 faculty
+    assert.equal(o.failedNotifications.length, 1);
+    assert.equal(o.failedNotifications[0].recipient, "x@e2e-test.example");
+    assert.equal(o.recentActivity.length, 1);
+    assert.equal(o.recentActivity[0].action, "APPLICATION_APPROVED");
+    assert.equal(o.policiesMissing.length, 3);
+    assert.ok(o.warnings.some((w) => w.includes("CGPA finalisation is blocked")));
+    assert.ok(o.warnings.some((w) => w.includes("No routine is currently published")));
+    await t.pg.close();
+  });
+
+  it("refuses a non-admin with 403", async () => {
+    await assert.rejects(getOverviewImpl(STUDENT, { db }), /Forbidden/);
+    await t.pg.close();
+  });
+});
+
+describe("student management", () => {
+  beforeEach(seed);
+
+  it("searches by name/ID/email and filters by status", async () => {
+    const all = await listStudentsImpl(ADMIN, {}, { db });
+    assert.equal(all.total, 2);
+    const byId = await listStudentsImpl(ADMIN, { q: "232-115-002" }, { db });
+    assert.equal(byId.total, 1);
+    assert.equal(byId.items[0].name, "Test Two");
+    const active = await listStudentsImpl(ADMIN, { status: "active" }, { db });
+    assert.equal(active.total, 1);
+    const dept = await listStudentsImpl(ADMIN, { department: "CSE", batch: "60" }, { db });
+    assert.equal(dept.total, 2);
+    await t.pg.close();
+  });
+
+  it("suspends an active student and reactivates a suspended one", async () => {
+    const suspended = await setStudentStatusImpl(
+      ADMIN,
+      { userId: STUDENT, action: "suspend", reason: "test suspension" },
+      { db },
+    );
+    assert.equal(suspended.status, "suspended");
+    const detail = await getStudentDetailImpl(ADMIN, STUDENT, { db });
+    assert.equal(detail.status, "suspended");
+    assert.equal(detail.activity[0].action, "student.suspended");
+    const reactivated = await setStudentStatusImpl(
+      ADMIN,
+      { userId: STUDENT, action: "reactivate", reason: "appeal upheld" },
+      { db },
+    );
+    assert.equal(reactivated.status, "active");
+    await assert.rejects(
+      setStudentStatusImpl(ADMIN, { userId: STUDENT2, action: "reactivate" }, { db }),
+      /STUDENT_NOT_SUSPENDED/,
+    );
+    await t.pg.close();
+  });
+
+  it("student detail shows requests, enrollments and published-result count", async () => {
+    const detail = await getStudentDetailImpl(ADMIN, STUDENT2, { db });
+    assert.equal(detail.requests.length, 1);
+    assert.equal(detail.requests[0].status, "pending_review");
+    assert.equal(detail.publishedResultCount, 0);
+    await t.pg.close();
+  });
+});
+
+describe("academic management + policies", () => {
+  beforeEach(seed);
+
+  it("creates, updates and lists departments; refuses to delete a session", async () => {
+    const created = await saveAcademicImpl(
+      ADMIN,
+      { kind: "department", fields: { name: "EEE", code: "EEE" } },
+      { db },
+    );
+    assert.ok(created.id);
+    const list = await listAcademicImpl(ADMIN, { kind: "department" }, { db });
+    assert.equal(list.total, 2);
+    await saveAcademicImpl(
+      ADMIN,
+      { kind: "department", id: created.id, fields: { name: "Electrical & Electronic Engineering" } },
+      { db },
+    );
+    const after = await listAcademicImpl(ADMIN, { kind: "department", q: "Electrical" }, { db });
+    assert.equal(after.total, 1);
+    await assert.rejects(
+      deleteAcademicImpl(ADMIN, { kind: "session", id: "as1" }, { db }),
+      /DELETE_REFUSED/,
+    );
+    const deleted = await deleteAcademicImpl(ADMIN, { kind: "department", id: created.id }, { db });
+    assert.equal(deleted.id, created.id);
+    await t.pg.close();
+  });
+
+  it("rejects a malformed grading scale and accepts a complete policy set", async () => {
+    await assert.rejects(
+      setPolicyImpl(ADMIN, { key: "grading_scale", value: { scale: [] } }, { db }),
+      /INVALID_POLICY/,
+    );
+    await setPolicyImpl(
+      ADMIN,
+      {
+        key: "grading_scale",
+        value: {
+          scale: [{ grade: "A+", point: 4 }, { grade: "F", point: 0 }],
+          passing_grades: ["A+"],
+          retake: "latest",
+          max_point: 4,
+        },
+      },
+      { db },
+    );
+    await setPolicyImpl(ADMIN, { key: "pass_mark", value: { minimum_grade: "D" } }, { db });
+    await setPolicyImpl(ADMIN, { key: "retake_policy", value: { mode: "latest" } }, { db });
+    const policies = await getPoliciesImpl(ADMIN, { db });
+    assert.equal(policies.missing.length, 0);
+    assert.equal(policies.policies.length, 3);
+    await t.pg.close();
+  });
+
+  it("approval center aggregates real workflows only", async () => {
+    const { items } = await listApprovalsImpl(ADMIN, { db });
+    const kinds = items.map((i) => i.kind);
+    assert.ok(kinds.includes("registration"));
+    assert.ok(kinds.includes("faculty_approval"));
+    const reg = items.find((i) => i.kind === "registration");
+    assert.equal(reg?.status, "pending_review");
+    assert.ok(reg?.title.includes("Test Two"));
+    await t.pg.close();
+  });
+
+  it("activity log lists audit rows newest first", async () => {
+    const log = await listActivityImpl(ADMIN, {}, { db });
+    assert.equal(log.total, 1);
+    assert.equal(log.items[0].action, "APPLICATION_APPROVED");
+    const filtered = await listActivityImpl(ADMIN, { action: "NOPE" }, { db });
+    assert.equal(filtered.total, 0);
+    await t.pg.close();
+  });
+});

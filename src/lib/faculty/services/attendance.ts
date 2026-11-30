@@ -1,0 +1,134 @@
+import type { Principal } from '../adapters/interfaces.ts';
+import { conflict, forbidden, locked, validation } from '../domain/errors.ts';
+import { formatHundredths as fmt } from '../domain/decimal.ts';
+import { attendancePercentage, calcAttendanceMarks } from '../domain/marks.ts';
+import { isoDate, oneOf, str } from '../domain/validation.ts';
+import { ensureObject, newId } from '../util.ts';
+import type { Deps } from './context.ts';
+import { requireCourseOwnerOrAdmin, requireOwnedSectionCourse } from './guards.ts';
+import { assertEditable, ensureSheet, recomputeSheet } from './marksSheet.ts';
+
+const ATT = ['PRESENT', 'ABSENT'] as const;
+
+export async function getDay(deps: Deps, p: Principal | null, courseId: string, dateIn: unknown) {
+  const { course } = await requireOwnedSectionCourse(deps, p, courseId);
+  const date = isoDate(dateIn);
+  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const session: any = await deps.db.get('SELECT * FROM fac_attendance_sessions WHERE section_course_id = ? AND session_date = ?', [courseId, date]);
+  const recs = session ? await deps.db.all<any>('SELECT student_ref, status FROM fac_attendance_records WHERE session_id = ?', [session.id]) : [];
+  const sheet: any = await deps.db.get('SELECT status FROM fac_marks_sheets WHERE section_course_id = ?', [courseId]);
+  const map = new Map(recs.map((r) => [r.student_ref, r.status]));
+  return {
+    date,
+    session: session ? { status: session.status, cancelReason: session.cancel_reason ?? null, cancelledAt: session.cancelled_at ?? null, reopenedAt: session.reopened_at ?? null, hasRecords: recs.length > 0 } : null,
+    students: roster.map((s) => ({ studentRef: s.studentRef, studentId: s.studentNumber, name: s.name, status: (map.get(s.studentRef) as string | undefined) ?? null })),
+    locked: sheet?.status === 'SUBMITTED_TO_ADMIN',
+  };
+}
+
+export async function saveAttendance(deps: Deps, p: Principal | null, courseId: string, body: unknown) {
+  const { principal, course } = await requireOwnedSectionCourse(deps, p, courseId);
+  const b = ensureObject(body);
+  const date = isoDate(b.date);
+  if (!Array.isArray(b.records) || b.records.length === 0) throw validation('records must be a non-empty array');
+  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const rosterRefs = new Set(roster.map((s) => s.studentRef));
+  const seen = new Map<string, 'PRESENT' | 'ABSENT'>();
+  for (const [i, raw] of (b.records as unknown[]).entries()) {
+    const r = ensureObject(raw);
+    if (typeof r.studentRef !== 'string' || !rosterRefs.has(r.studentRef)) throw validation(`records[${i}]: student is not enrolled in this section`);
+    if (seen.has(r.studentRef)) throw validation(`records[${i}]: duplicate student`);
+    seen.set(r.studentRef, oneOf(r.status, ATT, `records[${i}].status`));
+  }
+  if (seen.size !== rosterRefs.size) throw validation('Attendance must be marked (Present or Absent) for every enrolled student');
+  const now = deps.clock.now().toISOString();
+
+  const sessionId = await deps.db.transaction(async (tx) => {
+    assertEditable(await ensureSheet(tx, courseId, now));
+    let s: any = await tx.get('SELECT * FROM fac_attendance_sessions WHERE section_course_id = ? AND session_date = ?', [courseId, date]);
+    if (s?.status === 'CANCELLED') throw locked('This class is cancelled. Reopen it before recording attendance.');
+    if (!s) {
+      const id = newId();
+      await tx.run(`INSERT INTO fac_attendance_sessions(id,section_course_id,session_date,status,created_by,created_at,updated_at) VALUES (?,?,?,'HELD',?,?,?)`, [id, courseId, date, principal.userId, now, now]);
+      s = { id };
+    } else await tx.run('UPDATE fac_attendance_sessions SET updated_at = ? WHERE id = ?', [now, s.id]);
+    for (const [ref, status] of seen) {
+      await tx.run(`INSERT INTO fac_attendance_records(id,session_id,student_ref,status) VALUES (?,?,?,?) ON CONFLICT(session_id, student_ref) DO UPDATE SET status = excluded.status`, [newId(), s.id, ref, status]);
+    }
+    await recomputeSheet(tx, course, roster, now);
+    return s.id as string;
+  });
+  const present = [...seen.values()].filter((v) => v === 'PRESENT').length;
+  await deps.audit.write({ actorUserId: principal.userId, actorRole: principal.role, action: 'ATTENDANCE_SAVED', entityType: 'attendance_session', entityId: sessionId, metadata: { date, present, absent: seen.size - present } });
+  return { sessionId, date, present, absent: seen.size - present };
+}
+
+export async function cancelClass(deps: Deps, p: Principal | null, courseId: string, body: unknown) {
+  const { principal, course } = await requireOwnedSectionCourse(deps, p, courseId);
+  const b = ensureObject(body);
+  const date = isoDate(b.date);
+  const reason = str(b.reason, 'Reason', { optional: true, max: 300 }) || null;
+  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const now = deps.clock.now().toISOString();
+  const id = await deps.db.transaction(async (tx) => {
+    assertEditable(await ensureSheet(tx, courseId, now));
+    const s: any = await tx.get('SELECT * FROM fac_attendance_sessions WHERE section_course_id = ? AND session_date = ?', [courseId, date]);
+    let id: string;
+    if (!s) {
+      id = newId();
+      await tx.run(`INSERT INTO fac_attendance_sessions(id,section_course_id,session_date,status,cancel_reason,cancelled_by,cancelled_at,created_by,created_at,updated_at) VALUES (?,?,?,'CANCELLED',?,?,?,?,?,?)`,
+        [id, courseId, date, reason, principal.userId, now, principal.userId, now, now]);
+    } else {
+      if (s.status === 'CANCELLED') throw conflict('This class is already cancelled');
+      id = s.id; // any attendance already recorded is preserved but no longer counts while cancelled
+      await tx.run(`UPDATE fac_attendance_sessions SET status='CANCELLED', cancel_reason=?, cancelled_by=?, cancelled_at=?, updated_at=? WHERE id=?`, [reason, principal.userId, now, now, id]);
+    }
+    await recomputeSheet(tx, course, roster, now);
+    return id;
+  });
+  await deps.audit.write({ actorUserId: principal.userId, actorRole: principal.role, action: 'CLASS_CANCELLED', entityType: 'attendance_session', entityId: id, metadata: { date, reason } });
+  return { sessionId: id, date, status: 'CANCELLED' as const };
+}
+
+/** Explicit reopen. Who may do this is configurable (config.reopenRoles); a reason is mandatory and audited. */
+export async function reopenClass(deps: Deps, p: Principal | null, courseId: string, body: unknown) {
+  const { principal, course } = await requireCourseOwnerOrAdmin(deps, p, courseId, deps.config.reopenRoles);
+  const b = ensureObject(body);
+  const date = isoDate(b.date);
+  const reason = str(b.reason, 'Reason for reopening', { min: 3, max: 300 });
+  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const now = deps.clock.now().toISOString();
+  const id = await deps.db.transaction(async (tx) => {
+    assertEditable(await ensureSheet(tx, courseId, now));
+    const s: any = await tx.get('SELECT * FROM fac_attendance_sessions WHERE section_course_id = ? AND session_date = ?', [courseId, date]);
+    if (!s || s.status !== 'CANCELLED') throw conflict('Only a cancelled class can be reopened');
+    await tx.run(`UPDATE fac_attendance_sessions SET status='HELD', reopened_by=?, reopened_at=?, updated_at=? WHERE id=?`, [principal.userId, now, now, s.id]);
+    await recomputeSheet(tx, course, roster, now);
+    return s.id as string;
+  });
+  await deps.audit.write({ actorUserId: principal.userId, actorRole: principal.role, action: 'CLASS_REOPENED', entityType: 'attendance_session', entityId: id, metadata: { date, reason } });
+  return { sessionId: id, date, status: 'HELD' as const };
+}
+
+export async function getMatrix(deps: Deps, p: Principal | null, courseId: string) {
+  const { course } = await requireOwnedSectionCourse(deps, p, courseId);
+  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const sessions = await deps.db.all<any>('SELECT id, session_date, status FROM fac_attendance_sessions WHERE section_course_id = ? ORDER BY session_date', [courseId]);
+  const recs = await deps.db.all<any>(
+    `SELECT r.session_id, r.student_ref, r.status FROM fac_attendance_records r JOIN fac_attendance_sessions s ON s.id = r.session_id WHERE s.section_course_id = ?`, [courseId]);
+  const rmap = new Map<string, string>(recs.map((r) => [`${r.session_id}|${r.student_ref}`, r.status]));
+  const withRecords = new Set(recs.map((r) => r.session_id as string));
+  const heldSessions = sessions.filter((s) => s.status === 'HELD' && withRecords.has(s.id));
+  const held = heldSessions.length;
+  return {
+    course: { id: course.id, maxAttendance: fmt(course.maxAttendance) },
+    heldDays: held, cancelledDays: sessions.filter((s) => s.status === 'CANCELLED').length,
+    dates: sessions.map((s) => ({ date: s.session_date, status: s.status as 'HELD' | 'CANCELLED', counted: s.status === 'HELD' && withRecords.has(s.id) })),
+    students: roster.map((st) => {
+      const cells = sessions.map((s) => (s.status === 'CANCELLED' ? 'CANCELLED' : ((rmap.get(`${s.id}|${st.studentRef}`) as string | undefined) ?? null)));
+      const present = heldSessions.filter((s) => rmap.get(`${s.id}|${st.studentRef}`) === 'PRESENT').length;
+      return { studentRef: st.studentRef, studentId: st.studentNumber, name: st.name, cells, presentDays: present, percentage: fmt(attendancePercentage(present, held)), attendanceMarks: fmt(calcAttendanceMarks(present, held, course.maxAttendance)) };
+    }),
+  };
+}
+export { forbidden };

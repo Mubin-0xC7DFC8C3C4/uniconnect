@@ -1,0 +1,146 @@
+import type { Principal } from '../adapters/interfaces.ts';
+import { conflict, forbidden, notFound, validation } from '../domain/errors.ts';
+import { oneOf, str } from '../domain/validation.ts';
+import { ensureObject, newId } from '../util.ts';
+import type { Deps } from './context.ts';
+import { mapProfile, requireAdmin } from './guards.ts';
+import { sendFacultyActivationEmail } from '../activation.server.ts';
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export async function registerFaculty(deps: Deps, body: unknown) {
+  const b = ensureObject(body);
+  const fullName = str(b.fullName, 'Full name', { min: 2, max: 120 });
+  const email = str(b.email, 'Email', { max: 254 }).toLowerCase();
+  const designation = str(b.designation, 'Designation', { max: 100 });
+  const department = str(b.department, 'Department', { max: 100 });
+  const phone = str(b.phone, 'Phone', { optional: true, max: 30 }) || null;
+  if (typeof b.password !== 'string' || b.password.length < 8 || b.password.length > 128) throw validation('Password must be 8–128 characters');
+  if (!EMAIL_RE.test(email)) throw validation('Email address is not valid');
+  const domain = email.split('@')[1];
+  if (!deps.config.allowedEmailDomains.map((d) => d.toLowerCase()).includes(domain)) {
+    throw validation('Please use your institutional email address');
+  }
+  if (await deps.identity.emailExists(email)) throw conflict('An account with this email already exists');
+
+  const { userId } = await deps.identity.createFacultyUser({ fullName, email, password: b.password });
+  const now = deps.clock.now().toISOString();
+  const id = newId();
+  try {
+    await deps.db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO fac_faculty_profiles(id,user_id,designation,department,phone,approval_status,created_at,updated_at) VALUES (?,?,?,?,?,'PENDING',?,?)`,
+        [id, userId, designation, department, phone, now, now],
+      );
+      await tx.run('INSERT INTO fac_approval_history(id,faculty_profile_id,from_status,to_status,actor_user_id,reason,created_at) VALUES (?,?,?,?,?,?,?)',
+        [newId(), id, null, 'PENDING', userId, 'Registered', now]);
+    });
+  } catch (e) {
+    await deps.identity.deleteUser?.(userId).catch(() => undefined); // compensate host user so the email is not orphaned
+    throw e;
+  }
+  await deps.audit.write({ actorUserId: userId, actorRole: 'FACULTY', action: 'FACULTY_REGISTERED', entityType: 'faculty_profile', entityId: id, metadata: { department } });
+  return { profileId: id, approvalStatus: 'PENDING' as const };
+}
+
+export async function getMyProfile(deps: Deps, userId: string) {
+  const row = await deps.db.get('SELECT * FROM fac_faculty_profiles WHERE user_id = ?', [userId]);
+  if (!row) throw notFound('No faculty profile');
+  const user = await deps.identity.getUserSummary(userId);
+  return { ...mapProfile(row), fullName: user?.fullName ?? null, email: user?.email ?? null };
+}
+
+async function withUsers(deps: Deps, rows: any[]) {
+  const out = [];
+  for (const r of rows) {
+    const u = await deps.identity.getUserSummary(r.user_id);
+    out.push({ ...mapProfile(r), fullName: u?.fullName ?? '(unknown user)', email: u?.email ?? '' });
+  }
+  return out;
+}
+
+export async function listFaculty(deps: Deps, p: Principal | null, status?: string) {
+  requireAdmin(deps, p);
+  const where = status ? 'WHERE approval_status = ?' : '';
+  const rows = await deps.db.all(`SELECT * FROM fac_faculty_profiles ${where} ORDER BY created_at DESC`, status ? [oneOf(status, ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'] as const, 'status')] : []);
+  return withUsers(deps, rows);
+}
+
+export async function facultyHistory(deps: Deps, p: Principal | null, profileId: string) {
+  requireAdmin(deps, p);
+  const prof = await deps.db.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
+  if (!prof) throw notFound('Faculty profile not found');
+  const history = await deps.db.all('SELECT from_status,to_status,actor_user_id,reason,created_at FROM fac_approval_history WHERE faculty_profile_id = ? ORDER BY created_at', [profileId]);
+  return { profile: (await withUsers(deps, [prof]))[0], history: history.map((h: any) => ({ fromStatus: h.from_status, toStatus: h.to_status, actorUserId: h.actor_user_id, reason: h.reason, at: h.created_at })) };
+}
+
+const TRANSITIONS: Record<string, string[]> = { PENDING: ['APPROVED', 'REJECTED'], APPROVED: ['SUSPENDED'], SUSPENDED: ['APPROVED'], REJECTED: [] };
+
+export async function decideFaculty(deps: Deps, p: Principal | null, profileId: string, decision: 'APPROVED' | 'REJECTED' | 'SUSPENDED', reasonIn: unknown) {
+  const admin = requireAdmin(deps, p);
+  const reason = str(reasonIn, 'Reason', { optional: decision === 'APPROVED', max: 500 }) || null;
+  const now = deps.clock.now().toISOString();
+  const { from } = await deps.db.transaction(async (tx) => {
+    const row: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
+    if (!row) throw notFound('Faculty profile not found');
+    if (!TRANSITIONS[row.approval_status]?.includes(decision)) throw conflict(`Cannot change status from ${row.approval_status} to ${decision}`);
+    // optimistic guard: only update if status is still what we read (double-click / two admins)
+    const r = await tx.run('UPDATE fac_faculty_profiles SET approval_status=?, reviewed_by=?, reviewed_at=?, review_reason=?, updated_at=? WHERE id=? AND approval_status=?',
+      [decision, admin.userId, now, reason, now, profileId, row.approval_status]);
+    if (r.changes !== 1) throw conflict('This application was already updated by someone else');
+    await tx.run('INSERT INTO fac_approval_history(id,faculty_profile_id,from_status,to_status,actor_user_id,reason,created_at) VALUES (?,?,?,?,?,?,?)',
+      [newId(), profileId, row.approval_status, decision, admin.userId, reason, now]);
+    return { from: row.approval_status as string, userId: row.user_id as string };
+  });
+  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason } });
+
+  // First approval only (A9: the welcome email goes out only on the
+  // first approval — a reinstatement sends nothing): the approved
+  // faculty member receives an ACTIVATION LINK (7 days), not a
+  // sign-in link — they cannot sign in until the OTP on `/activate`
+  // verifies their email. The approval transaction above already
+  // committed; the email is sent directly after it, and a send failure
+  // is recorded + audited (never rolls the decision back). An
+  // approved-but-unverified faculty member whose link expired or was
+  // lost is re-issued one via `resendFacultyActivation` below.
+  let emailSent = false;
+  if (decision === 'APPROVED' && from === 'PENDING') {
+    const row: any = await deps.db.get('SELECT user_id FROM fac_faculty_profiles WHERE id = ?', [profileId]);
+    if (row) {
+      const sent = await sendFacultyActivationEmail(
+        deps,
+        { profileId, userId: row.user_id, adminUserId: admin.userId },
+        { context: 'approval' },
+      );
+      emailSent = sent.emailSent;
+    }
+  }
+  return { profileId, approvalStatus: decision, emailSent };
+}
+
+/**
+ * Re-issue a faculty activation LINK (admin only, audited).
+ *
+ * For an APPROVED faculty member whose email is still unverified —
+ * first-approval email lost, link expired, or the signing secret was
+ * not configured at approval time. Minting a fresh link is safe: the
+ * old link stays usable until its own 7-day expiry, but either link
+ * still needs the single-use OTP code. Already-verified faculty get
+ * `{ emailSent: false, alreadyActive: true }` (nothing to send);
+ * non-APPROVED profiles are a 409 (A9: rejection is final, suspension
+ * must be lifted by re-approving first).
+ */
+export async function resendFacultyActivation(deps: Deps, p: Principal | null, profileId: string) {
+  const admin = requireAdmin(deps, p);
+  const row: any = await deps.db.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
+  if (!row) throw notFound('Faculty profile not found');
+  if (row.approval_status !== 'APPROVED') throw conflict(`Cannot send an activation link for a ${row.approval_status} faculty profile`);
+  const sent = await sendFacultyActivationEmail(
+    deps,
+    { profileId, userId: row.user_id, adminUserId: admin.userId },
+    { context: 'resend' },
+  );
+  return { profileId, emailSent: sent.emailSent, alreadyActive: sent.alreadyActive ?? false };
+}
+
+export { forbidden };

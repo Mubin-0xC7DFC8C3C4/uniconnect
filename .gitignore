@@ -49,3 +49,10 @@ uploads/
 .dev.vars
 .output/
 .wrangler/
+
+# Binary OCR language data (2026-11-30): eng.traineddata is a 4 MB
+# binary and the GitHub snapshot push accepts UTF-8 files only, so it
+# is deliberately NOT pushed. It stays in the local working tree for
+# tests; production gets it at build time from the official public
+# tessdata_fast source via scripts/copy-pglite-assets.mjs.
+src/lib/results/tessdata/eng.traineddata

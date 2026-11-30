@@ -1,0 +1,604 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Modal } from "@/components/ui/modal";
+import { EmptyState } from "@/components/empty-state";
+import { PageHeader } from "@/components/page-header";
+import { formatDateLabel } from "@/lib/format";
+import {
+  correctRoutineEntry,
+  fetchRoutineUpload,
+  fetchRoutineUploads,
+  fileToBase64,
+  publishRoutine,
+  resolveRoutineConflict,
+  startRoutineExtraction,
+  uploadRoutinePdf,
+  type RoutinePreview,
+  type RoutineUploadRow,
+} from "@/lib/routine/routine-client";
+import { fetchAcademicRecords } from "@/lib/admin/control-center";
+import {
+  fetchExtractionJobStatus,
+  resumeExtractionJob,
+  type ExtractionJobStatus,
+} from "@/lib/jobs/extraction-jobs-client";
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"];
+
+function matchBadge(status: string): string {
+  switch (status) {
+    case "matched":
+      return "border-emerald-500/30 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400";
+    case "ambiguous":
+      return "border-amber-500/30 bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400";
+    default:
+      return "border-rose-500/30 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400";
+  }
+}
+
+/**
+ * Routine Admin (Phase 2 Stage B): upload a master Routine PDF →
+ * background extraction (polled, never blocking the request) → preview
+ * as a visual timetable with each entry's match status → Admin
+ * correction of unknown/ambiguous entries → validation (the supplied
+ * Autumn 2026 routine genuinely contains 8 conflicts; publication
+ * stays blocked until Admin resolves them) → publish as a new
+ * `routine_versions` row. Nothing is auto-published. Extraction runs
+ * as a background job (see `src/lib/jobs/extraction-jobs.server.ts`):
+ * the page polls the derived job status every 5 s while queued or
+ * processing; a stalled or failed job shows Resume, which re-runs
+ * extraction from the start.
+ */
+export function AdminRoutinePage() {
+  const [uploads, setUploads] = useState<RoutineUploadRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<{ id: string; name: string }[]>([]);
+  const [sessionId, setSessionId] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<RoutinePreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [batchFilter, setBatchFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [correcting, setCorrecting] = useState<string | null>(null);
+  const [correctForm, setCorrectForm] = useState({ course: "", room: "", faculty: "", reason: "" });
+  const [conflictEntry, setConflictEntry] = useState<{ id: string; label: string } | null>(null);
+  const [conflictAction, setConflictAction] = useState<"delete_entry" | "change_room">("change_room");
+  const [newRoom, setNewRoom] = useState("");
+  const [conflictReason, setConflictReason] = useState("");
+  const [publishing, setPublishing] = useState(false);
+  const [job, setJob] = useState<ExtractionJobStatus | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const loadUploads = useCallback(async () => {
+    try {
+      const res = await fetchRoutineUploads();
+      setUploads(res.uploads);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load routine uploads.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUploads();
+    fetchAcademicRecords("session")
+      .then((res) => setSessions(res.items.map((s) => ({ id: String(s.id), name: String(s.name) }))))
+      .catch(() => undefined);
+  }, [loadUploads]);
+
+  const loadJob = useCallback(async (id: string) => {
+    try {
+      const status = await fetchExtractionJobStatus("routine", id);
+      setJob(status);
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const loadPreview = useCallback(async (id: string) => {
+    setPreviewLoading(true);
+    try {
+      setPreview(await fetchRoutineUpload(id));
+      await loadJob(id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load the upload.");
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, [loadJob]);
+
+  // Poll the derived job status every 5 s while the selected upload's
+  // extraction is queued or processing (contract in
+  // `src/lib/jobs/extraction-jobs.server.ts`). When the job leaves
+  // queued/processing, reload the full preview once and stop polling.
+  const jobState = job?.jobState ?? null;
+  useEffect(() => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    const active =
+      selectedId !== null &&
+      (jobState === "queued" ||
+        jobState === "processing" ||
+        (job === null &&
+          (preview?.upload.status === "processing" || preview?.upload.status === "uploaded")));
+    if (active && selectedId) {
+      pollRef.current = setInterval(async () => {
+        const status = await loadJob(selectedId);
+        if (status && status.jobState !== "queued" && status.jobState !== "processing") {
+          void loadPreview(selectedId);
+        }
+      }, 5000);
+    }
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current);
+    };
+  }, [selectedId, job, jobState, preview?.upload.status, loadJob, loadPreview]);
+
+  useEffect(() => {
+    if (selectedId) {
+      setJob(null);
+      void loadPreview(selectedId);
+    }
+  }, [selectedId, loadPreview]);
+
+  async function handleUpload() {
+    if (!file) {
+      toast.error("Choose a Routine PDF first.");
+      return;
+    }
+    setUploading(true);
+    try {
+      const base64 = await fileToBase64(file);
+      const { uploadId } = await uploadRoutinePdf(file.name, base64, sessionId || null);
+      toast.success("Routine uploaded — extraction started.");
+      setFile(null);
+      await loadUploads();
+      setSelectedId(uploadId);
+      await startRoutineExtraction(uploadId);
+      void loadPreview(uploadId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Upload failed.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleResumeExtraction(id: string) {
+    setResuming(true);
+    try {
+      await resumeExtractionJob("routine", id);
+      toast.success("Extraction resumed — running from the start.");
+      void loadPreview(id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not resume extraction.");
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  async function handleCorrect(entryId: string) {
+    try {
+      const res = await correctRoutineEntry(entryId, {
+        courseShortForm: correctForm.course || undefined,
+        room: correctForm.room === "" ? undefined : correctForm.room || null,
+        facultyShortForm: correctForm.faculty || undefined,
+        reason: correctForm.reason,
+      });
+      toast.success(`Entry corrected — now ${res.matchStatus}.`);
+      setCorrecting(null);
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Correction failed.");
+    }
+  }
+
+  async function handleResolveConflict() {
+    if (!conflictEntry) return;
+    try {
+      await resolveRoutineConflict(conflictEntry.id, conflictAction, newRoom || undefined, conflictReason);
+      toast.success("Conflict resolved.");
+      setConflictEntry(null);
+      setNewRoom("");
+      setConflictReason("");
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Resolution failed.");
+    }
+  }
+
+  async function handlePublish() {
+    if (!selectedId) return;
+    setPublishing(true);
+    try {
+      const res = await publishRoutine(selectedId);
+      toast.success(`Routine published as version ${res.versionNo} (${res.entries} entries).`);
+      void loadUploads();
+      void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Publishing failed.");
+    } finally {
+      setPublishing(false);
+    }
+  }
+
+  const batches = preview
+    ? [...new Set(preview.entries.map((e) => e.batchLabel ?? "—"))].sort()
+    : [];
+  const slots = preview?.upload.summary.slots as
+    | { index: number; startTime: string; endTime: string; label: string }[]
+    | undefined;
+  const shownEntries = (preview?.entries ?? []).filter(
+    (e) =>
+      (batchFilter === "all" || (e.batchLabel ?? "—") === batchFilter) &&
+      (statusFilter === "all" || e.matchStatus === statusFilter),
+  );
+  const progress =
+    job !== null
+      ? job.progress
+      : typeof preview?.upload.summary.progress === "number"
+        ? (preview.upload.summary.progress as number)
+        : null;
+  const extractError =
+    job?.error ??
+    (typeof preview?.upload.summary.error === "string"
+      ? (preview.upload.summary.error as string)
+      : null);
+  const isStalled = jobState === "stalled";
+  const isFailed = jobState === "failed" || preview?.upload.status === "failed";
+  const displayStatus = jobState ?? preview?.upload.status ?? "—";
+
+  return (
+    <div className="flex flex-col gap-8">
+      <PageHeader
+        kicker="Admin · Routine"
+        title="Routine Administration"
+        lede="Upload the master Routine PDF, review the extracted timetable, correct uncertain entries, resolve conflicts, and publish. Nothing is published until every error is resolved."
+      />
+
+      {/* Upload */}
+      <section className="rounded-xl border border-line bg-surface p-5">
+        <h2 className="type-sm font-medium text-fg">Upload a Routine PDF</h2>
+        <p className="mt-1 type-xs text-muted">
+          The original PDF is kept as the official source. Routine
+          extraction is pure JavaScript (pdfjs-dist) — no server binary
+          is needed. If extraction fails, the job reports the reason and
+          nothing is extracted.
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="block flex-1">
+            <span className="type-label">Academic session</span>
+            <select
+              value={sessionId}
+              onChange={(e) => setSessionId(e.target.value)}
+              className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none"
+            >
+              <option value="">No session (entries cannot be published)</option>
+              {sessions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="block flex-1">
+            <span className="type-label">Routine PDF</span>
+            <input
+              type="file"
+              accept="application/pdf"
+              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none"
+            />
+          </label>
+          <Button className="h-10 px-4 text-sm" disabled={!file || uploading} onClick={() => void handleUpload()}>
+            {uploading ? "Uploading…" : "Upload & extract"}
+          </Button>
+        </div>
+      </section>
+
+      {/* Upload list */}
+      {loading ? (
+        <p className="type-sm text-muted">Loading uploads…</p>
+      ) : error ? (
+        <EmptyState title="Routine uploads could not be loaded." body={error} />
+      ) : uploads.length === 0 ? (
+        <EmptyState title="No routine uploads yet." body="Upload the master Routine PDF above to begin." />
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left type-sm border-collapse">
+              <thead>
+                <tr className="border-b border-line bg-sunken/60 text-xs font-semibold text-muted uppercase tracking-wider">
+                  <th className="px-4 py-3.5">File</th>
+                  <th className="px-4 py-3.5">Status</th>
+                  <th className="px-4 py-3.5">Entries</th>
+                  <th className="px-4 py-3.5 whitespace-nowrap">Uploaded</th>
+                  <th className="px-4 py-3.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {uploads.map((u) => (
+                  <tr key={u.id} className={`transition-ui hover:bg-sunken/40 cursor-pointer ${selectedId === u.id ? "bg-sunken/40" : ""}`} onClick={() => setSelectedId(u.id)}>
+                    <td className="px-4 py-3.5 font-medium text-fg">{u.originalFilename}</td>
+                    <td className="px-4 py-3.5"><span className="inline-block rounded-full border border-line bg-sunken px-2.5 py-0.5 text-[11px] font-medium capitalize text-muted">{u.status}</span></td>
+                    <td className="px-4 py-3.5 tabular-nums">{typeof u.summary.total === "number" ? String(u.summary.total) : "—"}</td>
+                    <td className="px-4 py-3.5 text-xs text-muted whitespace-nowrap tabular-nums">{u.createdAt ? formatDateLabel(u.createdAt) : "—"}</td>
+                    <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                      <Button variant="secondary" className="h-8 px-3 text-xs" onClick={(e) => { e.stopPropagation(); setSelectedId(u.id); }}>Preview</Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Preview */}
+      {selectedId && previewLoading && !preview ? <p className="type-sm text-muted">Loading preview…</p> : null}
+      {selectedId && preview ? (
+        <section className="space-y-6">
+          <div className="rounded-xl border border-line bg-surface p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="type-lg font-medium text-fg">{preview.upload.originalFilename}</h2>
+                <p className="mt-1 type-sm text-muted">
+                  Status: <strong className="text-fg capitalize">{displayStatus}</strong>
+                  {typeof preview.upload.summary.total === "number" ? ` · ${String(preview.upload.summary.total)} entries` : ""}
+                  {typeof preview.upload.summary.matched === "number" ? ` · ${String(preview.upload.summary.matched)} matched` : ""}
+                  {typeof preview.upload.summary.unknownCourse === "number" ? ` · ${String(preview.upload.summary.unknownCourse)} unknown course` : ""}
+                  {typeof preview.upload.summary.unknownFaculty === "number" ? ` · ${String(preview.upload.summary.unknownFaculty)} unknown faculty` : ""}
+                  {typeof preview.upload.summary.missingBatchSection === "number" ? ` · ${String(preview.upload.summary.missingBatchSection)} missing batch/section` : ""}
+                </p>
+                {jobState === "processing" || jobState === "queued" ? (
+                  <div className="mt-3">
+                    <div className="h-2 w-full max-w-md overflow-hidden rounded-full bg-sunken">
+                      <div className="h-full bg-accent transition-all" style={{ width: `${progress ?? 10}%` }} />
+                    </div>
+                    <p className="mt-1 type-xs text-muted">
+                      Extracting… this page updates automatically.
+                    </p>
+                  </div>
+                ) : null}
+                {isStalled ? (
+                  <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
+                    Extraction stalled — the server stopped during the run. No records were published. Resume to re-run the extraction from the start.
+                  </p>
+                ) : null}
+                {extractError ? (
+                  <p className="mt-3 type-sm text-danger">{extractError}</p>
+                ) : null}
+                {preview.validation.warnings > 0 ? (
+                  <p className="mt-2 type-sm text-muted">{preview.validation.warnings} warning(s) — ambiguous entries need review but do not block publishing on their own.</p>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {isStalled || isFailed ? (
+                  <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Resuming…" : "Resume extraction"}</Button>
+                ) : null}
+                <Button
+                  className="h-9 px-3.5 text-xs"
+                  disabled={publishing || !preview.validation.publishable || preview.upload.status === "published"}
+                  title={!preview.validation.publishable ? "Resolve all errors before publishing" : undefined}
+                  onClick={() => void handlePublish()}
+                >
+                  {preview.upload.status === "published" ? "Published" : publishing ? "Publishing…" : "Publish routine"}
+                </Button>
+              </div>
+            </div>
+
+            {/* Conflicts */}
+            {preview.validation.issues.filter((i) => i.severity === "error").length > 0 ? (
+              <div className="mt-5 rounded-xl border border-rose-500/30 bg-rose-50 p-4 dark:bg-rose-950/30">
+                <p className="type-sm font-medium text-rose-700 dark:text-rose-400">
+                  {preview.validation.errors} error(s) block publishing — resolve each one below.
+                </p>
+                <ul className="mt-3 space-y-3">
+                  {preview.validation.issues.filter((i) => i.severity === "error").slice(0, 20).map((issue, idx) => (
+                    <li key={`${issue.type}-${idx}`} className="flex flex-wrap items-start justify-between gap-2 type-sm text-rose-700 dark:text-rose-400">
+                      <span>{issue.message}</span>
+                      <span className="flex gap-2">
+                        {issue.entryIndexes.slice(0, 2).map((ei) => {
+                          const entry = preview.entries[ei];
+                          if (!entry) return null;
+                          return (
+                            <Button
+                              key={entry.id}
+                              variant="secondary"
+                              className="h-7 px-2.5 text-[11px]"
+                              onClick={() => setConflictEntry({ id: entry.id, label: `${entry.batchLabel ?? ""} ${entry.dayOfWeek !== undefined ? DAYS[entry.dayOfWeek] : ""} ${entry.startTime}–${entry.endTime} ${entry.courseShortForm ?? ""} ${entry.room ?? ""}` })}
+                            >
+                              Resolve entry
+                            </Button>
+                          );
+                        })}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {preview.validation.errors > 20 ? <p className="mt-2 type-xs text-muted">Showing the first 20 errors.</p> : null}
+              </div>
+            ) : (
+              <p className="mt-4 type-sm text-muted">No errors — this routine is publishable once every entry is matched and has a course offering.</p>
+            )}
+
+            {/* Version history */}
+            {preview.versions.length > 0 ? (
+              <div className="mt-5">
+                <h3 className="type-sm font-medium text-fg">Version history</h3>
+                <ul className="mt-2 space-y-1 type-sm text-muted">
+                  {preview.versions.map((v) => (
+                    <li key={v.id}>Version {v.versionNo}{v.isCurrent ? " (current)" : ""} — {v.publishedAt ? formatDateLabel(v.publishedAt) : "—"}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Timetable preview */}
+          <div className="rounded-xl border border-line bg-surface p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="type-sm font-medium text-fg">Timetable preview</h3>
+              <div className="flex gap-2">
+                <select value={batchFilter} onChange={(e) => setBatchFilter(e.target.value)} className="rounded-lg border border-line bg-bg px-2.5 py-1.5 type-sm text-fg focus:outline-none">
+                  <option value="all">All batches</option>
+                  {batches.map((b) => <option key={b} value={b}>{b}</option>)}
+                </select>
+                <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="rounded-lg border border-line bg-bg px-2.5 py-1.5 type-sm text-fg focus:outline-none">
+                  <option value="all">All match statuses</option>
+                  <option value="matched">Matched</option>
+                  <option value="unknown_course">Unknown course</option>
+                  <option value="unknown_faculty">Unknown faculty</option>
+                  <option value="missing_batch_section">Missing batch/section</option>
+                  <option value="ambiguous">Ambiguous</option>
+                </select>
+              </div>
+            </div>
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full min-w-[720px] border-collapse text-left type-sm">
+                <thead>
+                  <tr className="border-b border-line text-xs font-semibold uppercase tracking-wider text-muted">
+                    <th className="px-3 py-2.5">Day</th>
+                    {(slots ?? []).map((s) => <th key={s.index} className="px-3 py-2.5">{s.label}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {DAYS.map((day, di) => (
+                    <tr key={day} className="border-b border-line align-top">
+                      <td className="px-3 py-3 font-medium text-fg">{day}</td>
+                      {(slots ?? []).map((s) => {
+                        const cell = shownEntries.filter((e) => e.dayOfWeek === di && e.startTime === s.startTime);
+                        return (
+                          <td key={s.index} className="px-3 py-3">
+                            {cell.length === 0 ? <span className="text-muted">—</span> : (
+                              <ul className="space-y-2">
+                                {cell.map((e) => (
+                                  <li key={e.id}>
+                                    <span className="block font-medium text-fg">{e.batchLabel} · {e.courseShortForm ?? "—"}</span>
+                                    <span className="block type-xs text-muted">{e.room ?? "—"} · {e.facultyShortForm ?? "—"}</span>
+                                    <span className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-medium ${matchBadge(e.matchStatus)}`}>{e.matchStatus.replace("_", " ")}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-3 type-xs text-muted">
+              Showing {shownEntries.length} of {preview.entries.length} entries. Correct an entry from the table below.
+            </p>
+          </div>
+
+          {/* Entries table with correction */}
+          <div className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left type-sm border-collapse">
+                <thead>
+                  <tr className="border-b border-line bg-sunken/60 text-xs font-semibold text-muted uppercase tracking-wider">
+                    <th className="px-4 py-3.5">Day / Time</th>
+                    <th className="px-4 py-3.5">Batch</th>
+                    <th className="px-4 py-3.5">Course</th>
+                    <th className="px-4 py-3.5">Room</th>
+                    <th className="px-4 py-3.5">Faculty</th>
+                    <th className="px-4 py-3.5 text-center">Match</th>
+                    <th className="px-4 py-3.5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {shownEntries.slice(0, 100).map((e) => (
+                    <tr key={e.id} className="transition-ui hover:bg-sunken/40">
+                      <td className="px-4 py-3.5 whitespace-nowrap">{DAYS[e.dayOfWeek]} · {e.startTime}–{e.endTime}</td>
+                      <td className="px-4 py-3.5 whitespace-nowrap">{e.batchLabel ?? "—"}</td>
+                      <td className="px-4 py-3.5">{e.courseShortForm ?? "—"}{e.matchNotes ? <span className="block type-xs text-muted">{e.matchNotes}</span> : null}</td>
+                      <td className="px-4 py-3.5">{e.room ?? "—"}</td>
+                      <td className="px-4 py-3.5">{e.facultyShortForm ?? "—"}</td>
+                      <td className="px-4 py-3.5 text-center whitespace-nowrap">
+                        <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${matchBadge(e.matchStatus)}`}>{e.matchStatus.replace("_", " ")}</span>
+                      </td>
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                        <Button
+                          variant="secondary"
+                          className="h-8 px-3 text-xs"
+                          disabled={preview.upload.status === "published"}
+                          onClick={() => {
+                            setCorrecting(e.id);
+                            setCorrectForm({ course: e.courseShortForm ?? "", room: e.room ?? "", faculty: e.facultyShortForm ?? "", reason: "" });
+                          }}
+                        >
+                          Correct
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {shownEntries.length > 100 ? <p className="border-t border-line px-4 py-3 text-xs text-muted">Showing the first 100 entries — refine the filters to see more.</p> : null}
+          </div>
+        </section>
+      ) : null}
+
+      {/* Correction modal */}
+      <Modal
+        open={correcting !== null}
+        onOpenChange={(open) => { if (!open) setCorrecting(null); }}
+        title="Correct routine entry"
+        description="The corrected short forms are re-matched against the academic database — an entry only becomes matched when the course, faculty and batch/section really exist."
+      >
+        <div className="space-y-4">
+          <label className="block"><span className="type-label">Course short form</span>
+            <input value={correctForm.course} onChange={(e) => setCorrectForm((f) => ({ ...f, course: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <label className="block"><span className="type-label">Room</span>
+            <input value={correctForm.room} onChange={(e) => setCorrectForm((f) => ({ ...f, room: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <label className="block"><span className="type-label">Faculty short form</span>
+            <input value={correctForm.faculty} onChange={(e) => setCorrectForm((f) => ({ ...f, faculty: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
+            <input value={correctForm.reason} onChange={(e) => setCorrectForm((f) => ({ ...f, reason: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setCorrecting(null)}>Cancel</Button>
+            <Button className="h-9 px-3.5 text-xs" disabled={!correcting} onClick={() => correcting && void handleCorrect(correcting)}>Save correction</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Conflict resolution modal */}
+      <Modal
+        open={conflictEntry !== null}
+        onOpenChange={(open) => { if (!open) setConflictEntry(null); }}
+        title="Resolve conflict"
+        description={conflictEntry?.label}
+      >
+        <div className="space-y-4">
+          <div className="flex gap-2">
+            <Button variant={conflictAction === "change_room" ? "primary" : "secondary"} className="h-9 px-3.5 text-xs" onClick={() => setConflictAction("change_room")}>Move to another room</Button>
+            <Button variant={conflictAction === "delete_entry" ? "danger" : "secondary"} className="h-9 px-3.5 text-xs" onClick={() => setConflictAction("delete_entry")}>Remove this class</Button>
+          </div>
+          {conflictAction === "change_room" ? (
+            <label className="block"><span className="type-label">New room</span>
+              <input value={newRoom} onChange={(e) => setNewRoom(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. 504" />
+            </label>
+          ) : (
+            <p className="type-sm text-muted">The class entry is removed from this upload. The original PDF is kept as the official source, and the removal is recorded in the audit log.</p>
+          )}
+          <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
+            <input value={conflictReason} onChange={(e) => setConflictReason(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setConflictEntry(null)}>Cancel</Button>
+            <Button className="h-9 px-3.5 text-xs" onClick={() => void handleResolveConflict()}>Resolve</Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

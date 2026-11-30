@@ -28,7 +28,26 @@
  */
 import type { EmailMessage } from "./email.server.ts";
 
-export type OutboxPurpose = "approval" | "rejection" | "password_reset" | "signup";
+/**
+ * Notification purposes (migration 0018): one per academic event that
+ * now notifies — routine publish, result publish, marks submission,
+ * and the three marks decisions (approve / return / reopen). The
+ * in-app `notifications.type` values are the same six strings (see
+ * `./notifications.server.ts`). Template data for these is
+ * `{ name, title, body, detail }` — all plain, secret-free strings —
+ * rendered by the generic branch in `renderOutboxEmail`.
+ */
+export type OutboxPurpose =
+  | "approval"
+  | "rejection"
+  | "password_reset"
+  | "signup"
+  | "routine_published"
+  | "result_published"
+  | "marks_submitted"
+  | "marks_approved"
+  | "marks_returned"
+  | "marks_reopened";
 export type OutboxTemplate = OutboxPurpose;
 export type OutboxStatus = "queued" | "sending" | "sent" | "failed";
 
@@ -57,12 +76,18 @@ export type OutboxDb = {
 
 export type EnvLike = Record<string, string | undefined>;
 
-/** Purposes the outbox may hold (matches the 0003 CHECK constraint). */
+/** Purposes the outbox may hold (matches the 0003 CHECK constraint, widened by 0018). */
 export const OUTBOX_PURPOSES: readonly OutboxPurpose[] = [
   "approval",
   "rejection",
   "password_reset",
   "signup",
+  "routine_published",
+  "result_published",
+  "marks_submitted",
+  "marks_approved",
+  "marks_returned",
+  "marks_reopened",
 ];
 
 export function isOutboxPurpose(value: unknown): value is OutboxPurpose {
@@ -443,10 +468,12 @@ export async function requeueOutboxEmail(db: OutboxDb, id: string): Promise<void
 
 /**
  * Render a queued row into a sendable message. Pure — no I/O, no secrets.
- * Only the approval / rejection templates are renderable: the login link is
- * a plain link to `{baseUrl}/login` (no token). Password-reset / signup
- * templates throw: their mail carries a one-time code that must never be
- * persisted in the outbox, so no render path exists for them yet.
+ * Renderable templates: approval / rejection (decision mail with a plain
+ * login link) and the six notification templates (migration 0018 — a
+ * generic title/body/detail render, no link that grants access).
+ * Password-reset / signup templates throw: their mail carries a
+ * one-time code that must never be persisted in the outbox, so no
+ * render path exists for them yet.
  */
 export function renderOutboxEmail(
   row: OutboxRow,
@@ -499,8 +526,55 @@ export function renderOutboxEmail(
         `<p>— The UniConnect team</p>`,
     };
   }
+  if (isNotificationTemplate(row.template)) {
+    // Generic academic-notification render (migration 0018 purposes).
+    // template_data is { name, title, body, detail } — plain strings
+    // only, never secrets (assertSafeTemplateData enforces this at
+    // enqueue time). The title is the headline, the body the
+    // explanation, the detail one factual line (course / session /
+    // reason) — no link grants access by itself.
+    const title =
+      typeof row.templateData.title === "string" ? row.templateData.title : "";
+    const body =
+      typeof row.templateData.body === "string" ? row.templateData.body : "";
+    const detail =
+      typeof row.templateData.detail === "string" ? row.templateData.detail : "";
+    const text =
+      `${greeting}${title ? `${title}\n\n` : ""}` +
+      `${body ? `${body}\n\n` : ""}` +
+      `${detail ? `${detail}\n\n` : ""}` +
+      `— The UniConnect team`;
+    return {
+      to: row.recipient,
+      subject: row.subject,
+      text,
+      html:
+        `<p>${name ? `Hi ${escapeHtml(name)},` : "Hi,"}</p>` +
+        (title ? `<p><strong>${escapeHtml(title)}</strong></p>` : "") +
+        (body ? `<p>${escapeHtml(body)}</p>` : "") +
+        (detail ? `<p>${escapeHtml(detail)}</p>` : "") +
+        `<p>— The UniConnect team</p>`,
+    };
+  }
   throw new Error(
     `Outbox template "${row.template}" cannot be rendered: one-time-code mail must never be persisted in the outbox.`,
+  );
+}
+
+/** The six notification templates (migration 0018) share one generic render. */
+export const NOTIFICATION_TEMPLATES: readonly OutboxPurpose[] = [
+  "routine_published",
+  "result_published",
+  "marks_submitted",
+  "marks_approved",
+  "marks_returned",
+  "marks_reopened",
+];
+
+export function isNotificationTemplate(value: unknown): value is OutboxPurpose {
+  return (
+    typeof value === "string" &&
+    (NOTIFICATION_TEMPLATES as readonly string[]).includes(value)
   );
 }
 
