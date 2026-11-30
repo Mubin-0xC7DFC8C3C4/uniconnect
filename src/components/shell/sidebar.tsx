@@ -1,16 +1,34 @@
-import { Link } from "@tanstack/react-router";
-import { notices, notifications } from "@/data/demo";
+import { useEffect, useState } from "react";
+import { Link, useRouterState } from "@tanstack/react-router";
+import { notices } from "@/data/demo";
 import { useAppStore } from "@/lib/store";
+import { fetchMyNotifications } from "@/lib/notifications-client";
 import { NAV } from "@/components/shell/nav";
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const readNoticeIds = useAppStore((state) => state.readNoticeIds);
-  const readNotificationIds = useAppStore((state) => state.readNotificationIds);
-  const prefs = useAppStore((state) => state.prefs);
   const unreadNotices = notices.filter((notice) => !readNoticeIds.includes(notice.id)).length;
-  const unreadNotifications = notifications.filter(
-    (item) => prefs[item.kind] && !readNotificationIds.includes(item.id),
-  ).length;
+  // Live unread count for the Notifications badge. The shell used to
+  // show demo data here; it now reads the real inbox (unread = not
+  // is_read). Refetched whenever the route changes, so marking items
+  // read on the Notifications page is reflected on next navigation.
+  // A failed fetch (e.g. signed out) shows no badge, never an error.
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const [liveUnread, setLiveUnread] = useState<number | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetchMyNotifications()
+      .then((r) => {
+        if (!cancelled) setLiveUnread(r.unreadCount);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveUnread(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname]);
+  const unreadNotifications = liveUnread ?? 0;
 
   return (
     <div className="flex h-full flex-col">

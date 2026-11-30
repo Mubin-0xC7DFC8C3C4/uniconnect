@@ -585,6 +585,11 @@ export interface MarksSubmittedInput {
   courseId: string;
   courseCode: string;
   submittedBy: string;
+  /** Sheet version at submit time. Each submission bumps the version,
+   * so the notification entity is per submission, not per sheet —
+   * a resubmission after a return notifies admins again instead of
+   * being swallowed by the (type, entity, user) dedup key. */
+  version?: number;
 }
 
 export async function notifyMarksSubmitted(
@@ -592,6 +597,12 @@ export async function notifyMarksSubmitted(
   input: MarksSubmittedInput,
 ): Promise<DispatchResult> {
   const recipients = await resolveAdminRecipients(db);
+  // Per-submission entity: the sheet version distinguishes a
+  // resubmission after a return from a replay of the same submit.
+  // Without a version the caller is a replay, so the plain sheet id
+  // keeps the old dedup behaviour.
+  const entityId =
+    input.version != null ? `${input.sheetId}#v${input.version}` : input.sheetId;
   return notifyRecipients(db, {
     recipients,
     content: {
@@ -600,7 +611,7 @@ export async function notifyMarksSubmitted(
       body: `The marks sheet for ${input.courseCode} has been submitted by faculty and is awaiting Admin review.`,
       detail: `Course: ${input.courseCode}`,
       entityType: "marks_sheet",
-      entityId: input.sheetId,
+      entityId,
     },
   });
 }
@@ -674,6 +685,9 @@ export interface MarksNotificationEvent {
   actorUserId: string;
   actorRole: string;
   reason?: string | null;
+  /** Sheet version at the time of the event (submit bumps it).
+   * Carried so a resubmission is a distinct notification event. */
+  version?: number;
 }
 
 export async function notifyMarksEvent(
@@ -686,6 +700,7 @@ export async function notifyMarksEvent(
       courseId: event.courseId,
       courseCode: event.courseCode,
       submittedBy: event.actorUserId,
+      version: event.version,
     });
   }
   const decision: MarksDecision =

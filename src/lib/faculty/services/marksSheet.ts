@@ -227,6 +227,10 @@ export async function submitSheet(deps: Deps, p: Principal | null, courseId: str
     courseCode: course.courseCode,
     actorUserId: principal.userId,
     actorRole: principal.role,
+    // The submit transaction bumped the sheet version, so this
+    // submission is a distinct notification event from any earlier
+    // one for the same sheet (a resubmission after a return).
+    version: Number(sheet.version),
   });
   return { sheet: mapSheetMeta(sheet) };
 }

@@ -363,15 +363,14 @@ describe("notifications: marks submission + decisions", () => {
     );
     assert.match(JSON.stringify(reopenedMail[0]?.template_data ?? ""), /Totals look off/);
 
-    // Resubmit after the reopen: the sheet is submitted again, but
-    // the (type, entity, user) dedup key is per sheet, so the admins
-    // get NO second marks_submitted notification for the same sheet.
-    // (Known limitation, reported: admins still see the sheet back in
-    // their SUBMITTED queue via adminListSheets.)
+    // Resubmit after the reopen: the sheet is submitted again, and
+    // because the submit bumped the sheet version, the resubmission
+    // is a distinct notification event — the admins ARE notified a
+    // second time (in-app + email) that the corrected sheet is back.
     const resubmitted = await submitSheet(deps, faculty, "sc-1");
     assert.equal(resubmitted.sheet.status, "SUBMITTED_TO_ADMIN");
-    assert.equal(await countNotifications(ADMIN, "marks_submitted"), 1);
-    assert.equal(await countOutbox("marks_submitted", "admin@e2e-test.example"), 1);
+    assert.equal(await countNotifications(ADMIN, "marks_submitted"), 2);
+    assert.equal(await countOutbox("marks_submitted", "admin@e2e-test.example"), 2);
 
     // Return for correction: the faculty member is notified.
     const returned = await adminReturnForCorrection(deps, admin, sheetId, "Assignment marks look wrong");
