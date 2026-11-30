@@ -612,7 +612,7 @@ describe("Google Classroom config fails closed when unset", () => {
     );
   });
 
-  it("registration rejects every domain while FACULTY_ALLOWED_EMAIL_DOMAINS is unset", async () => {
+  it("registration accepts any domain while FACULTY_ALLOWED_EMAIL_DOMAINS is unset (owner decision 2026-11-30: no institutional-email restriction)", async () => {
     const h = await makeHarness({ allowedEmailDomains: [] });
     const r = await h.call("POST", "/faculty/register", null, {
       fullName: "No Domain Person",
@@ -621,7 +621,7 @@ describe("Google Classroom config fails closed when unset", () => {
       designation: "Lecturer",
       department: "CSE",
     });
-    assert.equal(r.status, 400);
-    assert.match(JSON.stringify(r.json), /institutional email/i);
+    assert.equal(r.status, 201);
+    assert.equal((r.json as { approvalStatus: string }).approvalStatus, "PENDING");
   });
 });

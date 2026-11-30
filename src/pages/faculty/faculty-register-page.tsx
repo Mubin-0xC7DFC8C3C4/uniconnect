@@ -137,7 +137,7 @@ export function FacultyRegisterPage() {
       <PageHeader
         kicker="Faculty"
         title="Faculty sign-up"
-        lede="Register with your institutional email. An administrator reviews every application."
+        lede="Register with your email. An administrator reviews every application."
       />
       <form onSubmit={submit} className="flex max-w-xl flex-col gap-4" noValidate>
         <label className={LABEL}>

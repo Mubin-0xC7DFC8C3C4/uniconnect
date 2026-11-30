@@ -18,7 +18,12 @@ export async function registerFaculty(deps: Deps, body: unknown) {
   if (typeof b.password !== 'string' || b.password.length < 8 || b.password.length > 128) throw validation('Password must be 8–128 characters');
   if (!EMAIL_RE.test(email)) throw validation('Email address is not valid');
   const domain = email.split('@')[1];
-  if (!deps.config.allowedEmailDomains.map((d) => d.toLowerCase()).includes(domain)) {
+  // Owner decision 2026-11-30: no institutional-email restriction. When no
+  // domains are configured, any email may register (admin approval is still
+  // required for every faculty account). When domains ARE configured, only
+  // those domains may register.
+  const domains = deps.config.allowedEmailDomains.map((d) => d.toLowerCase());
+  if (domains.length > 0 && !domains.includes(domain)) {
     throw validation('Please use your institutional email address');
   }
   if (await deps.identity.emailExists(email)) throw conflict('An account with this email already exists');

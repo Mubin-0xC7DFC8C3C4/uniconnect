@@ -17,7 +17,7 @@ export function loadConfigFromEnv(env: Env): LoadedConfig {
   if (redirectUri && prod && !redirectUri.startsWith('https://')) problems.push('GOOGLE_REDIRECT_URI must be https in production');
   const key = need('TOKEN_ENCRYPTION_KEY');
   if (key && Buffer.from(key, 'base64').length !== 32) problems.push('TOKEN_ENCRYPTION_KEY must be 32 random bytes, base64-encoded (e.g. `openssl rand -base64 32`)');
-  const domains = list('FACULTY_ALLOWED_EMAIL_DOMAINS'); if (domains.length === 0) problems.push('FACULTY_ALLOWED_EMAIL_DOMAINS is required (comma separated)');
+  const domains = list('FACULTY_ALLOWED_EMAIL_DOMAINS'); // Optional: when empty, any email may register (owner decision 2026-11-30: no institutional-email restriction).
   const reopen = list('FACULTY_REOPEN_ROLES', 'FACULTY,ADMIN'); if (reopen.some((r) => r !== 'FACULTY' && r !== 'ADMIN')) problems.push('FACULTY_REOPEN_ROLES may only contain FACULTY and/or ADMIN');
   const demo = env.FACULTY_DEMO_MODE === 'true';
   if (demo && prod) problems.push('FACULTY_DEMO_MODE must not be enabled in production');

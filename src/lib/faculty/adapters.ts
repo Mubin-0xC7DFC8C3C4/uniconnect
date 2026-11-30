@@ -612,8 +612,9 @@ const PUBLIC_APP_URL = "https://uniconnect.tahmidanwarmubin.workers.dev";
  * here and must degrade to "disabled with a clear message").
  *
  * FACULTY_ALLOWED_EMAIL_DOMAINS is owner-supplied; when it is unset no
- * institutional domain is known, so registration rejects every domain
- * rather than guessing one. Do NOT invent a university domain.
+ * domain restriction applies and any email may register (admin approval
+ * is still required). Owner decision 2026-11-30: no institutional-email
+ * restriction. Do NOT invent a university domain.
  */
 export function loadFacultyConfig(env: FacultyEnv = process.env): {
   module: ModuleConfig;
