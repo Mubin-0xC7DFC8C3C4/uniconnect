@@ -10,8 +10,11 @@ import { Button } from "@/components/ui/button";
  * application is `pending_review` and awaits manual admin review —
  * there is no OTP at registration and nothing more for the student to
  * do here. They will receive an email once the application has been
- * reviewed; if approved, they log in directly with the email and
- * password they registered with — no activation link, no code.
+ * reviewed (an activation link, if approved).
+ *
+ * RESTORED 2026-11-30 (owner brief): the activation-link copy above was
+ * restored, superseding the 2026-11-30 12:11 owner correction that
+ * replaced it with direct-login copy.
  */
 export function RegistrationSubmittedPage() {
   return (
@@ -38,8 +41,7 @@ export function RegistrationSubmittedPage() {
               <p className="mt-2 type-sm leading-relaxed text-muted">
                 Your registration has been submitted and is awaiting Admin
                 approval. You will receive an email once your application
-                has been reviewed. If it is approved, you can log in
-                directly with the email and password you registered with.
+                has been reviewed.
               </p>
             </div>
           </div>

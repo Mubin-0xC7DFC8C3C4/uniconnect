@@ -20,19 +20,36 @@ import type { RegisterFnResult } from "./registration.functions.ts";
 
 /**
  * ORDER (2026-11-29, registration-workflow redesign; student activation
- * removed 2026-11-30): the ID images are validated BEFORE the account is
- * created, and the account + images are created atomically from the
- * applicant's point of view — there is NO OTP at registration (on admin
- * approval the account becomes immediately login-eligible and the
- * student signs in directly), NO Gemini attempt (Gemini is permanently
+ * removed 2026-11-30, restored 2026-11-30 by owner brief §3 — see
+ * migrations/0020; re-registration OTP-GATED 2026-12-02 by owner
+ * decision H1 — see migrations/0021): the ID images are validated
+ * BEFORE the account is created, and the account + images are created
+ * atomically from the applicant's point of view — there is NO OTP at
+ * fresh registration (on admin approval the student follows the
+ * activation link + OTP path), NO Gemini attempt (Gemini is permanently
  * out of scope; content verification is manual university review), and
- * NO status token. A genuine image-validation failure (wrong type, too
- * large, empty, front == back) therefore creates NO account. A storage
- * failure after the account was created is COMPENSATED by deleting the
- * just-created user row (FK cascades remove the profile, request and
- * account), so the applicant
- * simply re-submits the form — no partial registration, no recovery
- * page, no way to be stranded with an account that has no photos.
+ * NO status token. A RE-registration (same email as a rejected
+ * application) must present the single-use token from the OTP step in
+ * `fields.reregistrationToken` — `registerStudent` consumes it
+ * atomically and refuses the submit without a valid one; that gate
+ * lives in `register.server.ts`, so this module passes `fields`
+ * through unchanged.
+ * failure (wrong type, too large, empty, front == back) therefore creates
+ * NO account. A storage failure after the account was created is COMPENSATED
+ * by deleting the just-created user row (FK cascades remove the profile,
+ * request and account), so the applicant simply re-submits the form — no
+ * partial registration, no recovery page, no way to be stranded with an
+ * account that has no photos. That compensation applies ONLY to a fresh
+ * registration: a RE-registration (registerStudent returned
+ * `reRegistered: true`) re-opens a previously rejected application whose
+ * history must be preserved, so on upload failure its user/profile/new
+ * request rows are left intact and the error is surfaced for an upload
+ * retry — deleting the user would destroy the preserved rejection
+ * history. NOTE (open gap, 0020): a re-registration left pending without
+ * photos cannot yet be resumed by re-submitting the form — the pending
+ * application still 409s as a duplicate — so a failed upload after a
+ * re-registration needs a document-recovery/resume path (no such path
+ * exists yet; see the 0020 report).
  */
 /** Domain error carried by a server-only implementation (`code` + `status`). */
 type ServerFnFailure = {
@@ -112,21 +129,33 @@ export async function processRegistrationSubmission(
     return toFailure(err);
   }
   // 2. Create the account (duplicates + field validation inside).
-  let registered: { userId: string; verificationRequestId: string };
+  // `reRegistered` marks a re-opened rejected application — its history
+  // must be preserved (see step 3).
+  let registered: {
+    userId: string;
+    verificationRequestId: string;
+    reRegistered?: boolean;
+  };
   try {
     registered = await registerStudent(input.fields);
   } catch (err) {
     return toFailure(err);
   }
-  // 3. Store both images. A failure here is COMPENSATED: the
-  // just-created user row is deleted (FK cascades remove the profile,
-  // request and credential account), so the applicant simply re-submits
-  // the form instead of being stranded with an account that has no
-  // photos. The storage error is returned honestly; the compensation
-  // itself is best-effort and logged if it fails (a stranded account
-  // would then need an admin to remove it — it can never be approved
-  // without photos, and the duplicate guard would block re-registration,
-  // so a failed compensation is logged loudly, never silently).
+  // 3. Store both images. A failure here is COMPENSATED for a FRESH
+  // registration: the just-created user row is deleted (FK cascades
+  // remove the profile, request and credential account), so the
+  // applicant simply re-submits the form instead of being stranded
+  // with an account that has no photos. The storage error is returned
+  // honestly; the compensation itself is best-effort and logged if it
+  // fails (a stranded account would then need an admin to remove it —
+  // it can never be approved without photos, and the duplicate guard
+  // would block re-registration, so a failed compensation is logged
+  // loudly, never silently). For a RE-registration the compensation
+  // must NOT run: deleting the user would destroy the preserved
+  // rejection history. The user/profile/new-request rows are left
+  // intact and the error is surfaced so the applicant can retry the
+  // upload (a document-recovery/resume path is still an open gap —
+  // see the header note).
   try {
     await uploadIdDocuments({
       userId: registered.userId,
@@ -136,6 +165,15 @@ export async function processRegistrationSubmission(
     });
   } catch (err) {
     const failure = toFailure(err);
+    if (registered.reRegistered) {
+      console.error(
+        "[registration] ID upload failed for a RE-registered user",
+        registered.userId,
+        "— user/profile/new-request rows left intact (history is preserved); the applicant must retry the upload, the account was NOT deleted.",
+        err,
+      );
+      return failure;
+    }
     try {
       await deleteUser(registered.userId);
     } catch (compErr) {

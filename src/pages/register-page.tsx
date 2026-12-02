@@ -1,7 +1,12 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { ApiError, submitRegistration } from "@/lib/registration-api";
+import {
+  ApiError,
+  requestReregistrationOtp,
+  submitRegistration,
+  verifyReregistrationOtp,
+} from "@/lib/registration-api";
 import { isBangladeshiMobileNumber, isEmail } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Field, TextInput } from "@/components/ui/field";
@@ -16,9 +21,9 @@ import { FileUpload } from "@/components/ui/file-upload";
  * `@/lib/registration-api`. On success the student is sent to
  * `/registration-submitted` — the application is `pending_review` and
  * awaits manual admin review. There is NO OTP at registration and no
- * status token: on approval the account becomes immediately
- * login-eligible (owner correction 2026-11-30) and the student signs
- * in directly with the email and password from registration.
+ * status token: on approval the student receives an activation link by
+ * email and must enter the OTP on /activate before logging in (restored
+ * 2026-11-30, superseding the 12:11 direct-login correction).
  *
  * No account is created locally and no success is claimed before the
  * backend confirms it — a failed submit stays on this page with the
@@ -28,16 +33,31 @@ import { FileUpload } from "@/components/ui/file-upload";
  * simply re-submits the form (see `submit-registration.server.ts`).
  * There is no partial-registration state and no recovery page.
  *
- * REJECTION IS TERMINAL (owner decision D1): a rejected applicant has
- * no self-service reapplication path. The resubmit flow was removed
- * entirely — rejected students must contact university administration.
+ * REJECTION IS TERMINAL for the OLD request only (owner decision D1,
+ * superseded in part by the owner brief 2026-11-30 §3): a rejected
+ * applicant may submit a NEW registration with the same email and
+ * student ID (see `register.server.ts` re-registration); the old
+ * request stays `rejected` forever and is never re-decided.
+ *
+ * OTP-GATED RE-REGISTRATION (0021, owner decision H1, 2026-12-02): a
+ * rejected applicant must first prove inbox ownership. With
+ * `?reregister=1` (the link in the rejection email) this page shows an
+ * email-verification step FIRST: the applicant enters their email, we
+ * send a 6-digit code (the server's reply is always the same generic
+ * message — it never says whether the email has a rejected
+ * application), and on a correct code the server issues a single-use
+ * 30-minute token. Only then is the full form shown, with the email
+ * locked to the verified address, and the token is submitted with the
+ * form. Without a valid token the backend refuses the re-registration
+ * with the generic duplicate response. The token lives only in this
+ * page's state — it is never stored in localStorage and never logged.
  */
 
 const MAX_ID_IMAGE_BYTES_LABEL = "5 MB";
 
 type Errors = Record<string, string>;
 
-export function RegisterPage() {
+export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
   const navigate = useNavigate();
 
   const [fullName, setFullName] = useState("");
@@ -51,8 +71,87 @@ export function RegisterPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
 
+  // OTP-first re-registration (0021, H1): the verification step runs
+  // before the form in `reregister` mode. `otpStep` is "request" until
+  // a code is sent, "verify" while the code is awaited, "verified" once
+  // the server issued the token. The token is held only in state.
+  const [otpStep, setOtpStep] = useState<"request" | "verify" | "verified">("request");
+  const [otpCode, setOtpCode] = useState("");
+  const [reregistrationToken, setReregistrationToken] = useState<string | null>(null);
+  const [otpMessage, setOtpMessage] = useState("");
+  const [otpError, setOtpError] = useState("");
+  const [otpBusy, setOtpBusy] = useState(false);
+
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
+
+  /** In `reregister` mode the full form appears only after verification. */
+  const showForm = !reregister || otpStep === "verified";
+
+  async function onRequestOtp(event: FormEvent) {
+    event.preventDefault();
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail || !isEmail(trimmedEmail)) {
+      setOtpError("Enter a valid email address.");
+      return;
+    }
+    setOtpError("");
+    setOtpMessage("");
+    setOtpBusy(true);
+    try {
+      // Generic message by design (SEC-29): the same text whether or
+      // not this email has a rejected application.
+      const message = await requestReregistrationOtp(trimmedEmail);
+      setOtpMessage(message);
+      setOtpStep("verify");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 0) {
+        setOtpError(err.message);
+      } else if (err instanceof ApiError && err.code === "OTP_COOLDOWN") {
+        setOtpError("A code was just sent — please wait a minute before requesting another.");
+      } else if (err instanceof ApiError && err.code === "OTP_RATE_LIMITED") {
+        setOtpError("Too many codes requested — please try again later.");
+      } else if (err instanceof ApiError) {
+        setOtpError("The verification code could not be sent. Please try again.");
+      } else {
+        setOtpError("The verification code could not be sent. Please try again.");
+      }
+    } finally {
+      setOtpBusy(false);
+    }
+  }
+
+  async function onVerifyOtp(event: FormEvent) {
+    event.preventDefault();
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setOtpError("Enter the 6-digit code sent to your email.");
+      return;
+    }
+    setOtpError("");
+    setOtpBusy(true);
+    try {
+      const result = await verifyReregistrationOtp({
+        email: trimmedEmail,
+        code: otpCode.trim(),
+      });
+      setReregistrationToken(result.token);
+      setOtpStep("verified");
+      setOtpMessage("");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 0) {
+        setOtpError(err.message);
+      } else if (err instanceof ApiError && err.code === "OTP_ATTEMPTS_EXCEEDED") {
+        setOtpError("Too many incorrect attempts — request a new code.");
+      } else if (err instanceof ApiError) {
+        setOtpError("The code is invalid or has expired. Check the code and try again.");
+      } else {
+        setOtpError("The code could not be verified. Please try again.");
+      }
+    } finally {
+      setOtpBusy(false);
+    }
+  }
 
   function validateForm(): Errors {
     const next: Errors = {};
@@ -104,6 +203,11 @@ export function RegisterPage() {
       form.append("confirmPassword", confirmPassword);
       form.append("idFront", idFront);
       form.append("idBack", idBack);
+      // OTP-gated re-registration (0021, H1): the single-use token from
+      // the verification step. Absent for a fresh registration.
+      if (reregistrationToken) {
+        form.append("reregistrationToken", reregistrationToken);
+      }
 
       await submitRegistration(form);
       void navigate({ to: "/registration-submitted" });
@@ -117,9 +221,20 @@ export function RegisterPage() {
         // generic code, so the page shows one form-level message and
         // never says which field collided — no field-level error here.
         if (err.code === "DUPLICATE_REGISTRATION") {
-          setErrors({
-            form: "An account with this email or student ID may already exist. Try signing in instead.",
-          });
+          if (reregister) {
+            // The token may have expired (30 min) or already been used:
+            // the applicant re-verifies and the form data stays put.
+            setErrors({
+              form: "This application could not be re-opened. Your verification may have expired — request a new code below and try again.",
+            });
+            setReregistrationToken(null);
+            setOtpStep("request");
+            setOtpCode("");
+          } else {
+            setErrors({
+              form: "An account with this email or student ID may already exist. Try signing in instead.",
+            });
+          }
         } else {
           setErrors({
             form:
@@ -160,11 +275,93 @@ export function RegisterPage() {
 
         <div className="mx-auto my-auto w-full max-w-md py-10">
           <p className="type-label text-muted">Sign up</p>
-          <h1 className="mt-2 type-2xl font-semibold text-fg">Create your student account</h1>
+          <h1 className="mt-2 type-2xl font-semibold text-fg">
+            {reregister ? "Re-apply for your student account" : "Create your student account"}
+          </h1>
           <p className="mt-2 type-sm text-muted">
-            Enter your details and upload both sides of your student ID card. We verify your student ID card before approving your account. Your images are only used for verification.
+            {reregister
+              ? "Your previous application was not approved. First, verify this email address belongs to you — we will send a 6-digit code to it — then submit a new application with a clear photo of your student ID card."
+              : "Enter your details and upload both sides of your student ID card. We verify your student ID card before approving your account. Your images are only used for verification."}
           </p>
 
+          {reregister && otpStep !== "verified" ? (
+            <form onSubmit={otpStep === "request" ? onRequestOtp : onVerifyOtp} noValidate className="mt-6 flex flex-col gap-4">
+              <Field label="Email" htmlFor="reregisterEmail" error={undefined}>
+                <TextInput
+                  id="reregisterEmail"
+                  name="email"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  disabled={otpStep === "verify"}
+                />
+              </Field>
+
+              {otpStep === "verify" ? (
+                <Field label="Verification code" htmlFor="reregisterCode" error={undefined}>
+                  <TextInput
+                    id="reregisterCode"
+                    name="code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    placeholder="6-digit code"
+                    value={otpCode}
+                    onChange={(event) => setOtpCode(event.target.value)}
+                  />
+                </Field>
+              ) : null}
+
+              {otpMessage ? (
+                <p role="status" className="type-sm text-muted">
+                  {otpMessage}
+                </p>
+              ) : null}
+              {otpError ? (
+                <p role="alert" className="type-sm text-danger">
+                  {otpError}
+                </p>
+              ) : null}
+
+              <Button type="submit" className="mt-2 w-full" disabled={otpBusy}>
+                <span>
+                  {otpBusy
+                    ? "Please wait…"
+                    : otpStep === "request"
+                      ? "Send verification code"
+                      : "Verify code"}
+                </span>
+                <ArrowRight size={16} />
+              </Button>
+
+              {otpStep === "verify" ? (
+                <button
+                  type="button"
+                  className="type-sm text-muted underline-offset-4 hover:underline"
+                  disabled={otpBusy}
+                  onClick={() => {
+                    setOtpStep("request");
+                    setOtpCode("");
+                    setOtpMessage("");
+                    setOtpError("");
+                  }}
+                >
+                  Use a different email address
+                </button>
+              ) : null}
+            </form>
+          ) : null}
+
+          {reregister && otpStep === "verified" ? (
+            <p role="status" className="mt-6 type-sm text-muted">
+              Email verified — complete your new application below. Your
+              verification is valid for 30 minutes.
+            </p>
+          ) : null}
+
+          {showForm ? (
           <form onSubmit={onSubmit} noValidate className="mt-6 flex flex-col gap-4">
             <Field label="Full Name" htmlFor="fullName" error={errors.fullName}>
               <TextInput
@@ -239,6 +436,9 @@ export function RegisterPage() {
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
                 aria-invalid={Boolean(errors.email)}
+                // In re-registration mode the email is the verified one
+                // (0021, H1) — it must match the token's account.
+                disabled={reregister && otpStep === "verified"}
               />
             </Field>
 
@@ -299,7 +499,20 @@ export function RegisterPage() {
                 Log in
               </Link>
             </p>
+            {!reregister ? (
+              <p className="text-center type-sm text-muted">
+                Was your application rejected?{" "}
+                <Link
+                  to="/register"
+                  search={{ reregister: "1" }}
+                  className="font-medium text-fg underline-offset-4 hover:underline"
+                >
+                  Re-apply with email verification
+                </Link>
+              </p>
+            ) : null}
           </form>
+          ) : null}
         </div>
 
         <p className="type-xs text-faint">© 2026 UniConnect · Metropolitan University</p>

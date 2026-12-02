@@ -1,3 +1,11 @@
+/**
+ * Admin review detail — one application (approve / reject / resend).
+ *
+ * RESTORED 2026-11-30 (owner brief): the activation-link UI in this file
+ * (`pending_email_verification` as a live state, Resend Activation Link)
+ * was restored, superseding the 2026-11-30 12:11 owner correction that
+ * replaced it with the plain approval-email UI.
+ */
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -10,7 +18,7 @@ import {
   fetchIdImage,
   fetchIdImageBytes,
   claimApplication,
-  resendApprovalEmail,
+  resendActivationLink,
   type ApplicationDetail,
   type AuditLogEntry,
 } from "@/lib/admin-review";
@@ -114,9 +122,6 @@ function getStatusBadge(status: ReviewStatus): string {
       return "border-rose-500/30 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400";
     case "manual_review":
     case "pending_email_verification":
-      // `pending_email_verification` is legacy (rows approved under the
-      // removed activation workflow; migration 0019 normalises them to
-      // `approved`). It renders amber like an in-progress state.
       return "border-amber-500/30 bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400";
     case "approved":
     case "active":
@@ -264,16 +269,16 @@ export function AdminReviewDetail({
       });
       if (decision === "APPROVED") {
         if (!result.emailSent) {
-          // The approval itself stands, but the approval email did not
+          // The approval itself stands, but the activation email did not
           // go out — keep the detail open so the admin can resend it.
           toast.error(
-            `Application approved, but the approval email could not be sent: ${result.emailError ?? "Unknown error"}. Use Resend Approval Email to try again.`,
+            `Application approved, but the activation email could not be sent: ${result.emailError ?? "Unknown error"}. Use Resend Activation Link to try again.`,
           );
           setConfirmApproveOpen(false);
           onDecided();
           return;
         }
-        toast.success("Application approved. The student can now log in.");
+        toast.success("Application approved.");
       } else {
         toast.success("Application rejected.");
       }
@@ -292,24 +297,24 @@ export function AdminReviewDetail({
     }
   }
 
-  async function handleResendApprovalEmail() {
+  async function handleResendActivationLink() {
     if (!application) return;
     setResending(true);
     try {
-      const result = await resendApprovalEmail(application.id);
+      const result = await resendActivationLink(application.id);
       if (result.emailSent) {
-        toast.success("Approval email resent.");
+        toast.success("Activation link resent.");
       } else {
         toast.error(
           result.emailError
-            ? `Could not resend the approval email: ${result.emailError}`
-            : "Could not resend the approval email.",
+            ? `Could not resend the activation link: ${result.emailError}`
+            : "Could not resend the activation link.",
         );
       }
       onDecided();
     } catch (err) {
       toast.error(
-        err instanceof Error ? err.message : "Could not resend the approval email.",
+        err instanceof Error ? err.message : "Could not resend the activation link.",
       );
     } finally {
       setResending(false);
@@ -358,10 +363,9 @@ export function AdminReviewDetail({
             >
               {statusLabel(application.status)}
             </span>
-            {/* G1 — display only: whether the applicant's email is
-                verified. Approval itself verifies it (owner correction
-                2026-11-30): an approved student can log in directly.
-                No action is offered here. */}
+            {/* G1 — display only: whether the applicant's email was
+                verified with a signup OTP. No action is offered here;
+                verification happens on the applicant's /verification page. */}
             <span
               className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
                 application.emailVerified
@@ -419,23 +423,21 @@ export function AdminReviewDetail({
             </div>
           </section>
 
-          {/* Approval email — shown once the application is approved
-              (or is a legacy `pending_email_verification` / `active`
-              row from the removed activation workflow). The plain
-              approval email is sent on approval and tells the student
-              they can now log in with their existing email and
-              password — there is no activation link or code. */}
+          {/* Activation email — shown once the application is approved
+              (or further along the activation flow). The activation link
+              is emailed on approval; the account activates only after the
+              student opens the link and enters the verification code. */}
           {(application.status === "approved" ||
             application.status === "pending_email_verification" ||
             application.status === "active") && (
             <section>
               <h3 className="type-xs font-semibold uppercase tracking-wider text-muted mb-2">
-                Approval Email
+                Activation Email
               </h3>
               {application.activationEmailStatus === "failed" ? (
                 <div className="rounded-lg border border-danger/40 bg-danger/5 px-3 py-3 space-y-2">
                   <p className="type-sm text-danger font-medium">
-                    The approval email could not be sent.
+                    The activation email could not be sent.
                   </p>
                   {application.activationEmailError ? (
                     <p className="type-sm text-fg break-words">
@@ -449,16 +451,16 @@ export function AdminReviewDetail({
                   ) : null}
                   <Button
                     variant="secondary"
-                    onClick={handleResendApprovalEmail}
+                    onClick={handleResendActivationLink}
                     disabled={resending}
                   >
-                    {resending ? "Resending…" : "Resend Approval Email"}
+                    {resending ? "Resending…" : "Resend Activation Link"}
                   </Button>
                 </div>
               ) : application.activationEmailStatus === "sent" ? (
                 <div className="space-y-2">
                   <p className="type-sm text-fg">
-                    Approval email sent
+                    Activation email sent
                     {application.activationEmailSentAt
                       ? ` · ${formatDateLabel(application.activationEmailSentAt)}`
                       : ""}
@@ -466,25 +468,25 @@ export function AdminReviewDetail({
                   {application.status === "approved" ? (
                     <Button
                       variant="secondary"
-                      onClick={handleResendApprovalEmail}
+                      onClick={handleResendActivationLink}
                       disabled={resending}
                     >
-                      {resending ? "Resending…" : "Resend Approval Email"}
+                      {resending ? "Resending…" : "Resend Activation Link"}
                     </Button>
                   ) : null}
                 </div>
               ) : (
                 <div className="space-y-2">
                   <p className="type-sm text-muted">
-                    No approval email has been sent for this application yet.
+                    No activation email has been sent for this application yet.
                   </p>
                   {application.status === "approved" ? (
                     <Button
                       variant="secondary"
-                      onClick={handleResendApprovalEmail}
+                      onClick={handleResendActivationLink}
                       disabled={resending}
                     >
-                      {resending ? "Resending…" : "Resend Approval Email"}
+                      {resending ? "Resending…" : "Resend Activation Link"}
                     </Button>
                   ) : null}
                 </div>
@@ -590,11 +592,10 @@ export function AdminReviewDetail({
       >
         <div className="flex flex-col gap-4">
           <p className="type-sm text-muted">
-            Approving makes the account immediately login-eligible: the
-            student receives an approval email and can log in directly
-            with the email and password they registered with. No
-            activation link or code is involved. This decision is
-            terminal and cannot be undone from this screen.
+            Approving sends the student an activation link by email. The
+            account is activated only after the student opens the link and
+            enters the verification code. This decision is terminal and
+            cannot be undone from this screen.
             {reason.trim()
               ? " Your note will be stored with the decision."
               : ""}

@@ -1,6 +1,10 @@
 /**
  * Client-safe `createServerFn` wrappers for the admin review endpoints.
  *
+ * RESTORED 2026-11-30 (owner brief): the `resendActivationLink` wrapper
+ * in this file was restored, superseding the 2026-11-30 12:11 owner
+ * correction that renamed it to `resendApprovalEmail`.
+ *
  * This file is the ONLY module client code may import for admin review: it
  * contains no server-only imports — only `createServerFn`, `authMiddleware`
  * (whose server-only work is dynamically imported inside its server
@@ -55,7 +59,7 @@ import type {
   DrainOutboxResult,
   IdImageBytesResult,
   IdImageResult,
-  ResendApprovalEmailResult,
+  ResendActivationLinkResult,
   ReviewQueueResult,
   ReviewStatus,
 } from "./review.server";
@@ -69,7 +73,7 @@ export type {
   DrainOutboxResult,
   IdImageBytesResult,
   IdImageResult,
-  ResendApprovalEmailResult,
+  ResendActivationLinkResult,
   ReviewQueueResult,
   ReviewStatus,
 } from "./review.server";
@@ -197,21 +201,21 @@ export const claimApplication = createServerFn({ method: "POST" })
   });
 
 /**
- * Resend the approval email for an APPROVED application (admin-only).
+ * Resend the activation link for an APPROVED application (admin-only).
  * A sensitive write like a decision, so it runs the same 60/hr per-IP +
- * per-admin-user limit. The implementation sends the same plain
- * approval email directly (approved + you can now log in — no token,
- * no link, no code), records the outcome in `activation_email_*`, and
- * writes an audit row (`approval_email.resent`). Returns an honest
+ * per-admin-user limit. The implementation revokes the old live link +
+ * live session, issues a fresh 7-day link token, sends the approval
+ * email directly, records the outcome in `activation_email_*`, and
+ * writes an audit row (`activation_link.resent`). Returns an honest
  * sent-vs-failed result.
  */
-export const resendApprovalEmail = createServerFn({ method: "POST" })
+export const resendActivationLink = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator((data: unknown) => normalizeApplicationInput(data))
-  .handler(async ({ data, context }): Promise<ResendApprovalEmailResult> => {
+  .handler(async ({ data, context }): Promise<ResendActivationLinkResult> => {
     await checkAdminSensitiveRateLimit(context.userId);
-    const { resendApprovalEmailImpl } = await import("./review.server");
-    return resendApprovalEmailImpl(data, context.userId);
+    const { resendActivationLinkImpl } = await import("./review.server");
+    return resendActivationLinkImpl(data, context.userId);
   });
 
 export const getAuditLog = createServerFn({ method: "GET" })

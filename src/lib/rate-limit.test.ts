@@ -6,6 +6,7 @@ import {
   checkRateLimit,
   extractLoginEmail,
   getClientIp,
+  isAdminSignInPath,
   isSensitiveAuthWritePath,
   isSignInEmailPath,
   isSignUpPath,
@@ -305,6 +306,15 @@ describe("login rate limiting (S-02)", () => {
     assert.equal(isSignInEmailPath("/api/auth/get-session"), false);
     assert.equal(isSignInEmailPath("/api/auth/sign-in/email/extra"), false);
     assert.equal(isSignInEmailPath("/api/auth/sign-in/email?x=1"), false);
+  });
+
+  it("isAdminSignInPath matches only the dedicated admin sign-in endpoint (G4, 2026-12-02)", () => {
+    assert.equal(isAdminSignInPath("/api/auth/admin/sign-in"), true);
+    assert.equal(isAdminSignInPath("/api/auth/admin/sign-in/"), true);
+    assert.equal(isAdminSignInPath("/api/auth/sign-in/email"), false);
+    assert.equal(isAdminSignInPath("/api/auth/admin/sign-in/extra"), false);
+    assert.equal(isAdminSignInPath("/api/auth/admin/login"), false);
+    assert.equal(isAdminSignInPath("/api/auth/admin/set-role"), false);
   });
 
   it("extractLoginEmail reads the email, or null for anything else", () => {

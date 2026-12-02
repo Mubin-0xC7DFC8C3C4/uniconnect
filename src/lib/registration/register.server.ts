@@ -39,6 +39,17 @@
  *   content_type, byte_size, sha256_hex, uploaded_at); side 'front'|'back'.
  * - audit_logs(id, actor_user_id, action, target_user_id, target_type,
  *   target_id, metadata jsonb, ip_address, user_agent, created_at).
+ * - Re-registration (0020, owner brief 2026-11-30 §3, D1 superseded in
+ *   part; OTP-GATED by 0021, owner decision H1, 2026-12-02) also touches:
+ *   "session" ("userId" — revoked on re-registration), activation_tokens /
+ *   activation_sessions (consumed_at — old live tokens are consumed,
+ *   never deleted), otp_codes (purpose 'activation' rows for the user/email
+ *   are consumed, never deleted), and reregistration_tokens (the
+ *   single-use token the OTP step issues — consumed atomically in the
+ *   same transaction as the re-registration, never deleted). No schema
+ *   change was needed for any of that beyond 0021's new table: the
+ *   one-open-request partial unique index already admits a new
+ *   pending_review request once the previous one is 'rejected'.
  *
  * NOTE — department/batch: the briefed Step 1/2 field list (fullName,
  * studentId / phone, personalEmail, password) does not include department or
@@ -119,7 +130,19 @@ export const step2Schema = z
     path: ["confirmPassword"],
   });
 
-export const registrationSchema = step1Schema.and(step2Schema);
+export const registrationSchema = step1Schema.and(step2Schema).and(
+  z.object({
+    /**
+     * OTP-gated re-registration (0021, H1): the single-use token issued
+     * by `verifyReregistrationOtp` after the applicant proves inbox
+     * ownership. OPTIONAL — a fresh registration never carries one, and
+     * a re-registration without a valid one is refused with the generic
+     * 409 (see `registerStudent`). At most 128 chars (the token is a
+     * 43-char base64url string; the cap only rejects garbage).
+     */
+    reregistrationToken: z.string().trim().min(1).max(128).optional(),
+  }),
+);
 export type RegistrationInput = z.infer<typeof registrationSchema>;
 
 /** Normalised registration data (email lowercased/trimmed, ID normalised). */
@@ -132,7 +155,52 @@ export function normalizeRegistrationInput(input: RegistrationInput): Registrati
     phone: input.phone.trim(),
     department: input.department?.trim() || undefined,
     batch: input.batch?.trim() || undefined,
+    reregistrationToken: input.reregistrationToken?.trim() || undefined,
   };
+}
+
+// ── Re-registration tokens (0021, H1) ───────────────────────────────────────
+
+/**
+ * SHA-256 hex of a re-registration token — the only form ever stored or
+ * queried (same contract as `hashActivationToken`). The plaintext token
+ * is returned once by `verifyReregistrationOtp` and never stored/logged.
+ */
+export function hashReregistrationToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+/**
+ * Atomically consume a re-registration token for a user, inside the
+ * caller's transaction (0021, H1).
+ *
+ * The UPDATE matches ONLY a live token for THIS user (hash match,
+ * unconsumed, unexpired) and returns whether a row was consumed, so a
+ * concurrent re-registration with the same token loses here: exactly
+ * one call ever consumes a token. Returns false for a missing / empty /
+ * malformed token, a token for a different user, an expired token, or
+ * an already-consumed token — the caller maps all of those to the same
+ * generic 409 (SEC-29), never distinguishing them.
+ *
+ * Consuming inside the re-registration transaction (not before it) is
+ * what makes the token survive a FAILED re-registration: if the
+ * transaction rolls back (e.g. the student ID was taken meanwhile),
+ * the consume rolls back with it and the token stays usable.
+ */
+export async function consumeReregistrationToken(
+  db: DbPort,
+  token: unknown,
+  userId: string,
+): Promise<boolean> {
+  if (typeof token !== "string" || token.length === 0) return false;
+  const rows = await db.query(
+    `update reregistration_tokens set consumed_at = now()
+      where token_hash = $1 and user_id = $2
+        and consumed_at is null and expires_at > now()
+      returning token_hash`,
+    [hashReregistrationToken(token), userId],
+  );
+  return rows.length > 0;
 }
 
 // ── Transaction helper ──────────────────────────────────────────────────────
@@ -237,6 +305,15 @@ export type RegisterStudentResult = {
   userId: string;
   verificationRequestId: string;
   status: "pending_review";
+  /**
+   * True when this call re-opened an application for a previously
+   * REJECTED applicant on the same "user" row (0020 re-registration),
+   * false/undefined for a fresh registration. Callers use it to decide
+   * compensation: a re-registration must never be compensated by
+   * deleting the user (its history is preserved by design) — see
+   * `processRegistrationSubmission` in `./submit-registration.server.ts`.
+   */
+  reRegistered?: boolean;
 };
 
 /**
@@ -244,6 +321,47 @@ export type RegisterStudentResult = {
  * duplicate email / duplicate student-ID checks, Better Auth `user` +
  * credential `account` rows, `student_profiles`, `verification_requests`,
  * and the audit row either all commit or all roll back.
+ *
+ * RE-REGISTRATION (0020, owner brief 2026-11-30 §3 — D1 superseded in
+ * part): rejection is terminal for the OLD request only; a rejected
+ * applicant may re-register with the same email. On an email hit the
+ * existing user's profile + latest request status are loaded in the
+ * same transaction (the user row is locked `FOR UPDATE`, so the
+ * check+write stays atomic against a concurrent re-registration):
+ * - pending_review / manual_review / approved / pending_email_verification
+ *   / active / suspended (or no rejected request) -> the EXACT 409
+ *   `DUPLICATE_REGISTRATION` as before (SEC-29: an anonymous caller
+ *   cannot tell a rejected email from any other taken one).
+ * - rejected (profile 'rejected' AND latest request 'rejected') -> the
+ *   application is re-opened on the SAME "user" row — BUT ONLY with
+ *   proof of inbox ownership (0021, H1): the caller must present the
+ *   single-use re-registration token issued by
+ *   `verifyReregistrationOtp` (`./reregistration-otp.server.ts`). The
+ *   token is validated + consumed atomically in this same transaction
+ *   BEFORE any password replacement or new request row; a missing,
+ *   invalid, expired, already-used, or wrong-user token returns the
+ *   EXACT 409 `DUPLICATE_REGISTRATION` as any other taken email
+ *   (SEC-29: the response must not confirm the email is rejected).
+ *   Once the token is accepted: the profile is updated in place (new
+ *   name/phone/student ID/department/batch, status back to
+ *   'pending_review', rejection_reason cleared), a NEW
+ *   verification_requests row is inserted (admissible under the
+ *   one-open-request index — 'rejected' is not in its predicate), the
+ *   credential password is replaced with the newly submitted one, the
+ *   user's name is refreshed and "emailVerified" stays false, all
+ *   sessions are revoked, live activation tokens/sessions and live
+ *   activation OTPs for the user/email are consumed (never deleted),
+ *   and an audit row `registration.reregistered` records the
+ *   previous request id. The new application then goes through the
+ *   SAME workflow as a fresh one (admin review -> approval ->
+ *   activation link + OTP -> active). The rejected request, its
+ *   reviews, its audit rows and its ID documents are preserved.
+ *   NOTE: `address` is not collected by the registration form (the
+ *   fresh insert never sets it either), so re-registration leaves the
+ *   stored address untouched rather than inventing one.
+ * The student-ID check excludes the re-registering user's own row, so
+ * reusing their own ID (e.g. 232-115-310) passes while another user's
+ * ID still 409s.
  *
  * @throws {RegistrationError} 409 `DUPLICATE_REGISTRATION` (same code,
  *   status and message whether the email or the student ID collided —
@@ -263,16 +381,76 @@ export async function registerStudent(
   const run = deps.db ?? withTransaction;
   return run(async (db) => {
     const emailTaken = await db.query(
-      `select id from "user" where lower(email) = $1 limit 1`,
+      `select id from "user" where lower(email) = $1 limit 1 for update`,
       [input.personalEmail],
     );
     if (emailTaken.length > 0) {
-      // SEC-29: same generic response as a taken student ID below.
-      throw new RegistrationError(
-        DUPLICATE_REGISTRATION,
-        409,
-        DUPLICATE_REGISTRATION_MESSAGE,
+      // Status-aware duplicate handling (0020): a rejected applicant
+      // may re-register on the same row; every other taken email 409s
+      // exactly as before. The profile + latest request are read in
+      // this same transaction, under the FOR UPDATE lock above.
+      const existingUserId = String(emailTaken[0].id);
+      const profileRows = await db.query(
+        `select status from student_profiles where user_id = $1 limit 1`,
+        [existingUserId],
       );
+      const requestRows = await db.query(
+        `select id, status from verification_requests
+          where user_id = $1 order by submitted_at desc limit 1`,
+        [existingUserId],
+      );
+      const profileStatus = profileRows[0] ? String(profileRows[0].status) : null;
+      const latestRequest = requestRows[0] ?? null;
+      const latestStatus = latestRequest ? String(latestRequest.status) : null;
+      const latestRequestId = latestRequest ? String(latestRequest.id) : null;
+      if (profileStatus !== "rejected" || latestStatus !== "rejected" || !latestRequestId) {
+        // SEC-29: same generic response as a taken student ID below.
+        throw new RegistrationError(
+          DUPLICATE_REGISTRATION,
+          409,
+          DUPLICATE_REGISTRATION_MESSAGE,
+        );
+      }
+      // OTP gate (0021, H1): proof of inbox ownership BEFORE any
+      // password replacement or new request row. The token is consumed
+      // atomically in THIS transaction (see consumeReregistrationToken):
+      // a missing/invalid/expired/used/wrong-user token returns the
+      // SAME generic 409 as any other taken email (SEC-29 — the response
+      // must not confirm this email is rejected), and a failed
+      // re-registration below rolls the consume back, so the token
+      // stays usable for a retry.
+      const tokenOk = await consumeReregistrationToken(
+        db,
+        input.reregistrationToken,
+        existingUserId,
+      );
+      if (!tokenOk) {
+        throw new RegistrationError(
+          DUPLICATE_REGISTRATION,
+          409,
+          DUPLICATE_REGISTRATION_MESSAGE,
+        );
+      }
+      // Reusing the applicant's OWN student ID must pass; anyone
+      // else's ID still 409s (SEC-29 generic response).
+      const ownIdTaken = await db.query(
+        `select user_id from student_profiles
+          where student_id = $1 and user_id <> $2 limit 1`,
+        [input.studentId, existingUserId],
+      );
+      if (ownIdTaken.length > 0) {
+        throw new RegistrationError(
+          DUPLICATE_REGISTRATION,
+          409,
+          DUPLICATE_REGISTRATION_MESSAGE,
+        );
+      }
+      return reRegisterRejectedStudent(db, {
+        userId: existingUserId,
+        previousRequestId: latestRequestId,
+        input,
+        passwordHash,
+      });
     }
     const idTaken = await db.query(
       `select user_id from student_profiles where student_id = $1 limit 1`,
@@ -355,8 +533,159 @@ export async function registerStudent(
         now,
       ],
     );
-    return { userId, verificationRequestId, status: "pending_review" as const };
+    return {
+      userId,
+      verificationRequestId,
+      status: "pending_review" as const,
+      reRegistered: false,
+    };
   });
+}
+
+/**
+ * Re-open an application for a previously REJECTED applicant, on the
+ * SAME "user" row, inside the caller's transaction (0020).
+ *
+ * The caller has already established, under the `FOR UPDATE` lock on
+ * the user row, that the profile is 'rejected' AND the latest request
+ * is 'rejected', and that the submitted student ID belongs to no other
+ * user — AND (0021, H1) that the caller presented a valid
+ * re-registration token, consumed atomically in this same transaction
+ * by `consumeReregistrationToken` before this function runs. Everything
+ * below commits or rolls back with the transaction (including the token
+ * consume, so a failed re-registration does not burn the token):
+ * - "user": name refreshed, "emailVerified" kept false (a new
+ *   application is unverified until its own approval + activation).
+ * - "account" (providerId 'credential'): password hash replaced with
+ *   the newly submitted password — silently reusing the old, possibly
+ *   forgotten password would be a UX and security trap. If no
+ *   credential row exists (data corruption, never expected), one is
+ *   inserted instead of failing the re-registration.
+ * - student_profiles: updated in place (new name/phone/email/
+ *   department/batch/student ID, status back to 'pending_review',
+ *   rejection_reason + activated_at cleared). The rejected request row
+ *   itself is NOT touched — it stays 'rejected' forever.
+ * - "session": all sessions for the user revoked (a rejected
+ *   applicant keeps no live session).
+ * - activation_tokens / activation_sessions: live (unconsumed) rows
+ *   for the user are consumed (consumed_at = now()) — never deleted,
+ *   so the history of any earlier approval attempt survives.
+ * - otp_codes: live 'activation' OTPs for the user or the email are
+ *   consumed likewise (a stale activation code must never activate
+ *   the NEW application).
+ * - verification_requests: a NEW 'pending_review' row (admissible
+ *   under the one-open-request index — the old row is 'rejected').
+ * - audit_logs: `registration.reregistered` with the previous
+ *   request id, so the re-application is traceable to the rejection.
+ *
+ * A 23505 race (another registration taking the student ID, or a
+ * concurrent re-registration opening a request first) maps to the
+ * generic 409 `DUPLICATE_REGISTRATION`, exactly like the fresh path's
+ * backstop — the violated constraint name is never surfaced.
+ */
+async function reRegisterRejectedStudent(
+  db: DbPort,
+  args: {
+    userId: string;
+    previousRequestId: string;
+    input: RegistrationInput;
+    passwordHash: string;
+  },
+): Promise<RegisterStudentResult> {
+  const { userId, previousRequestId, input, passwordHash } = args;
+  const verificationRequestId = randomUUID();
+  const now = new Date().toISOString();
+  try {
+    await db.query(
+      `update "user" set name = $2, "emailVerified" = false, "updatedAt" = $3
+        where id = $1`,
+      [userId, input.fullName, now],
+    );
+    const accountRows = await db.query(
+      `update "account" set password = $2, "updatedAt" = $3
+        where "userId" = $1 and "providerId" = 'credential' returning id`,
+      [userId, passwordHash, now],
+    );
+    if (accountRows.length === 0) {
+      await db.query(
+        `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
+         values ($1, $2, 'credential', $3, $4, $5, $5)`,
+        [randomUUID(), userId, userId, passwordHash, now],
+      );
+    }
+    await db.query(
+      `update student_profiles
+          set full_name = $2, phone = $3, personal_email = $4,
+              department = $5, batch = $6, student_id = $7,
+              status = 'pending_review', rejection_reason = null,
+              activated_at = null, updated_at = $8
+        where user_id = $1`,
+      [
+        userId,
+        input.fullName,
+        input.phone,
+        input.personalEmail,
+        input.department ?? null,
+        input.batch ?? null,
+        input.studentId,
+        now,
+      ],
+    );
+    await db.query(`delete from "session" where "userId" = $1`, [userId]);
+    await db.query(
+      `update activation_tokens set consumed_at = now()
+        where user_id = $1 and consumed_at is null`,
+      [userId],
+    );
+    await db.query(
+      `update activation_sessions set consumed_at = now()
+        where user_id = $1 and consumed_at is null`,
+      [userId],
+    );
+    await db.query(
+      `update otp_codes set consumed_at = now()
+        where purpose = 'activation' and consumed_at is null
+          and (user_id = $1 or identifier = $2)`,
+      [userId, input.personalEmail],
+    );
+    await db.query(
+      `insert into verification_requests (id, user_id, status, submitted_at)
+       values ($1, $2, 'pending_review', $3)`,
+      [verificationRequestId, userId, now],
+    );
+    await db.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, metadata, created_at)
+       values ($1, 'registration.reregistered', $1, 'verification_request', $2::jsonb, $3)`,
+      [
+        userId,
+        JSON.stringify({
+          verificationRequestId,
+          previousRequestId,
+          studentId: input.studentId,
+        }),
+        now,
+      ],
+    );
+  } catch (err) {
+    // Race backstop (same mapping as the fresh path): a concurrent
+    // registration with the same student ID, or a concurrent
+    // re-registration opening a request first, collides on a unique
+    // index. SEC-29: the generic duplicate, never the constraint name.
+    if (err instanceof Error && /duplicate key|unique/i.test(err.message)) {
+      throw new RegistrationError(
+        DUPLICATE_REGISTRATION,
+        409,
+        DUPLICATE_REGISTRATION_MESSAGE,
+      );
+    }
+    throw err;
+  }
+  return {
+    userId,
+    verificationRequestId,
+    status: "pending_review" as const,
+    reRegistered: true,
+  };
 }
 
 /**

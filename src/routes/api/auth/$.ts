@@ -17,6 +17,18 @@
  *   A limited attempt gets a 429 `RATE_LIMITED` (with `Retry-After`) and
  *   never reaches the scrypt password verification; a legitimate sign-in
  *   passes through untouched;
+ * - `POST /api/auth/admin/sign-in`, the dedicated admin entry point
+ *   (G4 fix, 2026-12-02): same login limiter, for the same reason —
+ *   it burns one scrypt verification per attempt;
+ * - a shared-endpoint sign-in that Better Auth refuses with
+ *   `FAILED_TO_CREATE_SESSION` (the admin session-block hook in
+ *   `src/lib/auth/admin-sign-in.server.ts` returning `false`): the
+ *   mount re-confirms the admin role by email and translates the 401
+ *   into a clear 403 `ADMIN_SIGN_IN_NOT_ALLOWED` ("Admin accounts
+ *   must sign in at /admin/login"). The translation is safe because
+ *   reaching session creation already proved the credentials valid
+ *   (a wrong password is rejected before the hook runs), and a
+ *   role-lookup error passes the original 401 through unchanged.
  * - `POST /api/auth/change-password` and `/api/auth/update-user`, which
  *   are IP-metered (10 per 15 min) because each burns a scrypt
  *   verification (Wave 1).
@@ -46,6 +58,7 @@ async function handleAuthRequest(request: Request): Promise<Response> {
     checkLoginRateLimit,
     checkRateLimit,
     extractLoginEmail,
+    isAdminSignInPath,
     isSensitiveAuthWritePath,
     isSignInEmailPath,
     isSignUpPath,
@@ -67,14 +80,21 @@ async function handleAuthRequest(request: Request): Promise<Response> {
   }
 
   const ip = parseClientIp(request.headers);
+  // Email of THIS sign-in attempt (shared or admin endpoint), captured
+  // before delegating: the request body is consumed by `auth.handler`,
+  // so the post-handler translation below cannot re-read it.
+  let signInEmail: string | null = null;
+  const isSharedSignIn =
+    request.method === "POST" && isSignInEmailPath(url.pathname);
   try {
-    if (request.method === "POST" && isSignInEmailPath(url.pathname)) {
+    if (isSharedSignIn || (request.method === "POST" && isAdminSignInPath(url.pathname))) {
       let email: string | null = null;
       try {
         email = extractLoginEmail(await request.clone().json());
       } catch {
         email = null; // not JSON — Better Auth will reject it; IP bucket still applies
       }
+      signInEmail = email;
       checkLoginRateLimit(ip, email ?? "");
     } else if (
       request.method === "POST" &&
@@ -100,7 +120,49 @@ async function handleAuthRequest(request: Request): Promise<Response> {
   }
 
   const { auth } = await import("@/lib/auth/server");
-  return auth.handler(request);
+  const response = await auth.handler(request);
+
+  // G4 fix (2026-12-02): translate a hook-blocked admin sign-in into
+  // the clear 403. Better Auth refused the session BEFORE creating it
+  // (`FAILED_TO_CREATE_SESSION` — the `session.create.before` hook
+  // returned `false`), which only happens after the password and the
+  // email-verification checks passed, so the credentials are proven
+  // valid at this point and a role lookup cannot leak anything a
+  // wrong-password probe could learn. Confirm the admin role by email;
+  // anything else (non-admin, lookup error, unparseable body) passes
+  // the original response through untouched.
+  if (isSharedSignIn && signInEmail && response.status === 401) {
+    let code: unknown = null;
+    try {
+      const data = (await response.clone().json()) as Record<string, unknown>;
+      code = data?.code ?? null;
+    } catch {
+      return response;
+    }
+    if (code === "FAILED_TO_CREATE_SESSION") {
+      try {
+        const { isAdminByEmail, translateBlockedSignInResponse } =
+          await import("@/lib/auth/admin-sign-in.server");
+        const translated = translateBlockedSignInResponse({
+          status: response.status,
+          code: typeof code === "string" ? code : null,
+          isAdmin: await isAdminByEmail(signInEmail),
+        });
+        if (translated) {
+          return new Response(JSON.stringify(translated.body), {
+            status: translated.status,
+            headers: { "content-type": "application/json; charset=utf-8" },
+          });
+        }
+      } catch {
+        // Role lookup failed: fail closed by keeping the original 401
+        // (no session was created either way) and leaking nothing.
+        return response;
+      }
+    }
+  }
+
+  return response;
 }
 
 export const Route = createFileRoute("/api/auth/$")({

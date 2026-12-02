@@ -76,3 +76,48 @@ test("fix 6: change-password / update-user are IP-metered before delegating", ()
     "the sign-in email pre-check must remain",
   );
 });
+
+test("G4 (2026-12-02): the admin sign-in endpoint is login-rate-limited like the shared sign-in", () => {
+  assert.ok(
+    mountSrc.includes("isAdminSignInPath(url.pathname)"),
+    "the mount must classify the admin sign-in path with isAdminSignInPath",
+  );
+  const adminAt = mountSrc.indexOf("isAdminSignInPath(url.pathname)");
+  const delegateAt = mountSrc.indexOf("auth.handler(request)");
+  assert.ok(adminAt >= 0 && delegateAt >= 0, "both sites must exist");
+  assert.ok(
+    adminAt < delegateAt,
+    "the admin-endpoint limiter must run before the auth.handler delegation",
+  );
+});
+
+test("G4 (2026-12-02): a hook-blocked admin sign-in is translated to the clear 403 after the handler", () => {
+  // The translation must happen AFTER auth.handler returns (the hook's
+  // FAILED_TO_CREATE_SESSION is what it translates), and only after
+  // re-confirming the admin role by email — a wrong password never
+  // reaches the hook, so the lookup cannot leak admin status.
+  assert.ok(
+    mountSrc.includes('"FAILED_TO_CREATE_SESSION"'),
+    "the mount must detect the hook's FAILED_TO_CREATE_SESSION refusal",
+  );
+  assert.ok(
+    mountSrc.includes("isAdminByEmail(signInEmail)"),
+    "the mount must re-confirm the admin role by email before translating",
+  );
+  assert.ok(
+    mountSrc.includes("translateBlockedSignInResponse("),
+    "the mount must use the pure translation decision",
+  );
+  const delegateAt = mountSrc.indexOf("auth.handler(request)");
+  const translateAt = mountSrc.indexOf("translateBlockedSignInResponse(");
+  assert.ok(
+    delegateAt < translateAt,
+    "the translation must run after the auth.handler delegation",
+  );
+  // A role-lookup error must keep the original 401, never invent a 403.
+  const translateBlock = mountSrc.slice(translateAt);
+  assert.ok(
+    translateBlock.includes("return response;"),
+    "a failed role lookup must pass the original response through",
+  );
+});

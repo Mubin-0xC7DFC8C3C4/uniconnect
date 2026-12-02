@@ -34,14 +34,37 @@ import { Field, TextInput } from "@/components/ui/field";
  * which controls real session persistence server-side.
  *
  * After sign-in the destination depends on the account's standing:
- * active -> /dashboard; admin -> /admin (an admin is never sent to a
- * student dashboard); signed in but no student profile -> /register.
+ * active -> /dashboard; signed in but no student profile -> /register.
+ * An ADMIN is never admitted here: an admin account signing in on
+ * this page (the shared student + faculty entry point — there is no
+ * separate faculty login page by design) is signed OUT again and shown
+ * an error ("Admin accounts must sign in at /admin/login"). The admin
+ * area is reached only via the dedicated /admin/login page.
+ *
+ * Honest limit (CLOSED server-side 2026-12-02, G4 fix — this
+ * revocation stays as defence-in-depth): the shared endpoint now
+ * refuses admins BEFORE any session is created
+ * (`databaseHooks.session.create.before` in
+ * `src/lib/auth/admin-sign-in.server.ts` + the mount's 403
+ * translation in `src/routes/api/auth/$.ts`), so a direct API call
+ * with admin credentials no longer obtains a session. This page's
+ * post-sign-in revocation below still runs for any admin session
+ * that reaches it another way (e.g. minted before the fix, or via a
+ * stale session); the /admin route guard and `requireAdmin` remain
+ * the server-side backstop.
+ * Dual-role edge (unchanged): an admin who is ALSO an active student
+ * is admitted to the student area, exactly as `classifyGate` in
+ * `src/lib/auth/session-gate.ts` decides — that combination cannot
+ * arise through registration (no role field) or bootstrap, and no DB
+ * constraint was added for it (audit G6).
  * A pending / rejected student can never reach sign-in success at all:
  * Better Auth denies sign-in for any user whose email is not verified
- * (`requireEmailVerification: true`, 2026-11-29 redesign, kept by the
- * 2026-11-30 owner correction — approval itself verifies the email) and
- * no session is created, so the sign-in error is mapped to the generic
- * denial below (never the specific state — a status oracle, SEC-29).
+ * (`requireEmailVerification: true`) and no session is created, so the
+ * sign-in error is mapped to the generic denial below (never the specific
+ * state — a status oracle, SEC-29). An APPROVED student is likewise
+ * denied until they complete activation: approval mints the activation
+ * link (restored 2026-11-30, superseding the 12:11 direct-login
+ * correction), and only the OTP on /activate sets `emailVerified`.
  * The ONLY way to arrive here already signed in but non-active is a
  * stale session (created before the account left `active`, or a session
  * that survived a rejection); the mount effect signs that session out
@@ -67,11 +90,10 @@ function denialMessageForGate(gate: {
     return "Your application was not approved. Contact the university administration.";
   }
   if (request === "approved" || request === "pending_email_verification") {
-    // `pending_email_verification` is a legacy status (rows approved
-    // under the removed activation workflow; migration 0019 normalises
-    // them to `approved`). Either way the account is approved and the
-    // student can now log in with their email and password.
-    return "Your application was approved. You can now log in with your email and password.";
+    // RESTORED 2026-11-30 (owner brief — supersedes the 12:11 direct-login
+    // correction): approval does NOT grant login. The student must open
+    // the activation link emailed on approval and enter the OTP first.
+    return "Your application was approved. Open the activation link sent to your email and enter the verification code to activate your account, then log in.";
   }
   if (request === "pending_review" || profile === "pending_review") {
     return "Your application is still awaiting admin review. You will receive an email once it has been reviewed.";
@@ -79,12 +101,19 @@ function denialMessageForGate(gate: {
   if (profile === "suspended") {
     return "Your account is suspended. Contact the university administration.";
   }
-  return "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, you can now log in with your email and password.";
+  return "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, open the activation link sent to your email and enter the verification code to activate your account.";
 }
 
 /** Generic denial for a FAILED sign-in — never reveals the specific state (SEC-29). */
 const NOT_ACTIVE_MESSAGE =
-  "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, you can now log in with your email and password.";
+  "Your account is not active yet. If your application is awaiting admin review, you will receive an email once it is reviewed. If it was approved, open the activation link sent to your email and enter the verification code to activate your account.";
+
+/** Shown when the session-gate lookup fails: fail closed, never navigate on an unverified gate (security review 2026-11-30, M1). */
+const GATE_CHECK_FAILED_MESSAGE =
+  "We could not verify your account just now. You have been signed out — please sign in again.";
+
+/** Shown when an admin account signs in on the student/faculty entry point. */
+const ADMIN_ENTRY_POINT_MESSAGE = "Admin accounts must sign in at /admin/login";
 
 export function LoginPage() {
   const hydrated = useAppStore((state) => state.hydrated);
@@ -105,15 +134,17 @@ export function LoginPage() {
   }>({});
 
   // Already signed in (e.g. a return visit): check the gate. Active ->
-  // /dashboard. Signed in but NOT active (a stale session — a fresh
-  // sign-in is denied for unverified users) -> sign the stale session
-  // out and show the SPECIFIC denial. This visitor IS authenticated, so
-  // the specific status may be shown (unlike a failed sign-in, where
-  // the state is never revealed — SEC-29). The raw `authClient.signOut`
-  // is used here deliberately instead of the `signOut()` helper in
-  // `@/lib/auth/client`: that helper redirects away, which would lose
-  // the denial message; here the session is revoked server-side and the
-  // page stays put to show it.
+  // /dashboard. An admin landing here with a live session is signed
+  // OUT and shown the admin entry-point error — never navigated to
+  // /admin from this page. Signed in but NOT active (a stale session —
+  // a fresh sign-in is denied for unverified users) -> sign the stale
+  // session out and show the SPECIFIC denial. This visitor IS
+  // authenticated, so the specific status may be shown (unlike a failed
+  // sign-in, where the state is never revealed — SEC-29). The raw
+  // `authClient.signOut` is used here deliberately instead of the
+  // `signOut()` helper in `@/lib/auth/client`: that helper redirects
+  // away, which would lose the denial message; here the session is
+  // revoked server-side and the page stays put to show it.
   useEffect(() => {
     if (!hydrated || !signedIn) return;
     let cancelled = false;
@@ -130,7 +161,18 @@ export function LoginPage() {
           return;
         }
         if (gate.isAdmin && gate.studentStatus !== "active") {
-          void navigate({ to: "/admin", replace: true });
+          // An admin who landed here with a live session (e.g. signed
+          // in on this page before the separation, or via a stale
+          // session): revoke it and explain where admins sign in.
+          // Never navigate to /admin from this page.
+          try {
+            await authClient.signOut();
+          } catch {
+            /* best-effort — the store flag is cleared below regardless */
+          }
+          if (cancelled) return;
+          storeSignOut();
+          setErrors({ form: ADMIN_ENTRY_POINT_MESSAGE });
           return;
         }
         // Stale session, non-active student: revoke it and explain why.
@@ -143,9 +185,20 @@ export function LoginPage() {
         storeSignOut();
         setErrors({ form: denialMessageForGate(gate) });
       } catch {
-        // Gate lookup failed (network): leave the session alone and let
-        // the _app route gate re-check it on the next navigation.
-        if (!cancelled) void navigate({ to: "/dashboard", replace: true });
+        // Gate lookup failed (network): FAIL CLOSED (security review
+        // 2026-11-30, M1). The session's standing is unverified, so do
+        // NOT navigate to /dashboard — that would let an admin reach
+        // /admin via this page. Revoke the session best-effort, clear
+        // the store flag, stay on /login and explain.
+        try {
+          await authClient.signOut();
+        } catch {
+          /* best-effort — the store flag is cleared below regardless */
+        }
+        if (!cancelled) {
+          storeSignOut();
+          setErrors({ form: GATE_CHECK_FAILED_MESSAGE });
+        }
       }
     })();
     return () => {
@@ -207,16 +260,31 @@ export function LoginPage() {
       // student may land on the dashboard (a pending / rejected student
       // can never reach sign-in success at all, so any non-active gate
       // here is a stale session).
-      let destination: "/dashboard" | "/register" | "/admin" = "/dashboard";
+      let destination: "/dashboard" | "/register" = "/dashboard";
       try {
         const gate = await getSessionGate();
         if (!gate.signedIn) {
           destination = "/dashboard";
         } else if (gate.isAdmin && gate.studentStatus !== "active") {
-          // An admin signing in through the student login page goes to
-          // the admin area, never to a student dashboard (see
-          // `src/lib/auth/session-gate.ts`).
-          destination = "/admin";
+          // An admin signing in through the student/faculty login page
+          // is NOT sent to the admin area: the session just minted is
+          // revoked server-side and the visitor is told to use
+          // /admin/login. (Since the G4 fix, 2026-12-02, the shared
+          // endpoint refuses admins BEFORE minting a session, so this
+          // branch is now defence-in-depth for sessions minted another
+          // way — e.g. before the fix, or a stale session — not the
+          // primary protection; see the header note.)
+          // Dual-role edge, unchanged: an admin who is ALSO an active
+          // student falls through to the /dashboard branch below,
+          // exactly as `classifyGate` decides (audit G6).
+          try {
+            await authClient.signOut();
+          } catch {
+            /* best-effort — the store flag is cleared below regardless */
+          }
+          storeSignOut();
+          setErrors({ form: ADMIN_ENTRY_POINT_MESSAGE });
+          return;
         } else if (gate.devMode || gate.studentStatus === "active") {
           destination = "/dashboard";
         } else if (gate.studentStatus === null) {
@@ -235,10 +303,19 @@ export function LoginPage() {
           return;
         }
       } catch {
-        // Gate lookup failed (network): the _app route gate re-checks the
-        // session before rendering anything, so fall through to /dashboard
-        // and let it bounce the visitor if the session is not usable.
-        destination = "/dashboard";
+        // Gate lookup failed (network): FAIL CLOSED (security review
+        // 2026-11-30, M1). The session's standing is unverified, so do
+        // NOT fall through to /dashboard — that would let an admin reach
+        // /admin via this page. Revoke the session best-effort, clear
+        // the store flag, stay on /login and explain.
+        try {
+          await authClient.signOut();
+        } catch {
+          /* best-effort — the store flag is cleared below regardless */
+        }
+        storeSignOut();
+        setErrors({ form: GATE_CHECK_FAILED_MESSAGE });
+        return;
       }
       // Cache the backend-confirmed session for the layout gate, then go.
       signIn();

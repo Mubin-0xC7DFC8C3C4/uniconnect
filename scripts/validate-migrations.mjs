@@ -45,6 +45,22 @@
  *    (profile `active` + `activated_at`, user `emailVerified = true`);
  *    an already-active account is untouched (re-runnable); the 0013
  *    legacy tables/columns and the `activation` OTP purpose still exist.
+ * 9. Re-registration + restored activation (0020, 2026-11-30 owner
+ *    brief §3): re-applying 0020 after seeding a `rejected`
+ *    application and a grandfathered approved account changes NEITHER
+ *    (no backfill re-run, no delete); the re-registration-shaped
+ *    writes are admissible (rejected profile back to `pending_review`
+ *    + a new `pending_review` request while the old request stays
+ *    `rejected`, one-open index still guards the new request); the
+ *    status CHECK still admits `pending_email_verification` and the
+ *    `otp_codes` CHECK still admits `activation`; `"user".email`
+ *    UNIQUE is still enforced.
+ * 10. OTP-gated re-registration (0021, 2026-12-02 owner decision H1):
+ *    re-applying 0021 is idempotent; the `otp_codes` CHECK admits the
+ *    new `'reregistration'` purpose; the `reregistration_tokens`
+ *    table exists with at most one unconsumed token per user (a second
+ *    live insert is rejected, consuming the first admits a new one);
+ *    existing applications are untouched (no backfill, no delete).
  *
  * Usage: `node scripts/validate-migrations.mjs` (or `npm run db:validate`).
  * Exit 0 = all checks passed; exit 1 = failure, with the failing check
@@ -561,6 +577,164 @@ async function main() {
        values ('o-2', 'u-3', 'c@example.com', 'email', 'activation', 'cc', 'dd', now() + interval '10 minutes')`,
     );
     check("otp_codes still accepts purpose 'activation' (faculty flow)", true);
+
+    // --- Re-registration + restored activation (0020) checks ---
+    // Seed a rejected application (old request + rejected profile) and
+    // a grandfathered approved account (0019 backfill: active +
+    // emailVerified), then re-apply 0020 itself and prove it changes
+    // NEITHER — no backfill re-run, no delete, no status flip.
+    await pg.exec(
+      `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
+       values ('u-7', 'G', 'g@example.com', false, now(), now()),
+              ('u-8', 'H', 'h@example.com', true, now(), now());
+       insert into student_profiles (user_id, full_name, phone, personal_email, student_id, status)
+         values ('u-7', 'G', '01700000007', 'g@example.com', 'mu-107', 'rejected'),
+                ('u-8', 'H', '01700000008', 'h@example.com', 'mu-108', 'active');
+       update student_profiles set activated_at = '2026-11-30 06:44:21+00' where user_id = 'u-8';
+       insert into verification_requests (id, user_id, status) values ('r-10', 'u-7', 'rejected'),
+              ('r-11', 'u-8', 'approved')`,
+    );
+    await pg.exec(await readFile(join(migrationsDir, "0020_restore_student_activation.sql"), "utf8"));
+    const after0020 = (
+      await pg.query(
+        `select vr.id, vr.status as request_status,
+                sp.status as profile_status, sp.activated_at,
+                u."emailVerified" as email_verified
+           from verification_requests vr
+           join student_profiles sp on sp.user_id = vr.user_id
+           join "user" u on u.id = vr.user_id
+          where vr.id in ('r-10', 'r-11')
+          order by vr.id`,
+      )
+    ).rows;
+    const rejectedRow = after0020.find((r) => r.id === "r-10");
+    const approvedRow = after0020.find((r) => r.id === "r-11");
+    check(
+      "0020 leaves a rejected application untouched (no backfill, no delete)",
+      after0020.length === 2 &&
+        rejectedRow?.request_status === "rejected" &&
+        rejectedRow?.profile_status === "rejected" &&
+        rejectedRow?.email_verified === false,
+      after0020.map((r) => `${r.id}=${r.request_status}/${r.profile_status}`).join(", "),
+    );
+    const approvedActivatedAt =
+      approvedRow?.activated_at instanceof Date
+        ? approvedRow.activated_at.toISOString()
+        : String(approvedRow?.activated_at ?? "");
+    check(
+      "0020 leaves a grandfathered approved account untouched (0019 backfill NOT re-run)",
+      approvedRow?.request_status === "approved" &&
+        approvedRow?.profile_status === "active" &&
+        approvedRow?.email_verified === true &&
+        approvedActivatedAt === "2026-11-30T06:44:21.000Z",
+      approvedActivatedAt,
+    );
+    // The re-registration-shaped writes the code performs are
+    // admissible: the rejected profile returns to pending_review and a
+    // NEW pending_review request opens while the old one stays rejected.
+    await pg.exec(
+      `update student_profiles set status = 'pending_review', rejection_reason = null where user_id = 'u-7';
+       insert into verification_requests (id, user_id, status) values ('r-12', 'u-7', 'pending_review')`,
+    );
+    const rereg = (
+      await pg.query(
+        `select status from verification_requests where id in ('r-10', 'r-12') order by id`,
+      )
+    ).rows;
+    check(
+      "re-registration writes admissible: new pending_review request opens, old request stays rejected",
+      rereg.length === 2 &&
+        rereg.find((r) => r.status === "rejected") !== undefined &&
+        rereg.find((r) => r.status === "pending_review") !== undefined,
+      rereg.map((r) => r.status).join(", "),
+    );
+    // ...but the one-open-request index still guards the NEW request:
+    // a second open request for the same user is rejected.
+    let secondOpenAfterReregRejected = false;
+    try {
+      await pg.exec(
+        `insert into verification_requests (id, user_id, status) values ('r-14', 'u-7', 'pending_review')`,
+      );
+    } catch {
+      secondOpenAfterReregRejected = true;
+    }
+    check("one open request per user still guards a re-registered application", secondOpenAfterReregRejected);
+    // The status CHECK re-asserted by 0020 still admits the restored
+    // activation state (u-2's only request is 'active', which is not in
+    // the one-open predicate, so this insert is admissible).
+    await pg.exec(
+      `insert into verification_requests (id, user_id, status) values ('r-13', 'u-2', 'pending_email_verification')`,
+    );
+    check("verification_requests still accepts 'pending_email_verification' after 0020", true);
+    // The guards 0020 retains still hold: "user".email UNIQUE.
+    let duplicateEmailRejected = false;
+    try {
+      await pg.exec(
+        `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
+         values ('u-9', 'I', 'g@example.com', false, now(), now())`,
+      );
+    } catch {
+      duplicateEmailRejected = true;
+    }
+    check('"user".email UNIQUE still enforced after 0020 (no second row for a re-registration)', duplicateEmailRejected);
+
+    // --- OTP-gated re-registration (0021) checks ---
+    // Re-apply 0021 (it already ran once in the full pass above) and
+    // prove the new purpose + token table hold. No backfill, no delete:
+    // the rejected application seeded above is untouched.
+    await pg.exec(await readFile(join(migrationsDir, "0021_reregistration_otp.sql"), "utf8"));
+    await pg.exec(
+      `insert into otp_codes (id, user_id, identifier, channel, purpose, code_hash, code_salt, expires_at)
+       values ('o-3', 'u-7', 'g@example.com', 'email', 'reregistration', 'ee', 'ff', now() + interval '10 minutes')`,
+    );
+    check("otp_codes accepts purpose 'reregistration' after 0021", true);
+    const reregistrationTables = (
+      await pg.query(
+        `select table_name from information_schema.tables
+          where table_schema = 'public' and table_name = 'reregistration_tokens'`,
+      )
+    ).rows;
+    check("reregistration_tokens table exists after 0021", reregistrationTables.length === 1);
+    // One live token per user: a second unconsumed token for the same
+    // user is rejected; consuming the first admits a new one (the
+    // issuer consumes old tokens before minting).
+    await pg.exec(
+      `insert into reregistration_tokens (token_hash, user_id, identifier, expires_at)
+       values ('tok-1', 'u-7', 'g@example.com', now() + interval '30 minutes')`,
+    );
+    let secondLiveReregTokenRejected = false;
+    try {
+      await pg.exec(
+        `insert into reregistration_tokens (token_hash, user_id, identifier, expires_at)
+         values ('tok-2', 'u-7', 'g@example.com', now() + interval '30 minutes')`,
+      );
+    } catch {
+      secondLiveReregTokenRejected = true;
+    }
+    check("one live re-registration token per user (second insert rejected)", secondLiveReregTokenRejected);
+    await pg.exec(
+      `update reregistration_tokens set consumed_at = now() where token_hash = 'tok-1';
+       insert into reregistration_tokens (token_hash, user_id, identifier, expires_at)
+       values ('tok-2', 'u-7', 'g@example.com', now() + interval '30 minutes')`,
+    );
+    check("consuming a token admits a fresh one for the same user", true);
+    // 0021 changes no existing row: the rejected application is still
+    // rejected, the grandfathered account still active.
+    const after0021 = (
+      await pg.query(
+        `select vr.id, vr.status as request_status, sp.status as profile_status
+           from verification_requests vr
+           join student_profiles sp on sp.user_id = vr.user_id
+          where vr.id in ('r-10', 'r-11') order by vr.id`,
+      )
+    ).rows;
+    check(
+      "0021 leaves existing applications untouched (no backfill, no delete)",
+      after0021.length === 2 &&
+        after0021.find((r) => r.id === "r-10")?.request_status === "rejected" &&
+        after0021.find((r) => r.id === "r-11")?.request_status === "approved",
+      after0021.map((r) => `${r.id}=${r.request_status}/${r.profile_status}`).join(", "),
+    );
   } finally {
     await pg.close();
   }

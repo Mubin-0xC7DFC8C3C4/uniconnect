@@ -27,13 +27,16 @@
  * surface as generic 500s. Never trust a client-supplied user id:
  * registration creates its own user and uploads use the just-created ids.
  *
- * FLOW (2026-11-29 redesign, student activation removed 2026-11-30):
- * registration creates a `pending_review` application and stores both
- * ID images. There is NO OTP at registration, NO Gemini attempt, and
- * NO status token. The applicant is sent to `/registration-submitted`;
- * on admin approval the account becomes immediately login-eligible
- * and the student signs in directly with the email and password from
- * registration.
+ * FLOW (2026-11-29 redesign; student activation RESTORED 2026-11-30,
+ * owner brief §3 — superseding the 2026-11-30 12:11 direct-login
+ * correction): registration creates a `pending_review` application and
+ * stores both ID images. There is NO OTP at registration, NO Gemini
+ * attempt, and NO status token. The applicant is sent to
+ * `/registration-submitted`; on admin approval the student receives an
+ * activation LINK by email, opens it (60-minute session, request
+ * `pending_email_verification`), enters the emailed OTP, and only then
+ * is the account `active` and the student able to sign in with the
+ * email and password from registration. Approval alone grants no login.
  */
 import { createServerFn } from "@tanstack/react-start";
 import { parseRegistrationFormData } from "./registration-inputs";

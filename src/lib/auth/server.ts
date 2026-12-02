@@ -43,6 +43,10 @@ import {
   type ProductionDetectionOptions,
 } from "../health.server.ts";
 import { emailAndPasswordEnabled } from "./email-password";
+import {
+  adminSignInPlugin,
+  createAdminSessionBlockHook,
+} from "./admin-sign-in.server";
 import { gateIdentitySessions } from "./gate-session.server";
 import { pgliteDialect } from "./pglite-dialect";
 
@@ -323,13 +327,14 @@ export const auth = betterAuth({
   // `authClient.signUp.email` has no legitimate caller in this app.
   //
   // `requireEmailVerification: true` (registration-workflow redesign,
-  // 2026-11-29; kept by the 2026-11-30 owner correction): Better Auth
-  // denies sign-in for any user whose `"emailVerified"` is false —
-  // pending review or rejected — and no session is created. Only an
-  // approved account (email verified by the approval decision itself,
-  // which also flips the profile to `active`) can sign in. The
-  // bootstrap admin has `emailVerified = true`
-  // (`scripts/bootstrap-admin.mjs`), so the admin is unaffected.
+  // 2026-11-29; restored activation flow, owner brief 2026-11-30 §3):
+  // Better Auth denies sign-in for any user whose `"emailVerified"`
+  // is false — pending review, rejected, or approved-but-not-yet-
+  // activated — and no session is created. Only an account activated
+  // by the post-approval link + OTP (which sets `"emailVerified"` and
+  // flips the profile to `active`) can sign in. The bootstrap admin
+  // has `emailVerified = true` (`scripts/bootstrap-admin.mjs`), so the
+  // admin is unaffected.
   ...(emailAndPasswordEnabled
     ? {
         emailAndPassword: {
@@ -339,6 +344,18 @@ export const auth = betterAuth({
         },
       }
     : {}),
+
+  // Direct-API admin sign-in protection (G4 fix, 2026-12-02 — see
+  // `./admin-sign-in.server.ts` for the full argument): the
+  // `session.create.before` hook refuses a session for an admin on the
+  // SHARED sign-in endpoint (`/sign-in/email`) BEFORE any session row,
+  // cookie or token exists. It runs after password verification (the
+  // sign-in route verifies the credential first), so a wrong password
+  // never reaches it and learns nothing about admin status. A
+  // role-lookup error fails closed (no session). The dedicated admin
+  // endpoint (`/admin/sign-in`, `adminSignInPlugin` below) is exempt
+  // by path, so admins can still sign in — only there.
+  databaseHooks: createAdminSessionBlockHook(),
 
   // `__Host-` prefixed cookies: the browser REFUSES any same-named cookie that
   // carries a `Domain` attribute, so a sibling `*.grok.me` app cannot "toss" a
@@ -360,6 +377,14 @@ export const auth = betterAuth({
 
   plugins: [
     gateIdentitySessions(),
+
+    // Dedicated admin sign-in (`POST /api/auth/admin/sign-in`): the
+    // ONLY server-side entry point that mints a session for an admin.
+    // The shared endpoint refuses admins (databaseHooks above), so
+    // without this plugin admins could not sign in at all. Verifies
+    // the credential first, then the admin role — see
+    // `./admin-sign-in.server.ts`.
+    adminSignInPlugin(),
 
     // Accept `Authorization: Bearer <session-token>` as an alternative to the
     // cookie. Needed for the LIVE PREVIEW: the app runs in an embedded iframe

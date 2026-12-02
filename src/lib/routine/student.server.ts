@@ -10,6 +10,7 @@
  * an explicit empty result, never another student's timetable.
  */
 import type { DbPort } from "../registration/register.server.ts";
+import { requireActiveStudent } from "../registration/student-status.server.ts";
 
 export type { DbPort };
 
@@ -57,6 +58,10 @@ export async function getMyRoutineImpl(
   deps: { db?: DbPort } = {},
 ): Promise<MyRoutine> {
   const db = await resolveDb(deps);
+  // Defence in depth (SEC-33, H2 2026-11-30): the route gate only guards
+  // page navigation — a direct server-function call must also refuse a
+  // non-active student (stale session after rejection/suspension).
+  await requireActiveStudent(userId, db);
   const profileRows = await db.query(
     `select full_name, student_id from student_profiles where user_id = $1 limit 1`,
     [userId],

@@ -106,7 +106,7 @@ describe("backend authorization — every admin server function enforces the ADM
     "claimApplicationImpl",
     "getAuditLogImpl",
     "drainEmailOutboxImpl",
-    "resendApprovalEmailImpl",
+    "resendActivationLinkImpl",
   ];
 
   it("all 10 review.server.ts admin impls call requireAdmin(userId) in their own body", () => {
@@ -138,7 +138,7 @@ describe("backend authorization — every admin server function enforces the ADM
     const fns = read("src/lib/admin/review.functions.ts");
     assert.ok(fns.includes("authMiddleware"));
     // Each of the 11 wrapped functions (9 review + suspend +
-    // resendApprovalEmail) declares a .middleware(...) line, and every
+    // resendActivationLink) declares a .middleware(...) line, and every
     // one of them includes authMiddleware (decideApplication
     // additionally runs waitUntilMiddleware first).
     const middlewareLines = fns.split("\n").filter((l) => l.includes(".middleware(["));
@@ -146,6 +146,162 @@ describe("backend authorization — every admin server function enforces the ADM
     for (const line of middlewareLines) {
       assert.ok(line.includes("authMiddleware"), `middleware line missing authMiddleware: ${line.trim()}`);
     }
+  });
+});
+
+describe("student/faculty login page — an admin signing in here is refused + signed out", () => {
+  it("the page defines the admin entry-point message naming /admin/login", () => {
+    const page = read("src/pages/login-page.tsx");
+    assert.ok(
+      page.includes('const ADMIN_ENTRY_POINT_MESSAGE = "Admin accounts must sign in at /admin/login"'),
+      "the admin refusal must name the dedicated /admin/login entry point",
+    );
+  });
+
+  it("an admin landing here with a live session is signed OUT and shown the error — never sent to /admin", () => {
+    const page = read("src/pages/login-page.tsx");
+    // The admin branch: gate.isAdmin + not an active student -> revoke
+    // the session and show the entry-point error.
+    assert.ok(
+      page.includes("if (gate.isAdmin && gate.studentStatus !== \"active\")"),
+      "the admin branch must be gated on isAdmin + not an active student",
+    );
+    assert.ok(
+      page.includes("setErrors({ form: ADMIN_ENTRY_POINT_MESSAGE })"),
+      "the admin branch must show the entry-point error",
+    );
+    assert.ok(
+      page.includes("await authClient.signOut();"),
+      "the admin session must be revoked server-side",
+    );
+    assert.ok(
+      !page.includes('navigate({ to: "/admin"'),
+      "the student/faculty login page must NEVER navigate to /admin",
+    );
+    assert.ok(
+      page.includes('navigate({ to: "/dashboard"'),
+      "only an active student is navigated onward (to /dashboard)",
+    );
+  });
+
+  it("a signed-in non-active student is signed out here too (stale session after rejection / before activation)", () => {
+    const page = read("src/pages/login-page.tsx");
+    // The fall-through after the admin branch revokes the stale session
+    // and shows the gate-specific denial — an approved-but-not-yet-
+    // activated student lands here, not on the dashboard.
+    assert.ok(
+      page.includes("denialMessageForGate(gate)"),
+      "a stale non-active session must be shown the gate-specific denial",
+    );
+    assert.ok(
+      page.includes("Stale session, non-active student: revoke it and explain why."),
+      "the stale-session branch must be documented as a revocation",
+    );
+  });
+});
+
+describe("G4 server-side admin sign-in separation (2026-12-02) — direct-API bypass closed", () => {
+  it("server.ts registers the session-block databaseHooks and the admin plugin", () => {
+    const server = read("src/lib/auth/server.ts");
+    assert.ok(
+      server.includes("databaseHooks: createAdminSessionBlockHook()"),
+      "server.ts must register the session.create.before hook",
+    );
+    assert.ok(
+      server.includes("adminSignInPlugin()"),
+      "server.ts must register the dedicated admin sign-in plugin",
+    );
+    assert.ok(
+      server.includes('from "./admin-sign-in.server"'),
+      "server.ts must import the hook + plugin from admin-sign-in.server",
+    );
+    // The tanstackStartCookies plugin must stay last (its own doc says so).
+    const adminAt = server.indexOf("adminSignInPlugin()");
+    const cookiesAt = server.indexOf("tanstackStartCookies()");
+    assert.ok(adminAt < cookiesAt, "tanstackStartCookies must stay last");
+  });
+
+  it("the hook blocks ONLY the shared endpoint, fails closed, and audits the block", () => {
+    const src = read("src/lib/auth/admin-sign-in.server.ts");
+    assert.ok(
+      src.includes('SHARED_SIGN_IN_PATH = "/sign-in/email"'),
+      "the hook scope must be the shared sign-in endpoint path",
+    );
+    assert.ok(
+      src.includes('ADMIN_SIGN_IN_PATH = "/admin/sign-in"'),
+      "the admin endpoint must be a distinct path",
+    );
+    assert.ok(
+      src.includes("ADMIN_SIGN_IN_BLOCKED_ACTION"),
+      "the blocked attempt must be audited under a new audit action",
+    );
+    assert.ok(
+      src.includes("select user_id from admin_roles where user_id = $1"),
+      "the role lookup must read admin_roles from the database",
+    );
+    // Fail closed: a lookup error returns false (refuse the session).
+    assert.ok(
+      src.includes("Fail closed") || src.includes("fail closed"),
+      "the fail-closed behaviour must be documented",
+    );
+  });
+
+  it("the admin plugin verifies the credential BEFORE the role, and refuses non-admins generically", () => {
+    const src = read("src/lib/auth/admin-sign-in.server.ts");
+    const pluginAt = src.indexOf("export function adminSignInPlugin(");
+    assert.ok(pluginAt >= 0, "adminSignInPlugin must exist");
+    const body = src.slice(pluginAt);
+    const verifyAt = body.indexOf("password.verify(");
+    const lookupAt = body.indexOf("lookup(user.id)");
+    const createAt = body.indexOf("internalAdapter.createSession(");
+    assert.ok(verifyAt >= 0 && lookupAt >= 0 && createAt >= 0);
+    assert.ok(
+      verifyAt < lookupAt,
+      "credential verification must precede the admin-role check (no oracle for wrong passwords)",
+    );
+    assert.ok(
+      lookupAt < createAt,
+      "the admin-role check must precede session creation",
+    );
+    assert.ok(
+      body.includes("ADMIN_SIGN_IN_DENIED_ACTION"),
+      "a denied non-admin attempt must be audited",
+    );
+    assert.ok(
+      body.includes("setSessionCookie("),
+      "an admin session must be issued with the session cookie",
+    );
+  });
+
+  it("the admin login page uses the dedicated endpoint, never the shared sign-in", () => {
+    const page = read("src/pages/admin-login-page.tsx");
+    assert.ok(
+      page.includes('fetch("/api/auth/admin/sign-in"'),
+      "the admin page must POST to the dedicated admin endpoint",
+    );
+    assert.ok(
+      !page.includes("authClient.signIn.email"),
+      "the admin page must NOT use the shared sign-in (which refuses admins)",
+    );
+    // Defence-in-depth stays: the gate is still checked after sign-in.
+    assert.ok(page.includes("getSessionGate()"), "must re-check the gate after sign-in");
+    assert.ok(page.includes("gate.isAdmin"), "must read the server-side isAdmin flag");
+  });
+
+  it("the student/faculty login page still uses the shared sign-in and keeps post-sign-in revocation", () => {
+    const page = read("src/pages/login-page.tsx");
+    assert.ok(
+      page.includes("authClient.signIn.email"),
+      "the student/faculty page still signs in via the shared endpoint",
+    );
+    assert.ok(
+      page.includes('const ADMIN_ENTRY_POINT_MESSAGE = "Admin accounts must sign in at /admin/login"'),
+      "the admin refusal message must stay",
+    );
+    assert.ok(
+      page.includes("await authClient.signOut();"),
+      "post-sign-in revocation stays as defence-in-depth",
+    );
   });
 });
 

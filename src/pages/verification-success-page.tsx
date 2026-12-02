@@ -5,11 +5,14 @@ import { Button } from "@/components/ui/button";
 /**
  * Verification Successful!
  *
- * A standalone page reached only after the FACULTY activation OTP
- * check succeeds (see `src/pages/activate-page.tsx`, faculty-only
- * since the 2026-11-30 owner correction removed student activation):
- * the email is verified and the account is fully activated, so the
- * faculty member can now log in. The page sends them back to sign in.
+ * A standalone page reached only after the activation OTP check
+ * succeeds (see `src/pages/activate-page.tsx`): the email is verified
+ * and the account is fully activated, so the student can now log in
+ * and reach the Student Dashboard. The page sends them back to sign in.
+ *
+ * RESTORED 2026-11-30 (owner brief): the student activation copy above
+ * was restored, superseding the 2026-11-30 12:11 owner correction that
+ * made this page faculty-only.
  */
 export function VerificationSuccessPage() {
   return (

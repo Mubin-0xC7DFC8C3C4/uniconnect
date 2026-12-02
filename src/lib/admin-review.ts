@@ -1,6 +1,10 @@
 /**
  * Thin typed client for the admin application review endpoints.
  *
+ * RESTORED 2026-11-30 (owner brief): the `resendActivationLink` client
+ * in this file was restored, superseding the 2026-11-30 12:11 owner
+ * correction that renamed it to `resendApprovalEmail`.
+ *
  * No business logic and no localStorage here — every call below is a
  * `createServerFn` RPC to `@/lib/admin/review.functions`, whose handlers run
  * the server-only implementations in `@/lib/admin/review.server` (admin role
@@ -19,7 +23,7 @@ import {
   getIdImage,
   getIdImageBytes as getIdImageBytesFn,
   getReviewQueue,
-  resendApprovalEmail as resendApprovalEmailFn,
+  resendActivationLink as resendActivationLinkFn,
   type AdminAccess,
   type ApplicationDetail,
   type AuditLogEntry,
@@ -28,7 +32,7 @@ import {
   type GetReviewQueueInput,
   type IdImageBytesResult,
   type IdImageResult,
-  type ResendApprovalEmailResult,
+  type ResendActivationLinkResult,
   type ReviewQueueResult,
   type ReviewStatus,
 } from "@/lib/admin/review.functions";
@@ -43,7 +47,7 @@ export type {
   GetReviewQueueInput,
   IdImageBytesResult,
   IdImageResult,
-  ResendApprovalEmailResult,
+  ResendActivationLinkResult,
   ReviewQueueResult,
   ReviewStatus,
 };
@@ -101,15 +105,14 @@ export async function decideApplication(
 }
 
 /**
- * Resend the approval email for an approved application (admin-only,
- * rate-limited server-side). Returns whether the email was actually
- * delivered by the provider. The email is plain — approved + you can
- * now log in — with no token, link, or code.
+ * Resend the activation link email for an approved application
+ * (admin-only, rate-limited server-side). Returns whether the email
+ * was actually delivered by the provider.
  */
-export async function resendApprovalEmail(
+export async function resendActivationLink(
   id: string,
-): Promise<ResendApprovalEmailResult> {
-  return resendApprovalEmailFn({ data: { id } });
+): Promise<ResendActivationLinkResult> {
+  return resendActivationLinkFn({ data: { id } });
 }
 
 export async function claimApplication(

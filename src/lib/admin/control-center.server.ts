@@ -181,6 +181,12 @@ export async function getOverviewImpl(
   const byFaculty = new Map(
     facultyRows.map((r) => [String(r.approval_status), toNum(r.n)]),
   );
+  // Pending registrations = applications awaiting an ADMIN decision.
+  // `pending_email_verification` is deliberately NOT counted here
+  // (0020): it is approved and awaits the STUDENT's activation, not
+  // an admin decision — counting it would inflate `pendingApprovals`
+  // with work no admin can do. It stays visible in the Approvals list
+  // instead (see `listApprovalsImpl`).
   const pendingRegistrations = await count(
     db,
     `select count(*)::int as count from verification_requests where status in ('pending_review','manual_review')`,
@@ -1007,18 +1013,28 @@ export async function listApprovalsImpl(
       ? admin.university
       : null;
 
+  // Registration applications: decidable ones, decided ones, AND
+  // approved-awaiting-activation ones (0020). A
+  // `pending_email_verification` request is live — approved, waiting
+  // for the student to follow the activation link + OTP — so it must
+  // stay visible in Approvals until it becomes `active`; omitting it
+  // would make an approved application vanish from the queue. It is
+  // NOT counted in `pendingApprovals` (see `getOverviewImpl`): that
+  // total is work awaiting an ADMIN decision, and activation awaits
+  // the student, so counting it there would double-count admin work.
   const regs = await db.query(
     `select vr.id, vr.status, vr.submitted_at, sp.full_name, sp.personal_email,
             sp.student_id, sp.department, sp.batch
      from verification_requests vr
      left join student_profiles sp on sp.user_id = vr.user_id
-     where vr.status in ('pending_review','manual_review','approved','rejected')
+     where vr.status in ('pending_review','manual_review','approved','rejected','pending_email_verification')
      ${modScope ? `and sp.university = $1` : ""}
      order by vr.submitted_at desc limit 20`,
     modScope ? [modScope] : [],
   );
   for (const r of regs) {
     const pending = String(r.status) === "pending_review" || String(r.status) === "manual_review";
+    const awaitingActivation = String(r.status) === "pending_email_verification";
     items.push({
       kind: "registration",
       id: String(r.id),
@@ -1029,7 +1045,9 @@ export async function listApprovalsImpl(
       createdAt: toIso(r.submitted_at),
       detail: pending
         ? "Registration application awaiting an approve/reject decision with a recorded reason."
-        : `Registration decided: ${String(r.status).replace("_", " ")}.`,
+        : awaitingActivation
+          ? "Registration approved — awaiting student activation (activation link and one-time code)."
+          : `Registration decided: ${String(r.status).replace("_", " ")}.`,
       link: "/admin",
     });
   }

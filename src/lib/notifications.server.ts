@@ -47,6 +47,7 @@ import {
   type OutboxDb,
   type OutboxPurpose,
 } from "./email-outbox.server.ts";
+import { requireActiveStudent } from "./registration/student-status.server.ts";
 
 export type NotifyDb = OutboxDb;
 
@@ -135,6 +136,11 @@ export async function listNotifications(
   userId: string,
   limit = 50,
 ): Promise<{ notifications: NotificationRow[]; unreadCount: number }> {
+  // Defence in depth (SEC-33, H2 2026-11-30): a non-active student (stale
+  // session) must not read the inbox via a direct server-function call.
+  // Users with no student profile (e.g. faculty) are unaffected — the
+  // check only refuses an existing non-active profile.
+  await requireActiveStudent(userId, db);
   const rows = await db.query(
     `select id, user_id, type, title, body, entity_type, entity_id, is_read, created_at
      from notifications where user_id = $1 order by created_at desc limit $2`,
@@ -166,6 +172,7 @@ export async function markNotificationRead(
   userId: string,
   notificationId: string,
 ): Promise<{ updated: boolean }> {
+  await requireActiveStudent(userId, db);
   const rows = await db.query(
     `update notifications set is_read = true
      where id = $1 and user_id = $2 and not is_read returning id`,
@@ -179,6 +186,7 @@ export async function markAllNotificationsRead(
   db: NotifyDb,
   userId: string,
 ): Promise<{ updated: number }> {
+  await requireActiveStudent(userId, db);
   const rows = await db.query(
     `update notifications set is_read = true
      where user_id = $1 and not is_read returning id`,

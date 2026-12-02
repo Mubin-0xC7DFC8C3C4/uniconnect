@@ -67,6 +67,19 @@ function setBearerToken(token: string | null): void {
 }
 
 /**
+ * Store a freshly minted session token for the live preview ONLY
+ * (partitioned iframe cookies — see the module header). Deployed
+ * (cookie auth) this is a no-op: the HttpOnly session cookie carries
+ * the session and no bearer token is stored. Used by the admin
+ * sign-in page, whose dedicated endpoint returns the token in its
+ * JSON body exactly like the stock sign-in does.
+ */
+export function storePreviewSessionToken(token: string | null): void {
+  if (!inLivePreview()) return;
+  setBearerToken(token);
+}
+
+/**
  * The sandbox live preview runs this app inside an iframe on a `*.grok-sandbox.com`
  * host.
  */

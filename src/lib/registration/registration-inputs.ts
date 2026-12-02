@@ -105,6 +105,14 @@ export function parseRegistrationFormData(data: unknown): ParsedRegistrationForm
     const value = data.get(name);
     if (typeof value === "string" && value.trim() !== "") fields[name] = value;
   }
+  // OTP-gated re-registration (0021, H1): the single-use token issued by
+  // `verifyReregistrationOtp`, passed through when the applicant verified
+  // their email first. Absent for a fresh registration; the server-side
+  // schema in `register.server.ts` validates it when present.
+  const reregistrationToken = data.get("reregistrationToken");
+  if (typeof reregistrationToken === "string" && reregistrationToken.trim() !== "") {
+    fields.reregistrationToken = reregistrationToken;
+  }
   const front = data.get("idFront");
   const back = data.get("idBack");
   if (!(front instanceof File)) {
@@ -153,4 +161,18 @@ export function normalizeVerifyResetInput(data: unknown): {
     typeof input.newPassword === "string" ? input.newPassword : "";
   assertPasswordLength(newPassword, "new password");
   return { email, code, newPassword };
+}
+
+/** Normalised re-registration OTP verification input (email + 6-digit code). */
+export function normalizeVerifyReregistrationInput(data: unknown): {
+  email: string;
+  code: string;
+} {
+  const input = (data ?? {}) as Record<string, unknown>;
+  const { email } = normalizeRequestResetInput(data);
+  const code = typeof input.code === "string" ? input.code.trim() : "";
+  if (!/^\d{6}$/.test(code)) {
+    throw new Error("INVALID_INPUT: the verification code must be 6 digits.");
+  }
+  return { email, code };
 }

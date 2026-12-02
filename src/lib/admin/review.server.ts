@@ -1,6 +1,12 @@
 /**
  * Server-only admin review implementations (UniConnect).
  *
+ * RESTORED 2026-11-30 (owner brief): the student post-approval
+ * OTP/activation-link workflow in this file was restored, superseding the
+ * 2026-11-30 12:11 owner correction that removed it (direct login on
+ * approval, migration 0019). Approve mints an activation link again;
+ * approval alone does NOT grant login.
+ *
  * PLAIN async functions — NOT `createServerFn` wrappers. TanStack Start's
  * import protection forbids client code from importing ANY `.server.ts`
  * module (verified: `vite build` fails on the import), so the RPC wrappers
@@ -29,10 +35,7 @@
  *   activation_email_error, activation_email_sent_at)
  *   — `ocr_json` / `confidence` are legacy Gemini columns, no longer
  *   written or read (Gemini removed 2026-11-29). `activation_email_*`
- *   records the outcome of the approval-email send (migration 0013);
- *   the column names are retained, but since the 2026-11-30 owner
- *   correction they record the plain APPROVAL email (approved + you can
- *   now log in — no token, no link, no code), not an activation email.
+ *   records the outcome of the approval-email send (migration 0013).
  * - student_profiles(user_id, full_name, phone, personal_email, university,
  *   department, batch, student_id, address,
  *   status pending_review|active|rejected|suspended, rejection_reason,
@@ -51,13 +54,12 @@
  *   university, granted_by, granted_at)
  * - audit_logs(id, actor_user_id, action, target_user_id, target_type,
  *   target_id, metadata jsonb, ip_address, user_agent, created_at)
- * - activation_tokens + activation_sessions (migration 0013): LEGACY,
- *   unused for students since the 2026-11-30 owner correction removed
- *   the student post-approval OTP/activation-link workflow. The tables
- *   are retained (no destructive drop) so no existing row breaks; no
- *   new student token is ever minted. Faculty activation does NOT use
- *   these tables (HMAC-signed stateless tokens, see
- *   `src/lib/faculty/activation.server.ts`).
+ * - activation_tokens(token_hash, verification_request_id, user_id,
+ *   expires_at, consumed_at, created_at) + activation_sessions
+ *   (session_token_hash, verification_request_id, user_id,
+ *   activation_token_hash, expires_at, consumed_at, created_at)
+ *   (migration 0013): the activation link + session tokens. Only SHA-256
+ *   hashes are stored; the plaintext is returned once and never logged.
  * - email: the REJECTION mail goes through the durable outbox
  *   (`@/lib/email-outbox.server`, `migrations/0003_email_outbox.sql`).
  *   `decideApplicationImpl` INSERTs the outbox row in the SAME single
@@ -69,24 +71,12 @@
  *   triggered manually by an admin (`drainEmailOutbox`). Delivery is
  *   claimed only on provider success; the log-only dev adapter never
  *   counts as delivered. The APPROVAL mail is sent DIRECTLY (not via the
- *   outbox) after the decision commits. It is a plain approval email —
- *   approved, you can now log in with your existing email and password
- *   (at most a plain login URL, no token, no code) — because there is
- *   no longer any activation token to carry. Its outcome is recorded in
+ *   outbox) after the decision commits, because the plaintext activation
+ *   token is never stored and must never be written to the outbox (the
+ *   outbox rejects any template-data key matching /token|otp|code/ —
+ *   see `assertSafeTemplateData`). Its outcome is recorded in
  *   `verification_requests.activation_email_*` + an audit row, and an
- *   admin can resend it (`resendApprovalEmailImpl`).
- *
- * STUDENT LIFECYCLE (owner correction 2026-11-30, supersedes the
- * 2026-11-29 activation-link redesign): register (no OTP) -> admin
- * approves -> account IMMEDIATELY login-eligible (profile `active` +
- * `activated_at`, `"user"."emailVerified" = true`, all set by the
- * decision transaction itself) -> student logs in directly with the
- * email + password from registration. There is no activation link, no
- * activation OTP, no second step after approval. Rejection stays
- * terminal (D1). `pending_email_verification` / `active` request
- * statuses are legacy values for rows decided under the old workflow
- * (migration 0019 normalises them); no new transition into them exists.
- *
+ *   admin can resend it (`resendActivationLinkImpl`).
  *
  * BLOCKERS (state plainly — nothing here is live-verified):
  * - `migrations/0002_registration.sql` is uncommitted work from the backend
@@ -104,6 +94,13 @@
 import { getSql } from "@/lib/db";
 import { buildDecisionEmailInput, resolvePublicBaseUrl } from "@/lib/email-outbox.server";
 import { getEmail, type EmailMessage } from "@/lib/email.server";
+import {
+  generateActivationToken,
+  hashActivationToken,
+  hasLiveActivationLink,
+  issueActivationToken,
+  revokeActivationLinkAndSession,
+} from "@/lib/registration/activation.server";
 import { ID_IMAGE_URL_TTL_SECONDS } from "@/lib/storage.server";
 import {
   decisionToStatus,
@@ -249,26 +246,20 @@ export interface ApplicationDetail {
   studentId: string | null;
   address: string | null;
   profileStatus: string | null;
-  /**
-   * Whether the applicant's email is verified. Since the 2026-11-30
-   * owner correction this is set to true by the approval decision
-   * itself (the account becomes login-eligible immediately on
-   * approval); there is no separate activation step any more.
-   */
+  /** Whether the applicant's email has been verified (activation OTP). */
   emailVerified: boolean;
   /**
-   * Approval-email delivery state for an approved application
-   * (migration 0013 columns, retained name): 'sent' | 'failed' | null
-   * (never attempted). The admin panel displays a failure clearly with
-   * a Resend action. Since the 2026-11-30 owner correction this records
-   * the plain approval email (approved + you can now log in), not an
-   * activation-link email.
+   * Activation-email delivery state for an approved application
+   * (migration 0013): 'sent' | 'failed' | null (never attempted).
+   * The admin panel displays a failure clearly with a Resend action.
    */
   activationEmailStatus: "sent" | "failed" | null;
   /** The provider error from the last approval-email attempt (truncated), if any. */
   activationEmailError: string | null;
   /** When the last approval-email attempt was made, if any. */
   activationEmailSentAt: string | null;
+  /** Whether a live (unconsumed, unexpired) activation link exists for this request. */
+  hasLiveActivationLink: boolean;
   documents: { front: IdDocumentRef | null; back: IdDocumentRef | null };
   reviews: AdminReviewEntry[];
 }
@@ -308,12 +299,11 @@ export interface DecideResult {
   status: ReviewStatus;
   /**
    * APPROVED: true when the approval email was accepted by the provider
-   * (the student is told they can now log in with their existing email
-   * and password). False when the send failed — the approval still
-   * stands; the failure is recorded in `activation_email_*` + an audit
-   * row and the admin panel offers Resend. REJECTED: true when the
-   * rejection email was enqueued in the durable outbox (delivery is
-   * claimed only on provider success).
+   * (the activation link is in the student's inbox). False when the
+   * send failed — the approval still stands; the failure is recorded
+   * in `activation_email_*` + an audit row and the admin panel offers
+   * Resend. REJECTED: true when the rejection email was enqueued in the
+   * durable outbox (delivery is claimed only on provider success).
    */
   emailSent: boolean;
   /** The provider error when the approval email could not be sent, else null. */
@@ -322,7 +312,7 @@ export interface DecideResult {
   emailPendingReason: string | null;
 }
 
-export interface ResendApprovalEmailResult {
+export interface ResendActivationLinkResult {
   applicationId: string;
   status: ReviewStatus;
   /** True when the approval email was accepted by the provider. */
@@ -552,6 +542,7 @@ export async function getApplicationImpl(
     activationEmailStatusRaw === "sent" || activationEmailStatusRaw === "failed"
       ? activationEmailStatusRaw
       : null;
+  const liveLink = await hasLiveActivationLink(id);
   return {
     id: String(row.id),
     userId: String(row.user_id),
@@ -575,6 +566,7 @@ export async function getApplicationImpl(
     activationEmailStatus,
     activationEmailError: (row.activation_email_error as string | null) ?? null,
     activationEmailSentAt: toIso(row.activation_email_sent_at),
+    hasLiveActivationLink: liveLink,
     documents: {
       front: bySide.get("front") ?? null,
       back: bySide.get("back") ?? null,
@@ -740,39 +732,32 @@ export async function getIdImageBytesImpl(
 }
 
 /**
- * Build the plain approval email for an approved student (owner
- * correction 2026-11-30 — supersedes the 2026-11-29 activation-link
- * email). The message says the application was approved and the student
- * can now log in with the email and password they registered with. It
- * carries NO token, NO code, NO activation link — at most a plain login
- * URL (no query string). There is no second step after approval.
+ * Build the approval email (activation link) for an approved student.
+ * The plaintext token travels ONLY in this message — never in the
+ * outbox (its template data rejects /token|otp|code/ keys by design),
+ * never in a log, never in an audit row.
  */
-function buildApprovalEmailMessage(input: {
+function buildActivationEmailMessage(input: {
   name: string | null;
-  loginUrl: string | null;
+  activationUrl: string;
 }): EmailMessage {
   const greeting = input.name ? `Dear ${input.name},` : "Dear student,";
-  const loginLine = input.loginUrl
-    ? `Log in here: ${input.loginUrl}\n\n`
-    : "";
   const text =
     `${greeting}\n\n` +
-    `Your UniConnect application has been approved. You can now log in to UniConnect ` +
-    `with the email and password you registered with.\n\n` +
-    loginLine +
+    `Your UniConnect application has been approved. To activate your account, open the link below — ` +
+    `you will then receive a verification code by email to enter on the page. The link expires in 7 days and can only be used once.\n\n` +
+    `${input.activationUrl}\n\n` +
     `If you did not apply to UniConnect, ignore this email.\n\n` +
     `— UniConnect, Metropolitan University`;
   return {
     to: "",
-    subject: "Your UniConnect application was approved — you can now log in",
+    subject: "Your UniConnect application was approved — activate your account",
     text,
     html:
       `<p>${greeting}</p>` +
-      `<p>Your UniConnect application has been approved. You can now log in to UniConnect ` +
-      `with the email and password you registered with.</p>` +
-      (input.loginUrl
-        ? `<p><a href="${input.loginUrl}">Log in to UniConnect</a></p>`
-        : "") +
+      `<p>Your UniConnect application has been approved. To activate your account, open the link below — ` +
+      `you will then receive a verification code by email to enter on the page. The link expires in 7 days and can only be used once.</p>` +
+      `<p><a href="${input.activationUrl}">${input.activationUrl}</a></p>` +
       `<p>If you did not apply to UniConnect, ignore this email.</p>` +
       `<p>— UniConnect, Metropolitan University</p>`,
   };
@@ -784,12 +769,9 @@ function buildApprovalEmailMessage(input: {
  * Admin panel can display the failure clearly and offer Resend. The
  * error is truncated (500 chars) and never contains a token. Called
  * AFTER the send attempt — never before — so the recorded state is
- * always the outcome of a real attempt. (The `activation_email_*`
- * column names are retained from migration 0013; since the 2026-11-30
- * owner correction they record the plain approval email, not an
- * activation-link email.)
+ * always the outcome of a real attempt.
  */
-async function recordApprovalEmailOutcome(
+async function recordActivationEmailOutcome(
   sql: Awaited<ReturnType<typeof getSql>>,
   input: {
     verificationRequestId: string;
@@ -817,7 +799,7 @@ async function recordApprovalEmailOutcome(
       input.studentUserId,
       input.verificationRequestId,
       JSON.stringify({
-        approvalEmailStatus: input.status,
+        activationEmailStatus: input.status,
         ...(truncated ? { error: truncated } : {}),
       }),
     ],
@@ -828,13 +810,13 @@ async function recordApprovalEmailOutcome(
  * Send the approval email DIRECTLY (not via the outbox) after an
  * approval commits, and record the outcome. The approval stands even
  * when the send fails — the failure is recorded + audited and the
- * admin panel offers Resend Approval Email. Returns `{ sent, error }`
+ * admin panel offers Resend Activation Link. Returns `{ sent, error }`
  * honestly; never throws for a mail failure (a throw would make the
  * caller report the decision itself as failed).
  *
- * The email is plain: approved + you can now log in with your existing
- * email and password. No token is minted, no link with a token is
- * built, no code is sent. At most a plain login URL is included.
+ * The plaintext activation token is passed in by the caller (generated
+ * before the decision statement) and is used ONLY to build the link.
+ * It is never stored, logged, or written to an audit row.
  */
 async function sendApprovalEmail(
   input: {
@@ -843,21 +825,30 @@ async function sendApprovalEmail(
     studentUserId: string;
     name: string | null;
     recipient: string;
-    /** Audit action for this send: 'approval_email.sent' / 'approval_email.failed' on decide, 'approval_email.resent' on resend. */
+    activationToken: string;
+    /** Audit action for this send: 'activation_email.sent' / 'activation_email.failed' on decide, 'activation_link.resent' on resend. */
     auditActionSent: string;
     auditActionFailed: string;
   },
 ): Promise<{ sent: boolean; error: string | null }> {
   const sql = await getSql();
   const baseUrl = resolvePublicBaseUrl();
-  // No public base URL: the email can still be sent (it does not
-  // depend on a link), but the login URL is omitted. The send is
-  // attempted either way — the failure path below covers a missing
-  // provider, and the recorded outcome stays honest.
-  const loginUrl = baseUrl ? `${baseUrl.replace(/\/$/, "")}/login` : null;
-  const message = buildApprovalEmailMessage({
+  if (!baseUrl) {
+    const error = "No public base URL is configured, so the activation link cannot be built.";
+    await recordActivationEmailOutcome(sql, {
+      verificationRequestId: input.verificationRequestId,
+      adminUserId: input.adminUserId,
+      studentUserId: input.studentUserId,
+      status: "failed",
+      error,
+      auditAction: input.auditActionFailed,
+    });
+    return { sent: false, error };
+  }
+  const activationUrl = `${baseUrl.replace(/\/$/, "")}/activate?token=${input.activationToken}`;
+  const message = buildActivationEmailMessage({
     name: input.name,
-    loginUrl,
+    activationUrl,
   });
   message.to = input.recipient;
   let adapter: Awaited<ReturnType<typeof getEmail>> | null = null;
@@ -867,8 +858,8 @@ async function sendApprovalEmail(
     adapter = null;
   }
   if (!adapter) {
-    const error = "Email delivery is not configured, so the approval email could not be sent.";
-    await recordApprovalEmailOutcome(sql, {
+    const error = "Email delivery is not configured, so the activation link could not be sent.";
+    await recordActivationEmailOutcome(sql, {
       verificationRequestId: input.verificationRequestId,
       adminUserId: input.adminUserId,
       studentUserId: input.studentUserId,
@@ -888,7 +879,7 @@ async function sendApprovalEmail(
     console.error(
       `[review] approval email send failed for request ${input.verificationRequestId}: ${error}`,
     );
-    await recordApprovalEmailOutcome(sql, {
+    await recordActivationEmailOutcome(sql, {
       verificationRequestId: input.verificationRequestId,
       adminUserId: input.adminUserId,
       studentUserId: input.studentUserId,
@@ -898,7 +889,7 @@ async function sendApprovalEmail(
     });
     return { sent: false, error };
   }
-  await recordApprovalEmailOutcome(sql, {
+  await recordActivationEmailOutcome(sql, {
     verificationRequestId: input.verificationRequestId,
     adminUserId: input.adminUserId,
     studentUserId: input.studentUserId,
@@ -947,32 +938,34 @@ export async function decideApplicationImpl(
     reason: trimmedReason || null,
     previousStatus: row.status,
   });
+  // The activation LINK token is minted BEFORE the decision statement:
+  // its hash is inserted by the statement itself (the `activation_token`
+  // CTE below), so the token row lands only when the decision commits as
+  // APPROVED. The plaintext is handed to the direct email send after
+  // commit and never stored or logged. A rejection needs no token.
+  const activationToken =
+    decision === "APPROVED" ? generateActivationToken() : null;
+  const activationTokenHash = activationToken
+    ? hashActivationToken(activationToken)
+    : null;
   // ONE statement = ONE transaction: decide the request, record the human
   // decision trail (admin_reviews), write the audit row, flip the
-  // applicant's profile, and enqueue the REJECTION email in the durable
+  // applicant's profile (rejected + rejection_reason on reject; on
+  // APPROVE the profile STAYS `pending_review` — approval does NOT
+  // activate the account, and `activated_at` is never set here; the
+  // account becomes `active` only when the student completes the
+  // activation OTP), revoke the applicant's sessions on reject (a
+  // rejected applicant keeps no live session — there is no admin suspend
+  // operation; this is reject-only), insert the activation-token hash
+  // (approve only), and enqueue the REJECTION email in the durable
   // outbox (reject only — the approval email is sent directly after
-  // commit). On APPROVE (owner correction 2026-11-30, superseding the
-  // 2026-11-29 activation-link workflow) the decision itself makes the
-  // account login-eligible: the profile flips to `active` with
-  // `activated_at = now()` (guarded on the profile still being
-  // `pending_review`) AND `"user"."emailVerified"` becomes true, in the
-  // SAME statement. There is no activation token, no activation link,
-  // and no second step: the student logs in directly with the email +
-  // password from registration. The two gates that enforce the rest of
-  // the lifecycle are unchanged — Better Auth
-  // `requireEmailVerification: true` denies sign-in while the email is
-  // unverified, and the session gate admits only profile status
-  // `active` — so pending / rejected students still cannot sign in or
-  // reach student functionality. On REJECT the profile flips to
-  // `rejected` (+ `rejection_reason`) and the applicant's sessions are
-  // revoked (a rejected applicant keeps no live session — there is no
-  // admin suspend operation; this is reject-only). The outbox INSERT
-  // selects from `decided`, so it only lands if the decision commits,
-  // and the status guard makes a concurrent second decision a no-op
-  // that can never enqueue twice. No email is sent inline for a
-  // rejection either: the request never waits on, or fails because of,
-  // a mail provider. The worker is fired fire-and-forget AFTER a
-  // rejection commits (see below).
+  // commit, because the plaintext token is never stored). The outbox
+  // INSERT selects from `decided`, so it only lands if the decision
+  // commits, and the status guard makes a concurrent second decision a
+  // no-op that can never enqueue twice or mint a second token. No email
+  // is sent inline for a rejection either: the request never waits on,
+  // or fails because of, a mail provider. The worker is fired
+  // fire-and-forget AFTER a rejection commits (see below).
   const email =
     decision === "REJECTED"
       ? buildDecisionEmailInput({
@@ -1004,32 +997,29 @@ export async function decideApplicationImpl(
      outbox as (
        insert into email_outbox (recipient, subject, purpose, template, template_data, verification_request_id)
        select $7::text, $8::text, $9::text, $10::text, $11::jsonb, id from decided
-       where $7 is not null and $2 = 'rejected'
+       where $7::text is not null and $2 = 'rejected'
        returning id
      ),
      email_audit as (
        insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
        select $4, 'EMAIL_OUTBOX_ENQUEUED', user_id, 'verification_request', id, $12::jsonb, now()
        from decided
-       where $7 is not null and $2 = 'rejected'
+       where $7::text is not null and $2 = 'rejected'
        returning id
+     ),
+     activation_token as (
+       insert into activation_tokens (token_hash, verification_request_id, user_id, expires_at)
+       select $13::text, id, user_id, now() + interval '7 days' from decided
+       where $2 = 'approved' and $13::text is not null
+       returning token_hash
      ),
      profile as (
        update student_profiles
-       set status = case when $2 = 'rejected' then 'rejected'
-                         when $2 = 'approved' and status = 'pending_review' then 'active'
-                         else status end,
-           activated_at = case when $2 = 'approved' and status = 'pending_review' then now() else activated_at end,
+       set status = case when $2 = 'rejected' then 'rejected' else status end,
            rejection_reason = case when $2 = 'approved' then null else $3 end,
            updated_at = now()
        where user_id = (select user_id from decided)
        returning user_id
-     ),
-     user_verified as (
-       update "user"
-       set "emailVerified" = true
-       where id = (select user_id from decided) and $2 = 'approved'
-       returning id
      ),
      sessions_revoked as (
        delete from "session"
@@ -1054,6 +1044,7 @@ export async function decideApplicationImpl(
         recipient,
         note: "Rejection email enqueued in the durable outbox; the mail worker sends it (delivery is claimed only on provider success).",
       }),
+      activationTokenHash,
     ],
   );
   const done = decided[0];
@@ -1063,22 +1054,23 @@ export async function decideApplicationImpl(
     );
   }
   if (decision === "APPROVED") {
-    // Approval email, sent DIRECTLY after the decision commits. The
-    // approval stands even when the send fails — the failure is
-    // recorded in `activation_email_*` + an audit row and the admin
-    // panel offers Resend Approval Email. The account is ALREADY
-    // login-eligible (profile `active`, email verified — set by the
-    // decision statement above); the email only tells the student.
+    // Approval email, sent DIRECTLY after the decision commits (the
+    // plaintext token is never stored, so it cannot go through the
+    // outbox). The approval stands even when the send fails — the
+    // failure is recorded in `activation_email_*` + an audit row and
+    // the admin panel offers Resend Activation Link.
     const studentUserId = String(done.user_id);
-    if (!recipient) {
-      const error = "No email address on file, so no approval email was sent.";
-      await recordApprovalEmailOutcome(sql, {
+    if (!recipient || !activationToken) {
+      const error = !recipient
+        ? "No email address on file, so no activation link was sent."
+        : "The activation token could not be issued.";
+      await recordActivationEmailOutcome(sql, {
         verificationRequestId: id,
         adminUserId: userId,
         studentUserId,
         status: "failed",
         error,
-        auditAction: "approval_email.failed",
+        auditAction: "activation_email.failed",
       });
       return {
         applicationId: String(done.id),
@@ -1086,7 +1078,7 @@ export async function decideApplicationImpl(
         emailSent: false,
         emailError: error,
         emailPendingReason:
-          "Application approved — the student can now log in — but the approval email could not be sent. Use Resend Approval Email to try again.",
+          "Application approved, but the activation email could not be sent. Use Resend Activation Link to try again.",
       };
     }
     const sent = await sendApprovalEmail({
@@ -1095,8 +1087,9 @@ export async function decideApplicationImpl(
       studentUserId,
       name: (row.name as string | null) ?? null,
       recipient,
-      auditActionSent: "approval_email.sent",
-      auditActionFailed: "approval_email.failed",
+      activationToken,
+      auditActionSent: "activation_email.sent",
+      auditActionFailed: "activation_email.failed",
     });
     return {
       applicationId: String(done.id),
@@ -1104,8 +1097,8 @@ export async function decideApplicationImpl(
       emailSent: sent.sent,
       emailError: sent.error,
       emailPendingReason: sent.sent
-        ? "Approval email sent — the student can now log in with their email and password."
-        : "Application approved — the student can now log in — but the approval email could not be sent. Use Resend Approval Email to try again.",
+        ? "Approval email sent — the student receives an activation link (7 days, single use) and then enters a verification code."
+        : "Application approved, but the activation email could not be sent. Use Resend Activation Link to try again.",
     };
   }
   // REJECTED: the rejection email was enqueued in the outbox by the
@@ -1152,23 +1145,23 @@ export async function decideApplicationImpl(
 }
 
 /**
- * Resend the approval email for an APPROVED application (admin-only).
+ * Resend the activation link for an APPROVED application (admin-only).
  *
- * Only an application whose request status is exactly `approved` may
- * be resent: `active` is already active (the student can log in
- * directly), `rejected` is terminal, and `pending_email_verification`
- * is a legacy status from the removed activation workflow (migration
- * 0019 normalises such rows to `approved`). No token is minted and no
- * link is issued — the same plain approval email is sent directly
- * (approved + you can now log in with your existing email and
- * password). The outcome is recorded in `activation_email_*` + an
- * audit row (`approval_email.resent`), and the result is honest (sent
- * vs failed).
+ * Only an application whose request status is exactly `approved` may be
+ * resent: `pending_email_verification` already has a live session (the
+ * student should use the link they have, or Resend on the OTP page),
+ * `active` is already activated, and `rejected` is terminal. The old
+ * live link token AND any live session created from it are revoked
+ * first (set consumed_at), then a fresh 7-day link token is issued and
+ * the approval email is sent directly. At most one live link AND one
+ * live session ever exist per request (partial unique indexes). The
+ * outcome is recorded in `activation_email_*` + an audit row
+ * (`activation_link.resent`), and the result is honest (sent vs failed).
  */
-export async function resendApprovalEmailImpl(
+export async function resendActivationLinkImpl(
   input: GetApplicationInput,
   userId: string,
-): Promise<ResendApprovalEmailResult> {
+): Promise<ResendActivationLinkResult> {
   const admin = await requireAdmin(userId);
   const id = input.id;
   const sql = await getSql();
@@ -1191,42 +1184,49 @@ export async function resendApprovalEmailImpl(
   }
   const status = String(row.status);
   if (status !== "approved") {
-    if (status === "active") {
-      throw new Error(
-        "ALREADY_ACTIVE: this account is already active — the student can log in directly with their email and password.",
-      );
-    }
     if (status === "pending_email_verification") {
       throw new Error(
-        "INVALID_STATUS: this application was approved under the previous activation workflow (status pending_email_verification). Migration 0019 normalises such rows to approved — apply it, then resend.",
+        "ACTIVATION_ALREADY_OPEN: this application already has an active activation session — the student should use the link they received.",
+      );
+    }
+    if (status === "active") {
+      throw new Error(
+        "ACTIVATION_ALREADY_ACTIVE: this account is already activated.",
       );
     }
     throw new Error(
-      `INVALID_STATUS: only an approved application can have its approval email resent (current status: ${status}).`,
+      `INVALID_STATUS: only an approved application can have its activation link resent (current status: ${status}).`,
     );
   }
   const recipient = (row.email as string | null) ?? null;
   const studentUserId = String(row.user_id);
   if (!recipient) {
-    const error = "No email address on file, so no approval email was sent.";
-    await recordApprovalEmailOutcome(sql, {
+    const error = "No email address on file, so no activation link was sent.";
+    await recordActivationEmailOutcome(sql, {
       verificationRequestId: id,
       adminUserId: userId,
       studentUserId,
       status: "failed",
       error,
-      auditAction: "approval_email.resent",
+      auditAction: "activation_link.resent",
     });
     return { applicationId: id, status: "approved", emailSent: false, emailError: error };
   }
+  // Revoke the old live link + its live session, then issue a fresh
+  // token (issueActivationToken revokes again inside its own
+  // transaction — the double revoke is harmless and keeps the
+  // invariant obvious at this layer).
+  await revokeActivationLinkAndSession(id);
+  const freshToken = await issueActivationToken(id, studentUserId);
   const sent = await sendApprovalEmail({
     adminUserId: userId,
     verificationRequestId: id,
     studentUserId,
     name: (row.name as string | null) ?? null,
     recipient,
-    auditActionSent: "approval_email.resent",
-    auditActionFailed: "approval_email.resent",
+    activationToken: freshToken,
+    auditActionSent: "activation_link.resent",
+    auditActionFailed: "activation_link.resent",
   });
   return {
     applicationId: id,

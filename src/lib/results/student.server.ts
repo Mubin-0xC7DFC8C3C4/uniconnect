@@ -13,6 +13,7 @@
  */
 import type { DbPort } from "../registration/register.server.ts";
 import { computeCgpa, parsePolicies } from "./cgpa.server.ts";
+import { requireActiveStudent } from "../registration/student-status.server.ts";
 
 export type { DbPort };
 
@@ -67,6 +68,9 @@ export async function getMyResultsImpl(
   deps: { db?: DbPort } = {},
 ): Promise<MyResults> {
   const db = await resolveDb(deps);
+  // Defence in depth (SEC-33, H2 2026-11-30): refuse a non-active student
+  // on direct server-function calls, not just page navigation.
+  await requireActiveStudent(userId, db);
   const profileRows = await db.query(
     `select full_name, student_id, department, batch
      from student_profiles where user_id = $1 limit 1`,

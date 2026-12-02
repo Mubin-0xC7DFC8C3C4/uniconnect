@@ -1,9 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  ACCOUNT_NOT_ACTIVE,
   ACCOUNT_SUSPENDED,
   ACCOUNT_SUSPENDED_MESSAGE,
   requireActiveStudent,
+  StudentNotActiveError,
   StudentSuspendedError,
   type DbPort,
 } from "./student-status.server.ts";
@@ -48,10 +50,20 @@ describe("requireActiveStudent (SEC-33)", () => {
     assert.deepEqual(queries[0].params, ["user-1"]);
   });
 
-  it("active / pending_review / rejected profiles pass (only 'suspended' refuses)", async () => {
-    for (const status of ["active", "pending_review", "rejected"]) {
-      const { db } = fakeDb(status);
-      await requireActiveStudent("user-1", db);
+  it("active profiles pass; pending_review / rejected / suspended refuse", async () => {
+    const { db } = fakeDb("active");
+    await requireActiveStudent("user-1", db);
+    for (const status of ["pending_review", "rejected"]) {
+      const { db: db2 } = fakeDb(status);
+      await assert.rejects(
+        () => requireActiveStudent("user-1", db2),
+        (err: unknown) => {
+          assert.ok(err instanceof StudentNotActiveError);
+          assert.equal((err as { code: string }).code, ACCOUNT_NOT_ACTIVE);
+          assert.equal((err as { status: number }).status, 403);
+          return true;
+        },
+      );
     }
   });
 

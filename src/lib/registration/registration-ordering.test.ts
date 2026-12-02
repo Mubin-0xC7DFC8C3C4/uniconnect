@@ -14,9 +14,10 @@ import { RegistrationError } from "./register.server.ts";
  * failure creates NO account, and a storage/upload failure after the
  * account was created is COMPENSATED by deleting the just-created user
  * row — there is no partial registration, no status token, and no OTP
- * at registration at all. On admin approval the account becomes
- * immediately login-eligible (owner correction 2026-11-30) — no
- * activation link or OTP. The happy-path result is exactly
+ * at registration at all. On admin approval the student follows the
+ * restored activation flow (owner brief 2026-11-30 §3: activation link
+ * + OTP — migration 0020; the 2026-11-30 ~12:11 direct-login correction
+ * is superseded). The happy-path result is exactly
  * `{ ok: true, userId, verificationRequestId, status: "pending_review" }`
  * — no `verification`, no `statusToken`, no `documents` keys.
  *
@@ -163,6 +164,43 @@ describe("processRegistrationSubmission ordering", () => {
     assert.equal(calls.deleteUser, 1);
     assert.deepEqual(calls.deletedUserIds, ["user-1"]);
     assert.equal("partialRegistration" in result, false);
+  });
+
+  it("upload failure after a RE-registration: NO compensation delete — history is preserved", async () => {
+    const calls = makeCalls();
+    const result = await processRegistrationSubmission(
+      validInput(),
+      makeDeps(calls, {
+        registerStudent: async () => {
+          calls.registerStudent += 1;
+          return {
+            userId: "user-1",
+            verificationRequestId: "req-2",
+            status: "pending_review" as const,
+            reRegistered: true,
+          };
+        },
+        uploadIdDocuments: async () => {
+          calls.uploadIdDocuments += 1;
+          throw new RegistrationError(
+            "STORAGE_UPLOAD_FAILED",
+            503,
+            "storage failed",
+          );
+        },
+      }),
+    );
+    assert.equal(result.ok, false);
+    if (result.ok) throw new Error("expected failure");
+    assert.equal(result.code, "STORAGE_UPLOAD_FAILED");
+    assert.equal(result.status, 503);
+    assert.equal(calls.registerStudent, 1);
+    assert.equal(calls.uploadIdDocuments, 1);
+    // 0020: deleting the user would destroy the preserved rejection
+    // history, so the compensation must NOT run for a re-registration.
+    // The user/profile/new-request rows stay intact for an upload retry.
+    assert.equal(calls.deleteUser, 0);
+    assert.deepEqual(calls.deletedUserIds, []);
   });
 
   it("happy path: exactly { ok, userId, verificationRequestId, status: 'pending_review' }, both images uploaded", async () => {

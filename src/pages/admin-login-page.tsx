@@ -1,7 +1,7 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { authClient, signOut } from "@/lib/auth/client";
+import { authClient, signOut, storePreviewSessionToken } from "@/lib/auth/client";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import { isEmail } from "@/lib/format";
 import { useAppStore } from "@/lib/store";
@@ -14,18 +14,17 @@ import { Field, TextInput } from "@/components/ui/field";
  * student sign-in page (`@/pages/login-page`) — same split layout, brand,
  * campus image, form components — only the copy differs.
  *
- * Admin sign-in is the SAME backend session as student sign-in (real
- * Better Auth email/password via `authClient.signIn.email`); the page
- * differs in what it does AFTER the backend confirms the session:
- * - the session gate's `isAdmin` (an `admin_roles` row, read server-side
- *   from the database) must be true, otherwise the visitor is NOT let
- *   into `/admin`;
- * - a signed-in NON-admin is signed OUT again (`authClient.signOut()`,
- *   which deletes the session row server-side) and shown an error —
- *   a student account must never stay signed in on the admin page, and
- *   must never reach `/admin` through this flow, the student login flow,
- *   frontend state, or a direct URL (the `/admin` route guard re-checks
- *   the gate server-side on every navigation).
+ * Admin sign-in uses the DEDICATED server-side endpoint
+ * `POST /api/auth/admin/sign-in` (Better Auth plugin endpoint, see
+ * `src/lib/auth/admin-sign-in.server.ts`) — NOT the shared
+ * `/api/auth/sign-in/email`. The server verifies the credential first
+ * and only then requires an `admin_roles` row before minting a session;
+ * a non-admin gets the generic invalid-credentials error, and an admin
+ * credential on the shared endpoint is refused BEFORE any session is
+ * created (databaseHooks `session.create.before`, G4 fix 2026-12-02).
+ * The post-sign-in gate check below stays as defence-in-depth: the
+ * session gate's `isAdmin` must be true before navigating to `/admin`,
+ * and a signed-in non-admin is signed out again.
  *
  * Admins are provisioned, never self-registered: this page has no
  * sign-up link and no registration path. The first admin is created by
@@ -119,19 +118,46 @@ export function AdminLoginPage() {
 
     setSubmitting(true);
     try {
-      const { error } = await authClient.signIn.email({
-        email: trimmedEmail.toLowerCase(),
-        password,
-        rememberMe,
+      // Dedicated admin endpoint (NOT the shared sign-in): the server
+      // verifies the credential, then the admin role, and only then
+      // mints a session. A non-admin (or a wrong password) gets the
+      // same generic 401 — the page cannot tell them apart, by design.
+      // A 403 means the credential was valid but the admin account is
+      // not email-verified / not active (the admin endpoint is the only
+      // caller that can produce it for a real admin credential).
+      const res = await fetch("/api/auth/admin/sign-in", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          email: trimmedEmail.toLowerCase(),
+          password,
+          rememberMe,
+        }),
       });
-      if (error) {
-        const message = error.message ?? "Sign-in failed.";
-        setErrors({
-          form: /email.*password|not enabled|disabled/i.test(message)
-            ? "Email sign-in is not available yet. Please try again later."
-            : "Incorrect email or password. Please check your credentials and try again.",
-        });
+      if (!res.ok) {
+        if (res.status === 403) {
+          setErrors({
+            form: "This admin account is not active yet. Contact the university administration.",
+          });
+        } else {
+          setErrors({
+            form: "Incorrect email or password. Please check your credentials and try again.",
+          });
+        }
         return;
+      }
+      // Success: capture the session token for the live preview only
+      // (partitioned iframe cookies); deployed, the HttpOnly session
+      // cookie carries the session and this is a no-op.
+      try {
+        const data = (await res.json()) as { token?: unknown };
+        if (typeof data.token === "string") {
+          storePreviewSessionToken(data.token);
+        }
+      } catch {
+        // Body unreadable after a 2xx: the cookie session is still
+        // valid; the gate check below confirms it before navigating.
       }
       // Backend confirmed the session. The ADMIN role is verified
       // server-side (admin_roles row) before any navigation — a

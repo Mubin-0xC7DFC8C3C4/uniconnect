@@ -22,8 +22,10 @@
  * `platform_admin` is unscoped. A suspended student is refused by the
  * live check (`requireActiveStudent` in
  * `@/lib/registration/student-status.server.ts`) on every student
- * server function call until their session expires — and their
- * sessions are revoked here, so the refusal is immediate.
+ * server function call — the check refuses any non-`active` profile
+ * and is wired into `getMyRoutineImpl`, `getMyResultsImpl` and the
+ * notifications inbox functions — until their session expires; and
+ * their sessions are revoked here, so the refusal is immediate.
  *
  * No email is sent: there is no suspension email template, and the
  * admin contacts the student out of band. No status token is revoked:

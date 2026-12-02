@@ -156,6 +156,17 @@ export function isSignInEmailPath(pathname: string): boolean {
 }
 
 /**
+ * True when a request path is the dedicated admin sign-in endpoint
+ * (`/api/auth/admin/sign-in`, with or without a trailing slash). The
+ * admin endpoint burns one scrypt verification per attempt exactly
+ * like the shared sign-in, so the auth mount rate-limits it with the
+ * same per-IP + per-email login limiter (G4 fix, 2026-12-02).
+ */
+export function isAdminSignInPath(pathname: string): boolean {
+  return /^\/api\/auth\/admin\/sign-in\/?$/.test(pathname);
+}
+
+/**
  * True when a request path is a native Better Auth sign-up endpoint
  * (`/api/auth/sign-up`, `/api/auth/sign-up/email`, …). Native sign-up
  * does not exist in this app (accounts come only from the registration

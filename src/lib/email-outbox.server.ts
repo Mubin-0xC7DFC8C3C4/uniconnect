@@ -237,9 +237,16 @@ export type DecisionEmailInput = {
  * - Approval: confirms the approval and gives a plain login link
  *   (`{baseUrl}/login` — rendered at send time, so no link is stored).
  *   No token, no reusable credential, nothing that grants access by itself.
- * - Rejection: communicates the decision with the admin's reason and no
- *   unnecessary internal data (no OCR scores, no reviewer identity, no
- *   internal codes).
+ *   (Agent A is restoring the post-approval activation link + OTP flow;
+ *   the approval text here is that agent's to update.)
+ * - Rejection: communicates the decision with the admin's reason and a
+ *   plain re-registration link (`{baseUrl}/register?reregister=1` —
+ *   rendered at send time, no token: the link opens the OTP-first
+ *   re-registration step, and the backend enforces the state rules +
+ *   the OTP gate (only a rejected application may re-register, and only
+ *   with a valid token; any other taken email still gets the generic
+ *   duplicate response). No unnecessary internal data (no OCR scores,
+ *   no reviewer identity, no internal codes).
  */
 export function buildDecisionEmailInput(
   input: DecisionEmailInput,
@@ -468,9 +475,13 @@ export async function requeueOutboxEmail(db: OutboxDb, id: string): Promise<void
 
 /**
  * Render a queued row into a sendable message. Pure — no I/O, no secrets.
- * Renderable templates: approval / rejection (decision mail with a plain
- * login link) and the six notification templates (migration 0018 — a
- * generic title/body/detail render, no link that grants access).
+ * Renderable templates: approval (decision mail with a plain login link)
+ * and rejection (decision mail with the admin's reason and a plain
+ * re-registration link to `/register?reregister=1` — see 0021: the link
+ * opens the OTP-first re-registration step, so the applicant proves
+ * inbox ownership before submitting a new application) and the six
+ * notification templates (migration 0018 — a generic title/body/detail
+ * render, no link that grants access).
  * Password-reset / signup templates throw: their mail carries a
  * one-time code that must never be persisted in the outbox, so no
  * render path exists for them yet.
@@ -485,10 +496,24 @@ export function renderOutboxEmail(
   const greeting = name ? `Hi ${name},\n\n` : "Hi,\n\n";
   const loginUrl = `${options.baseUrl}/login`;
   if (row.template === "approval") {
+    // STALE-PATH NOTE (security review 2026-11-30, L5): the decide path
+    // no longer enqueues approvals via the outbox — the activation-link
+    // email is sent directly after the decision commits (a token must
+    // never persist in email_outbox). This branch exists only so a
+    // queued 0019-era approval row renders truthfully under the restored
+    // flow: approved, but login needs the activation link + OTP first.
+    // There is no token in the outbox data, so no link can be rendered
+    // here — the student must use the activation email sent at decision
+    // time, or ask an admin to resend it.
     const text =
       `${greeting}Good news — your UniConnect registration for Metropolitan ` +
       `University has been approved.\n\n` +
-      `You can now sign in to UniConnect here:\n${loginUrl}\n\n` +
+      `To activate your account, open the activation link sent to this ` +
+      `email address and enter the verification code on that page. ` +
+      `Once activated you can sign in to UniConnect here:\n${loginUrl}\n\n` +
+      `If you did not receive the activation email, or the link has ` +
+      `expired, please contact the university administration — an admin ` +
+      `can resend it.\n\n` +
       `If you did not register for UniConnect, you can ignore this email.\n\n` +
       `— The UniConnect team`;
     return {
@@ -498,19 +523,34 @@ export function renderOutboxEmail(
       html:
         `<p>${name ? `Hi ${escapeHtml(name)},` : "Hi,"}</p>` +
         `<p>Good news — your UniConnect registration for Metropolitan University has been approved.</p>` +
-        `<p>You can now <a href="${escapeHtml(loginUrl)}">sign in to UniConnect</a>.</p>` +
+        `<p>To activate your account, open the activation link sent to this email address and enter the verification code on that page. Once activated you can <a href="${escapeHtml(loginUrl)}">sign in to UniConnect</a>.</p>` +
+        `<p>If you did not receive the activation email, or the link has expired, please contact the university administration — an admin can resend it.</p>` +
         `<p>If you did not register for UniConnect, you can ignore this email.</p>` +
         `<p>— The UniConnect team</p>`,
     };
   }
   if (row.template === "rejection") {
+    // Re-registration (0020, owner brief 2026-11-30 §3 — D1 superseded
+    // in part; OTP-GATED by 0021, owner decision H1, 2026-12-02): a
+    // rejected applicant may submit a NEW registration with the same
+    // email and student ID, but only after proving inbox ownership —
+    // the link opens the OTP-first re-registration step
+    // (`/register?reregister=1`), which sends a verification code to
+    // this address and issues a single-use token on success. The link
+    // carries no token — the backend enforces the state rules and the
+    // OTP gate (only a rejected application may re-register, and only
+    // with a valid token; any other taken email still gets the generic
+    // duplicate response).
+    const registerUrl = `${options.baseUrl}/register?reregister=1`;
     const text =
       `${greeting}Thank you for registering for UniConnect. After review, ` +
       `your registration was not approved.\n\n` +
       (reason ? `Reason given by the reviewer:\n${reason}\n\n` : "") +
+      `You can submit a new registration with a clear photo of ` +
+      `your student ID card. First we will send a verification code to ` +
+      `this email address to confirm it is yours:\n${registerUrl}\n\n` +
       `If you believe this is a mistake, please contact the university ` +
-      `administration or submit a new registration with a clear photo of ` +
-      `your student ID card.\n\n` +
+      `administration.\n\n` +
       `— The UniConnect team`;
     return {
       to: row.recipient,
@@ -522,7 +562,8 @@ export function renderOutboxEmail(
         (reason
           ? `<p>Reason given by the reviewer:<br>${escapeHtml(reason)}</p>`
           : "") +
-        `<p>If you believe this is a mistake, please contact the university administration or submit a new registration with a clear photo of your student ID card.</p>` +
+        `<p>You can <a href="${escapeHtml(registerUrl)}">submit a new registration</a> with a clear photo of your student ID card. First we will send a verification code to this email address to confirm it is yours.</p>` +
+        `<p>If you believe this is a mistake, please contact the university administration.</p>` +
         `<p>— The UniConnect team</p>`,
     };
   }

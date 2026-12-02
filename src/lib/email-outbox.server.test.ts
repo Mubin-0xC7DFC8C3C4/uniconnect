@@ -145,6 +145,27 @@ describe("renderOutboxEmail", () => {
     assert.doesNotMatch(msg.text, /confidence|ocr_json|auto_verified|internal/i);
   });
 
+  it("renders rejection with an OTP-first re-registration link (0021 — H1)", () => {
+    const msg = renderOutboxEmail(
+      outboxRow({
+        templateData: { name: "Ayesha", reason: "ID photo is unreadable.", verificationRequestId: "req-1" },
+      }),
+      { baseUrl: "https://uniconnect.example.com" },
+    );
+    // Plain link, no token in the URL: the link opens the OTP-first
+    // re-registration step, and the backend enforces the state rules +
+    // the OTP gate. The copy now says truthfully that a verification
+    // code is sent to this address first.
+    assert.match(msg.text, /submit a new registration/);
+    assert.match(msg.text, /https:\/\/uniconnect\.example\.com\/register\?reregister=1/);
+    assert.match(msg.text, /verification code/);
+    assert.doesNotMatch(msg.text, /token=/i);
+    assert.match(msg.html ?? "", /href="https:\/\/uniconnect\.example\.com\/register\?reregister=1"/);
+    assert.match(msg.html ?? "", /submit a new registration/);
+    // The reason is still there — the link does not replace it.
+    assert.match(msg.text, /ID photo is unreadable\./);
+  });
+
   it("refuses to render OTP-carrying templates", () => {
     assert.throws(
       () =>

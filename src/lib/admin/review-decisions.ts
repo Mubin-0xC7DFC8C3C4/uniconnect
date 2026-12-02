@@ -10,28 +10,50 @@
  *     `manual_review` (the "In Review" claim state);
  *   - `approved`, `rejected`, `auto_verified`, `verification_failed` and
  *     `active` are terminal and immutable — a second decision is refused,
- *     never applied. `pending_email_verification` is NOT terminal and NOT
- *     decidable: it is a LEGACY status for applications approved under
- *     the removed 2026-11-29 activation workflow (migration 0019
- *     normalises such rows to `approved`); no new transition into it
- *     exists, and it can never be re-decided;
+ *     never applied. `pending_email_verification` is NOT terminal: it is
+ *     the live approved-awaiting-activation state under the restored
+ *     activation flow (owner brief 2026-11-30 §3; migration 0020). It is
+ *     NOT decidable either — the decide transaction in
+ *     `./review.server.ts` only acts on `pending_review` /
+ *     `manual_review`, and a zero-row decide throws `ALREADY_DECIDED` —
+ *     so an approved-awaiting-activation application can never be
+ *     re-decided. (Note the layering: `validateDecision` below refuses
+ *     only terminal statuses, so it alone would pass a
+ *     `pending_email_verification` row; the CTE status guard is the
+ *     backstop that refuses it. Do not "fix" that by adding the status
+ *     to `TERMINAL_STATUSES` — it is not terminal, it is awaiting the
+ *     student, and the guard already covers it.)
  *   - REJECTED always requires a human-written reason, and rejection is
- *     terminal with NO self-service reapplication (owner decision D1);
+ *     terminal for the OLD request — a decided request can never be
+ *     re-decided. Owner decision D1 ("rejection is terminal with NO
+ *     self-service reapplication") is SUPERSEDED IN PART by the owner
+ *     brief 2026-11-30 §3 (migration 0020): the applicant may open a
+ *     NEW request by re-registering with the same email and student ID
+ *     (`registerStudent()` re-registration path — same "user" row,
+ *     new `verification_requests` row, old request stays 'rejected').
+ *     D1 survives only in its narrow sense: the old request itself is
+ *     never re-decided and its history is never deleted.
  *   - an admin role comes from the `admin_roles` table, never from a client
  *     flag or store (see `isAdminRole` — it only classifies a role string
  *     the server has already read from the DB).
  *
- * Lifecycle (owner correction 2026-11-30 — supersedes the 2026-11-29
- * activation-link redesign):
- *   pending_review -> approved (account immediately login-eligible:
- *   profile `active` + `activated_at`, `"user"."emailVerified" = true`,
- *   all set by the decision transaction itself) -> student logs in
- *   directly with the email + password from registration.
- *   pending_review -> rejected (terminal)
- * There is no activation link, no activation OTP, and no second step
- * after approval. The `pending_email_verification` and `active`
- * request statuses are retained in the type only for rows decided
- * under the old workflow — nothing transitions into them any more.
+ * Lifecycle (owner brief 2026-11-30 §3 — supersedes BOTH the
+ * 2026-11-29 activation-link redesign AND the 2026-11-30 ~12:11
+ * correction that removed it, migration 0019):
+ *   pending_review -> approved -> pending_email_verification
+ *     (activation link by email -> OTP on the activation page)
+ *     -> active (profile `active` + `activated_at`,
+ *     `"user"."emailVerified" = true`) -> student logs in with the
+ *     email + password from registration.
+ *   pending_review -> rejected (terminal for that request) ->
+ *     re-registration opens a NEW pending_review request for the
+ *     same user, which goes through the same full workflow above.
+ * The `active` request status is retained in the type only for rows
+ * decided under the old workflow — nothing transitions into it any
+ * more. A `pending_email_verification` row left by the 0019 era is
+ * normalised to `approved` by migration 0019 and grandfathered
+ * login-eligible; migration 0020 deliberately does NOT re-run that
+ * backfill.
  */
 
 export type ReviewStatus =

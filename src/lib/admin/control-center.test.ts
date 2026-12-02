@@ -209,3 +209,31 @@ describe("academic management + policies", () => {
     await t.pg.close();
   });
 });
+
+describe("approvals include approved-awaiting-activation (0020)", () => {
+  beforeEach(seed);
+
+  it("lists a pending_email_verification application but does not count it as admin work", async () => {
+    // A third student whose application was approved and now awaits
+    // the student's activation (link + OTP). Profile stays
+    // pending_review until activation, per the restored flow.
+    await t.pg.exec(
+      `insert into "user" (id, name, email, "emailVerified") values
+         ('student-3', 'Test Three', 'three@e2e-test.example', false);
+       insert into student_profiles (user_id, full_name, phone, personal_email, student_id, status)
+         values ('student-3', 'Test Three', '01000000003', 'three@e2e-test.example', '232-115-003', 'pending_review');
+       insert into verification_requests (id, user_id, status) values ('vr-pev', 'student-3', 'pending_email_verification')`,
+    );
+    const { items } = await listApprovalsImpl(ADMIN, { db });
+    const awaiting = items.find((i) => i.id === "vr-pev");
+    assert.ok(awaiting, "pending_email_verification must stay visible in Approvals");
+    assert.equal(awaiting.kind, "registration");
+    assert.equal(awaiting.status, "pending_email_verification");
+    assert.match(awaiting.detail, /awaiting student activation/);
+    // ...but it is NOT admin work: pendingApprovals stays 2 (1 pending
+    // registration + 1 pending faculty), not 3.
+    const overview = await getOverviewImpl(ADMIN, { db });
+    assert.equal(overview.counts.pendingApprovals, 2);
+    await t.pg.close();
+  });
+});

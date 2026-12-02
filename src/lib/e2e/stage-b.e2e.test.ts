@@ -10,10 +10,17 @@
  *
  * WHAT THIS FILE PROVES (gaps the module tests do not chain together):
  * - SB-01 student REJECTION state: a rejected application can never
- *   become login-eligible (the student activation workflow is deleted
- *   — no token can be minted at all — and the email stays unverified),
- *   cannot sign in, and the route gate refuses it; the identity stays
- *   reserved (re-registration is a 409).
+ *   become login-eligible on the OLD request (no token is minted by a
+ *   rejection, the email stays unverified), cannot sign in, and the
+ *   route gate refuses it; the identity is NOT reserved forever —
+ *   the applicant may re-register with the same email + own student
+ *   ID (migration 0020), opening a NEW `pending_review` request on
+ *   the SAME user row while the old request stays `rejected` — OTP-GATED
+ *   by migration 0021 (owner decision H1): inbox ownership is proven
+ *   with a code first and the submit presents the single-use token. The
+ *   full re-register -> approve -> link -> OTP -> login chain is
+ *   proven in `registration-auth.e2e.test.ts` E2E-14; this test proves
+ *   the rejection STATE + the re-registration itself.
  * - SB-02 faculty full chain: register -> admin approve -> activation
  *   link email -> open -> OTP -> active -> REAL Better Auth sign-in ->
  *   dashboard -> assignment -> roster -> attendance -> marks entry +
@@ -94,8 +101,17 @@ import {
   __resetRateLimitsForTests as resetActivationOtpLimits,
   issueActivationOtp,
 } from "../registration/activation-otp.server.ts";
+import {
+  __resetRateLimitsForTests as resetReregistrationOtpLimits,
+  requestReregistrationOtp,
+  verifyReregistrationOtp,
+} from "../registration/reregistration-otp.server.ts";
 import { classifyGate, type SessionGate } from "../auth/session-gate.ts";
-import { requireActiveStudent } from "../registration/student-status.server.ts";
+import {
+  ACCOUNT_NOT_ACTIVE,
+  requireActiveStudent,
+  StudentNotActiveError,
+} from "../registration/student-status.server.ts";
 import { createFacultyApi, type ApiResponse } from "../faculty/api/router.ts";
 import type {
   AuthAdapter,
@@ -321,13 +337,14 @@ describe("SB-01 student rejection state (real handlers, SIMULATED decision effec
 
   beforeEach(async () => {
     resetActivationOtpLimits();
+    resetReregistrationOtpLimits();
     t = await createTestPglite();
     db = dbPortFor(t.pg);
     tx = txRunnerFor(t.pg);
     auth = makeTestAuth(t.pg);
   });
 
-  it("a rejected application can never activate, cannot sign in, and the gate refuses it", async () => {
+  it("a rejected application can never activate, cannot sign in, and the gate refuses it — but the applicant may re-register on the same row", async () => {
     const input = {
       fullName: "E2E Rejected One",
       studentId: "E2E-200001",
@@ -358,9 +375,9 @@ describe("SB-01 student rejection state (real handlers, SIMULATED decision effec
     const request = await db.query(`select status, decision_reason from verification_requests where id = $1`, [reg.verificationRequestId]);
     assert.equal(request[0]?.status, "rejected");
     assert.equal(request[0]?.decision_reason, "ID photo unreadable");
-    // No activation token was minted for this request — and none can
-    // be: the student activation workflow is deleted (owner correction
-    // 2026-11-30), so there is no token, session, or OTP row at all.
+    // No activation token was minted for this request — a rejection
+    // mints none (tokens are minted only by an approval, on the
+    // restored activation flow, owner brief 2026-11-30 §3).
     const activationTokens = await db.query(`select token_hash from activation_tokens where verification_request_id = $1`, [reg.verificationRequestId]);
     assert.equal(activationTokens.length, 0);
     const activationSessions = await db.query(`select session_token_hash from activation_sessions where verification_request_id = $1`, [reg.verificationRequestId]);
@@ -388,14 +405,78 @@ describe("SB-01 student rejection state (real handlers, SIMULATED decision effec
       isAdmin: false,
     };
     assert.equal(classifyGate(gate, "student"), "login");
-    // NOTE: `requireActiveStudent` guards SUSPENSION only (by design —
-    // see its header): a rejected profile resolves here. Rejection is
-    // enforced at sign-in (`requireEmailVerification`, proven above)
-    // and by the route gate (proven just above), never by this guard.
-    await requireActiveStudent(reg.userId, db);
-    // The identity stays reserved: re-registration is the generic 409.
+    // NOTE: `requireActiveStudent` refuses every non-`active` profile
+    // (restored 2026-11-30, H2): a rejected profile is refused here as
+    // well as at sign-in (`requireEmailVerification`, proven above) and
+    // by the route gate (proven just above).
     await assert.rejects(
-      () => registerStudent({ ...input, phone: "+8801712000099" }, { db: tx }),
+      () => requireActiveStudent(reg.userId, db),
+      (err: unknown) => {
+        assert.ok(err instanceof StudentNotActiveError);
+        assert.equal((err as { code: string }).code, ACCOUNT_NOT_ACTIVE);
+        return true;
+      },
+    );
+    // Rejection is terminal for the OLD request only: the same email +
+    // the applicant's OWN student ID re-registers a NEW application on
+    // the SAME user row (migration 0020) — OTP-GATED by migration 0021
+    // (owner decision H1): the applicant first proves inbox ownership
+    // via a code (REAL `requestReregistrationOtp` /
+    // `verifyReregistrationOtp`, the code read back from a capturing
+    // fake email) and presents the single-use token. The old request
+    // stays `rejected` forever; the new one is `pending_review`.
+    const sent: { to: string; text: string }[] = [];
+    await requestReregistrationOtp(input.personalEmail, {
+      ip: "127.0.0.1",
+      email: {
+        send: async (msg: { to: string; text: string }) => {
+          sent.push(msg);
+          return { messageId: "sb-01-1" };
+        },
+      },
+      db,
+      tx,
+    });
+    const reregCode = sent[0]?.text.match(/(\d{6})/)?.[1];
+    assert.ok(reregCode, "the capturing fake email must carry a re-registration code");
+    const { token: reregistrationToken } = await verifyReregistrationOtp(
+      input.personalEmail,
+      reregCode as string,
+      { db, tx },
+    );
+    const reRegistered = await registerStudent(
+      {
+        ...input,
+        password: "E2ePassword1New",
+        confirmPassword: "E2ePassword1New",
+        phone: "+8801712000099",
+        reregistrationToken,
+      },
+      { db: tx },
+    );
+    assert.equal(reRegistered.userId, reg.userId, "re-registration must reuse the same user row");
+    assert.notEqual(reRegistered.verificationRequestId, reg.verificationRequestId);
+    assert.equal(reRegistered.status, "pending_review");
+    assert.equal(reRegistered.reRegistered, true);
+    const oldRequest = await db.query(`select status from verification_requests where id = $1`, [reg.verificationRequestId]);
+    assert.equal(oldRequest[0]?.status, "rejected", "the old request stays rejected");
+    assert.equal(
+      (await db.query(`select status from verification_requests where id = $1`, [reRegistered.verificationRequestId]))[0]?.status,
+      "pending_review",
+    );
+    assert.equal(
+      (await db.query(`select status from student_profiles where user_id = $1`, [reg.userId]))[0]?.status,
+      "pending_review",
+    );
+    // The new application is pending, so sign-in is still denied — the
+    // student must go through approval -> link -> OTP first (that full
+    // chain is proven in registration-auth.e2e.test.ts E2E-14).
+    const stillDenied = await attemptSignIn(auth, input.personalEmail, "E2ePassword1New");
+    assert.equal(stillDenied.ok, false, "re-registered (pending) sign-in must be denied");
+    // And while the new application is pending, a further duplicate
+    // registration is the generic 409 again.
+    await assert.rejects(
+      () => registerStudent({ ...input, phone: "+8801712000098" }, { db: tx }),
       (err: unknown) => {
         assert.equal((err as { status?: number }).status, 409);
         return true;

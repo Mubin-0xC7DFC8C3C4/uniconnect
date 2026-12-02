@@ -1,24 +1,24 @@
 /**
- * Activation email-OTP issuing (server-only) — shared OTP machinery.
+ * Activation email-OTP flow (server-only) — OTP-on-approval.
  *
- * STUDENT activation was REMOVED by the owner correction of 2026-11-30:
- * an approved student now logs in directly — there is no student
- * activation link, session, or OTP any more, so the student
- * `verifyActivationOtp` / `resendActivationOtp` functions that used to
- * live in this file are DELETED (they resolved student activation
- * sessions from `./activation.server.ts`, also deleted). What remains
- * is the GENERIC activation-code issuer (`issueActivationOtp`), which
- * the FACULTY activation flow still needs
- * (`src/lib/faculty/activation.server.ts` + `activation.functions.ts`
- * import it; the faculty flow verifies the code itself with its own
- * HMAC session). Do not re-add student activation logic here.
+ * RESTORED 2026-11-30 (owner brief): the student `verifyActivationOtp`
+ * / `resendActivationOtp` functions in this file were restored,
+ * superseding the 2026-11-30 12:11 owner correction that deleted them
+ * (leaving only the generic `issueActivationOtp` for faculty).
  *
- * `issueActivationOtp` mirrors the (deleted) signup-OTP flow and
- * reuses its exact patterns:
+ * Registration-workflow redesign (owner brief 2026-11-29): the OTP is
+ * issued ONLY after an admin approves the application and the student
+ * opens the activation link (which creates a 60-minute activation
+ * session — see `./activation.server.ts`). There is NO OTP at
+ * registration. The OTP page's credential is the SESSION token, not the
+ * link token and not a signed-in session (the student cannot sign in
+ * until the account is active).
+ *
+ * Mirrors the (deleted) signup-OTP flow and reuses its exact patterns:
  * - 6-digit code (`generateOtpCode`), 10-min TTL, 5 attempts, scrypt hash
- *   via the shared `../otp.server` helpers (`hashOtpCode`), atomic
- *   attempt counting (`incrementOtpAttemptAtomic` — used by the faculty
- *   verifier, imported there), `timingSafeEqual` comparison,
+ *   via the shared `../otp.server` helpers (`hashOtpCode` /
+ *   `evaluateOtpAttempt`), atomic attempt counting
+ *   (`incrementOtpAttemptAtomic`), `timingSafeEqual` comparison,
  *   consume-on-success + sibling invalidation.
  * - The code is sent DIRECTLY via the email adapter after the OTP row
  *   commits (not via the outbox) — same as password-reset. On send
@@ -32,20 +32,34 @@
  *   caveat as password-reset's `RATE_LIMIT_NOTE`).
  * - Purpose `'activation'` (migration 0013) — a distinct purpose so a
  *   signup / password-reset code can never verify an activation and vice
- *   versa. The `otp_codes` purpose value and the `activation` purpose
- *   CHECK value are retained (no destructive migration).
+ *   versa.
+ *
+ * ANTI-ENUMERATION: `verifyActivationOtp` returns the SAME 400
+ * `OTP_INVALID_OR_EXPIRED` for a wrong code and an expired/missing code.
+ * Activation (`"emailVerified" = true` + profile `active` + request
+ * `active` + `activated_at`) happens ONLY on proof (a correct code),
+ * in ONE transaction — never otherwise.
  */
 import { randomUUID } from "node:crypto";
 import {
+  evaluateOtpAttempt,
   generateOtpCode,
   OTP_CODE_TTL_MINUTES,
   OTP_COOLDOWN_SECONDS,
   OTP_MAX_ATTEMPTS,
   OTP_MAX_CODES_PER_EMAIL_PER_HOUR,
   OTP_MAX_REQUESTS_PER_IP_PER_HOUR,
+  type OtpRow,
 } from "../auth/password-reset.server.ts";
-import { hashOtpCode } from "../otp.server.ts";
+import { hashOtpCode, incrementOtpAttemptAtomic } from "../otp.server.ts";
 import { withTransaction, type DbPort } from "./register.server.ts";
+import {
+  ACTIVATION_SESSION_INVALID,
+  ActivationError,
+  consumeActivationSession,
+  hashActivationSessionToken,
+  resolveActivationSession,
+} from "./activation.server.ts";
 
 export type { DbPort } from "./register.server.ts";
 /** Re-exported so tests + wrappers share one source of truth for the limits. */
@@ -257,4 +271,243 @@ export async function issueActivationOtp(
     );
   }
   return { ok: true };
+}
+
+export type ResendActivationOtpResult = {
+  ok: true;
+  /** True when the account is already active — no code was sent. */
+  alreadyVerified: boolean;
+};
+
+/**
+ * Resend an activation code for an activation SESSION token. When the
+ * account is already active there is nothing to send: returns
+ * `alreadyVerified: true` without creating a row or sending mail.
+ * Otherwise issues a fresh code (same cooldown / hourly cap / IP limit
+ * as `issueActivationOtp`). The session must be live and the request
+ * must be `pending_email_verification` — otherwise the generic 404.
+ */
+export async function resendActivationOtp(
+  sessionToken: string,
+  opts: {
+    ip?: string;
+    email?: EmailAdapter | null;
+    db?: DbPort;
+    tx?: (fn: (db: DbPort) => Promise<void>) => Promise<void>;
+  } = {},
+): Promise<ResendActivationOtpResult> {
+  const db =
+    opts.db ??
+    (await (async (): Promise<DbPort> => {
+      const { getSql } = await import("../db.ts");
+      const sql = await getSql();
+      return { query: async (text, params = []) => sql.query(text, params) };
+    })());
+  let resolved;
+  try {
+    resolved = await resolveActivationSession(sessionToken, { db });
+  } catch (err) {
+    if (err instanceof ActivationError && err.code === ACTIVATION_SESSION_INVALID) {
+      throw new ActivationOtpError(
+        VERIFICATION_NOT_FOUND,
+        404,
+        "This activation session is invalid or has expired.",
+      );
+    }
+    throw err;
+  }
+  // Already active (email verified) -> nothing to send. The profile
+  // being 'active' is the source of truth; emailVerified is checked on
+  // the user row as well (both are set together on activation).
+  const userRows = await db.query(
+    `select u."emailVerified" as email_verified, sp.status as profile_status
+       from "user" u left join student_profiles sp on sp.user_id = u.id
+      where u.id = $1 limit 1`,
+    [resolved.userId],
+  );
+  const userRow = userRows[0] as Record<string, unknown> | undefined;
+  if (
+    userRow?.email_verified === true ||
+    String(userRow?.profile_status ?? "") === "active"
+  ) {
+    return { ok: true, alreadyVerified: true };
+  }
+  await issueActivationOtp(
+    { userId: resolved.userId, email: resolved.email },
+    { ip: opts.ip, email: opts.email, db, tx: opts.tx },
+  );
+  return { ok: true, alreadyVerified: false };
+}
+
+// ── Verify ──────────────────────────────────────────────────────────────────
+
+export type VerifyActivationOtpResult = { ok: true };
+
+/**
+ * Verify an activation code (by SESSION token) and activate the account.
+ *
+ * - The session must be live and the request `pending_email_verification`
+ *   (resolved first); otherwise the generic 404.
+ * - No / expired code, or a wrong code: same 400 `OTP_INVALID_OR_EXPIRED`.
+ *   A wrong code increments `attempts` by 1 (atomic).
+ * - Attempts exhausted: 403 `OTP_ATTEMPTS_EXCEEDED`, and the code is
+ *   invalidated.
+ * - On match, in ONE transaction: the code is consumed, all sibling
+ *   activation OTPs for the user are invalidated, `"emailVerified"` is
+ *   set to true, `student_profiles.status` becomes `active` (guarded —
+ *   must currently be `pending_review`) with `activated_at = now()`,
+ *   `verification_requests.status` becomes `active` (guarded — must
+ *   currently be `pending_email_verification`), the activation session
+ *   is consumed, and an audit row is written. A second verify with the
+ *   same code is rejected (the code is consumed; the request is no
+ *   longer `pending_email_verification`).
+ */
+export async function verifyActivationOtp(
+  input: { sessionToken: string; code: string },
+  opts: {
+    db?: DbPort;
+    tx?: (fn: (db: DbPort) => Promise<VerifyActivationOtpResult>) => Promise<VerifyActivationOtpResult>;
+  } = {},
+): Promise<VerifyActivationOtpResult> {
+  const db =
+    opts.db ??
+    (await (async (): Promise<DbPort> => {
+      const { getSql } = await import("../db.ts");
+      const sql = await getSql();
+      return { query: async (text, params = []) => sql.query(text, params) };
+    })());
+  let resolved;
+  try {
+    resolved = await resolveActivationSession(input.sessionToken, { db });
+  } catch (err) {
+    if (err instanceof ActivationError && err.code === ACTIVATION_SESSION_INVALID) {
+      throw new ActivationOtpError(
+        VERIFICATION_NOT_FOUND,
+        404,
+        "This activation session is invalid or has expired.",
+      );
+    }
+    throw err;
+  }
+  const userId = resolved.userId;
+  const verificationRequestId = resolved.verificationRequestId;
+  const sessionHash = hashActivationSessionToken(input.sessionToken);
+  // Read + evaluate + count the attempt on the PLAIN connection, NOT
+  // inside the activation transaction. The mismatch/exhausted paths
+  // throw, and `withTransaction` rolls a transaction back on throw —
+  // so an increment done inside the transaction would be silently
+  // lost and the code could never be exhausted (unbounded guessing
+  // within the 10-minute window). Password-reset does it the same way:
+  // the increment commits immediately, then the 400 is thrown.
+  const rows = await db.query(
+    `select id, code_hash, code_salt, expires_at, attempts, max_attempts,
+            consumed_at, user_id
+       from otp_codes
+      where user_id = $1 and purpose = 'activation'
+      order by created_at desc limit 1`,
+    [userId],
+  );
+  const row = (rows[0] as unknown as (OtpRow & { user_id?: unknown }) | undefined) ?? null;
+  const outcome = await evaluateOtpAttempt(row, input.code);
+  if (outcome === "invalid_or_expired") {
+    throw new ActivationOtpError(
+      OTP_INVALID_OR_EXPIRED,
+      400,
+      "The activation code is invalid or has expired",
+    );
+  }
+  if (outcome === "exhausted") {
+    if (row) {
+      await db.query(
+        `update otp_codes set consumed_at = now() where id = $1 and consumed_at is null`,
+        [row.id],
+      );
+    }
+    throw new ActivationOtpError(
+      OTP_ATTEMPTS_EXCEEDED,
+      403,
+      "Too many incorrect attempts — request a new activation code",
+    );
+  }
+  if (outcome === "mismatch") {
+    if (row) {
+      // Atomic increment — same TOCTOU guard as password-reset (S-16):
+      // `null` means a concurrent guess exhausted the code first.
+      const incremented = await incrementOtpAttemptAtomic(db, row.id);
+      if (incremented === null) {
+        await db.query(
+          `update otp_codes set consumed_at = now() where id = $1 and consumed_at is null`,
+          [row.id],
+        );
+        throw new ActivationOtpError(
+          OTP_ATTEMPTS_EXCEEDED,
+          403,
+          "Too many incorrect attempts — request a new activation code",
+        );
+      }
+    }
+    throw new ActivationOtpError(
+      OTP_INVALID_OR_EXPIRED,
+      400,
+      "The activation code is invalid or has expired",
+    );
+  }
+  // Match — proof. Consume the code, invalidate siblings, and ONLY now
+  // activate the account (all guarded, all in this one transaction).
+  // A concurrent second correct guess loses here: the profile/request
+  // guards return 0 rows and the transaction rolls back.
+  const run = opts.tx ?? withTransaction;
+  return run(async (tx) => {
+    await tx.query(
+      `update otp_codes set consumed_at = now() where id = $1 and consumed_at is null`,
+      [row!.id],
+    );
+    await tx.query(
+      `update otp_codes set consumed_at = now()
+        where user_id = $1 and purpose = 'activation' and consumed_at is null`,
+      [userId],
+    );
+    await tx.query(
+      `update "user" set "emailVerified" = true, "updatedAt" = now() where id = $1 and "emailVerified" = false`,
+      [userId],
+    );
+    const profile = await tx.query(
+      `update student_profiles
+          set status = 'active', activated_at = now(), updated_at = now()
+        where user_id = $1 and status = 'pending_review' returning user_id`,
+      [userId],
+    );
+    if (profile.length === 0) {
+      throw new ActivationOtpError(
+        "ACTIVATION_FAILED",
+        409,
+        "This account could not be activated in its current state.",
+      );
+    }
+    const request = await tx.query(
+      `update verification_requests set status = 'active'
+        where id = $1 and status = 'pending_email_verification' returning id`,
+      [verificationRequestId],
+    );
+    if (request.length === 0) {
+      throw new ActivationOtpError(
+        "ACTIVATION_FAILED",
+        409,
+        "This account could not be activated in its current state.",
+      );
+    }
+    await consumeActivationSession(tx, sessionHash);
+    const now = new Date().toISOString();
+    await tx.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+       values ($1, 'ACTIVATION_COMPLETED', $1, 'verification_request', $2, $3::jsonb, $4)`,
+      [
+        userId,
+        verificationRequestId,
+        JSON.stringify({ verificationRequestId }),
+        now,
+      ],
+    );
+    return { ok: true as const };
+  });
 }
