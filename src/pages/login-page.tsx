@@ -453,12 +453,6 @@ export function LoginPage() {
                 Sign up
               </Link>
             </p>
-            <p className="mt-2 text-center type-sm text-muted">
-              Faculty member?{" "}
-              <Link to="/faculty/register" className="font-medium text-fg underline-offset-4 hover:underline">
-                Faculty sign-up
-              </Link>
-            </p>
           </form>
         </div>
 

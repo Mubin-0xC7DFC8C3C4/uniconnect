@@ -11,6 +11,7 @@ import { isBangladeshiMobileNumber, isEmail } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Field, TextInput } from "@/components/ui/field";
 import { FileUpload } from "@/components/ui/file-upload";
+import { FacultySignupTab } from "./faculty-signup-tab";
 
 /**
  * Single-form registration (registration-workflow redesign, 2026-11-29).
@@ -84,6 +85,14 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
 
   const [errors, setErrors] = useState<Errors>({});
   const [submitting, setSubmitting] = useState(false);
+
+  // Unified sign-up (2026-12-05): Student | Faculty role switcher, normal
+  // sign-up mode only. In `reregister` mode (?reregister=1) the switcher
+  // is NOT rendered and the page stays exactly as before (OTP pre-form ->
+  // student form) — the Faculty tab exists only in normal sign-up mode.
+  // Both tab forms stay mounted and are toggled with `hidden`, so
+  // switching tabs preserves all form state, including selected ID files.
+  const [role, setRole] = useState<"student" | "faculty">("student");
 
   /** In `reregister` mode the full form appears only after verification. */
   const showForm = !reregister || otpStep === "verified";
@@ -275,13 +284,53 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
 
         <div className="mx-auto my-auto w-full max-w-md py-10">
           <p className="type-label text-muted">Sign up</p>
+          {!reregister ? (
+            <div
+              role="tablist"
+              aria-label="Account type"
+              className="mt-4 grid grid-cols-2 gap-1 border border-line bg-sunken p-1 r-md"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={role === "student"}
+                onClick={() => setRole("student")}
+                className={
+                  role === "student"
+                    ? "min-h-11 px-4 type-sm font-medium r-md bg-accent text-on-accent"
+                    : "min-h-11 px-4 type-sm font-medium r-md text-muted hover:text-fg"
+                }
+              >
+                Student
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={role === "faculty"}
+                onClick={() => setRole("faculty")}
+                className={
+                  role === "faculty"
+                    ? "min-h-11 px-4 type-sm font-medium r-md bg-accent text-on-accent"
+                    : "min-h-11 px-4 type-sm font-medium r-md text-muted hover:text-fg"
+                }
+              >
+                Faculty
+              </button>
+            </div>
+          ) : null}
           <h1 className="mt-2 type-2xl font-semibold text-fg">
-            {reregister ? "Re-apply for your student account" : "Create your student account"}
+            {reregister
+              ? "Re-apply for your student account"
+              : role === "faculty"
+                ? "Create your faculty account"
+                : "Create your student account"}
           </h1>
           <p className="mt-2 type-sm text-muted">
             {reregister
               ? "Your previous application was not approved. First, verify this email address belongs to you — we will send a 6-digit code to it — then submit a new application with a clear photo of your student ID card."
-              : "Enter your details and upload both sides of your student ID card. We verify your student ID card before approving your account. Your images are only used for verification."}
+              : role === "faculty"
+                ? "Register with your details to manage your courses, routines, and classroom workspaces."
+                : "Enter your details and upload both sides of your student ID card. We verify your student ID card before approving your account. Your images are only used for verification."}
           </p>
 
           {reregister && otpStep !== "verified" ? (
@@ -362,6 +411,7 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
           ) : null}
 
           {showForm ? (
+          <div className={role === "student" ? undefined : "hidden"}>
           <form onSubmit={onSubmit} noValidate className="mt-6 flex flex-col gap-4">
             <Field label="Full Name" htmlFor="fullName" error={errors.fullName}>
               <TextInput
@@ -478,10 +528,6 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
               />
             </Field>
 
-            <p className="type-xs text-muted">
-              Your ID photos are reviewed by university staff to verify your identity. No automated verification is used — your photos are never sent to an external AI service.
-            </p>
-
             {errors.form ? (
               <p role="alert" className="type-sm text-danger">
                 {errors.form}
@@ -499,19 +545,13 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                 Log in
               </Link>
             </p>
-            {!reregister ? (
-              <p className="text-center type-sm text-muted">
-                Was your application rejected?{" "}
-                <Link
-                  to="/register"
-                  search={{ reregister: "1" }}
-                  className="font-medium text-fg underline-offset-4 hover:underline"
-                >
-                  Re-apply with email verification
-                </Link>
-              </p>
-            ) : null}
           </form>
+          </div>
+          ) : null}
+          {!reregister ? (
+            <div className={role === "faculty" ? undefined : "hidden"}>
+              <FacultySignupTab />
+            </div>
           ) : null}
         </div>
 
