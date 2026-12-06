@@ -39,7 +39,7 @@ function outboxRow(overrides: Partial<OutboxRow> = {}): OutboxRow {
     // redesign): the approval email is sent directly (it is a plain
     // approval email — no token, no code — and must never be persisted
     // in the outbox).
-    subject: "Your UniConnect registration decision",
+    subject: "Your UniConnect account application update",
     purpose: "rejection",
     template: "rejection",
     templateData: { name: "Ayesha Rahman", reason: "ID photo is unreadable.", verificationRequestId: "req-1" },
@@ -128,41 +128,52 @@ describe("buildDecisionEmailInput", () => {
       reason: "The name on the card does not match.",
     });
     assert.equal(input.purpose, "rejection");
+    assert.equal(input.subject, "Your UniConnect account application update");
     assert.equal(input.templateData.reason, "The name on the card does not match.");
   });
 });
 
 describe("renderOutboxEmail", () => {
-  it("renders rejection with the admin reason and no internal data", () => {
+  it("renders rejection in the exact owner-specified structure with the admin reason and no internal data", () => {
     const msg = renderOutboxEmail(
       outboxRow({
         templateData: { name: "Ayesha", reason: "ID photo is unreadable.", verificationRequestId: "req-1" },
       }),
       { baseUrl: "https://uniconnect.example.com" },
     );
-    assert.match(msg.text, /not approved/);
-    assert.match(msg.text, /ID photo is unreadable\./);
+    // Exact structure, verbatim: review sentence, "Reason: <reason>",
+    // re-register / contact-admin sentence — no greeting, no link, no
+    // sign-off.
+    assert.equal(
+      msg.text,
+      "We reviewed your request for a student account on UniConnect, but we could not approve it due to the following reason:\n\n" +
+        "Reason: ID photo is unreadable.\n\n" +
+        "You are welcome to register again with updated information, or reach out to the administrator if you need any help.",
+    );
+    assert.equal(
+      msg.html,
+      "<p>We reviewed your request for a student account on UniConnect, but we could not approve it due to the following reason:</p>" +
+        "<p>Reason: ID photo is unreadable.</p>" +
+        "<p>You are welcome to register again with updated information, or reach out to the administrator if you need any help.</p>",
+    );
     assert.doesNotMatch(msg.text, /confidence|ocr_json|auto_verified|internal/i);
   });
 
-  it("renders rejection with an OTP-first re-registration link (0021 — H1)", () => {
+  it("renders rejection with NO re-registration link (owner structure is the whole body)", () => {
     const msg = renderOutboxEmail(
       outboxRow({
         templateData: { name: "Ayesha", reason: "ID photo is unreadable.", verificationRequestId: "req-1" },
       }),
       { baseUrl: "https://uniconnect.example.com" },
     );
-    // Plain link, no token in the URL: the link opens the OTP-first
-    // re-registration step, and the backend enforces the state rules +
-    // the OTP gate. The copy now says truthfully that a verification
-    // code is sent to this address first.
-    assert.match(msg.text, /submit a new registration/);
-    assert.match(msg.text, /https:\/\/uniconnect\.example\.com\/register\?reregister=1/);
-    assert.match(msg.text, /verification code/);
+    // Re-registration itself is unchanged (still works via
+    // /register?reregister=1, OTP-first) — the email simply does not
+    // link it, and carries no token.
+    assert.doesNotMatch(msg.text, /reregister|register\?/i);
     assert.doesNotMatch(msg.text, /token=/i);
-    assert.match(msg.html ?? "", /href="https:\/\/uniconnect\.example\.com\/register\?reregister=1"/);
-    assert.match(msg.html ?? "", /submit a new registration/);
-    // The reason is still there — the link does not replace it.
+    assert.doesNotMatch(msg.html ?? "", /href=/i);
+    assert.doesNotMatch(msg.text, /Hi,/);
+    // The reason is still there — the link's absence does not remove it.
     assert.match(msg.text, /ID photo is unreadable\./);
   });
 

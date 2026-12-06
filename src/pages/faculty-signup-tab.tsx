@@ -66,16 +66,9 @@ export function FacultySignupTab() {
   if (done) {
     return (
       <div className="mt-6 flex flex-col gap-4">
-        <h2 className="type-lg font-semibold text-fg">Application received</h2>
+        <h2 className="type-lg font-semibold text-fg">Your account verification is in progress</h2>
         <p className="type-sm text-muted">
-          Your faculty account is pending administrator approval. You will receive an email as soon
-          as it is approved. You cannot access faculty tools until then.
-        </p>
-        <p className="text-center type-sm text-muted">
-          Already have an account?{" "}
-          <Link to="/login" className="font-medium text-fg underline-offset-4 hover:underline">
-            Log in
-          </Link>
+          We will send a confirmation to your email once your credentials are verified.
         </p>
       </div>
     );

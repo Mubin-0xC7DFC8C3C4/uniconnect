@@ -345,16 +345,28 @@ describe("faculty registration + approval (host PGLite, real adapters)", () => {
     assert.ok(html.includes("7 days"));
   });
 
-  it("rejection needs a reason, blocks access, and is final (A9)", async () => {
+  it("rejection needs a reason, blocks access, sends exactly one rejection email, and is final (A9)", async () => {
     const f = await h.makeFaculty("Rejected Person", "PENDING");
     assert.equal((await h.call("POST", `/admin/faculty/${f.profileId}/reject`, "admin-1", {})).status, 400);
-    assert.equal(
-      (await h.call("POST", `/admin/faculty/${f.profileId}/reject`, "admin-1", { reason: "Could not verify employment" })).status,
-      200,
+    assert.equal(h.email.sent.length, 0);
+    const r = await h.call(
+      "POST",
+      `/admin/faculty/${f.profileId}/reject`,
+      "admin-1",
+      { reason: "Could not verify employment" },
     );
+    assert.equal(r.status, 200);
+    assert.equal((r.json as { emailSent: boolean }).emailSent, true);
+    assert.equal(h.email.sent.length, 1);
+    assert.equal(h.email.sent[0].subject, "Your UniConnect account application update");
+    assert.match(h.email.sent[0].text, /faculty account/);
+    assert.match(h.email.sent[0].text, /Could not verify employment/);
     assert.equal((await h.call("GET", "/faculty/dashboard", f.userId)).status, 403);
     assert.equal((await h.call("POST", `/admin/faculty/${f.profileId}/approve`, "admin-1", {})).status, 409);
-    assert.equal(h.email.sent.length, 0);
+    // A second rejection is impossible (REJECTED is terminal) and sends
+    // nothing more.
+    assert.equal((await h.call("POST", `/admin/faculty/${f.profileId}/reject`, "admin-1", { reason: "Again" })).status, 409);
+    assert.equal(h.email.sent.length, 1);
   });
 
   it("suspension blocks access and reinstatement restores it with no second welcome email", async () => {

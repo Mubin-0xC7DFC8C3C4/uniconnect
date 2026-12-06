@@ -58,7 +58,7 @@ function toFailure(err: unknown): ActivationFailure {
   throw err;
 }
 
-/** A 43-char base64url token (link token or session token). */
+/** A 43-char base64url token (activation SESSION token). */
 function normalizeTokenField(data: unknown, field: string): string {
   const input = (data ?? {}) as Record<string, unknown>;
   const token = typeof input[field] === "string" ? input[field].trim() : "";
@@ -68,9 +68,42 @@ function normalizeTokenField(data: unknown, field: string): string {
   return token;
 }
 
-/** Activation LINK token from the email (`?token=`). */
+/**
+ * Which activation flow a link token belongs to, by SHAPE alone.
+ *
+ * A signed faculty token starts with the `v1.` version marker
+ * (`v1.<base64url payload>.<base64url HMAC>`); a student link token
+ * is 43 dot-free base64url chars and can never carry that prefix.
+ * Anything else routes student-first — the server 404s unknown
+ * tokens either way, so a garbage token still ends at the generic
+ * invalid-link page.
+ */
+export function activationLinkKind(token: string): "student" | "faculty" {
+  return token.startsWith("v1.") ? "faculty" : "student";
+}
+
+/** A signed faculty link token: `v1.<payload>.<43-char HMAC>`. */
+const FACULTY_LINK_TOKEN_RE = /^v1\.[A-Za-z0-9_-]{1,512}\.[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Activation LINK token from the email (`?token=`). Accepts BOTH token
+ * shapes the system mints — the 43-char student token AND the signed
+ * `v1.…` faculty token — and lets the server 404 unknown ones.
+ *
+ * (Before this fix the link validator required exactly 43 chars, so
+ * EVERY faculty link threw INVALID_INPUT here, the client mapped it
+ * to NETWORK_ERROR, and the `/activate` page never attempted the
+ * faculty open. The session-token validator above stays 43-char:
+ * student sessions are always 43-char, and faculty sessions go
+ * through the faculty wrappers' own validator.)
+ */
 export function normalizeActivationLinkInput(data: unknown): { token: string } {
-  return { token: normalizeTokenField(data, "token") };
+  const input = (data ?? {}) as Record<string, unknown>;
+  const token = typeof input.token === "string" ? input.token.trim() : "";
+  if (/^[A-Za-z0-9_-]{43}$/.test(token) || FACULTY_LINK_TOKEN_RE.test(token)) {
+    return { token };
+  }
+  throw new Error("INVALID_INPUT: token is required.");
 }
 
 /** Activation SESSION token (the OTP page's credential). */

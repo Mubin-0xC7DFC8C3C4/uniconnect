@@ -4,7 +4,7 @@ import { oneOf, str } from '../domain/validation.ts';
 import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
 import { mapProfile, requireAdmin } from './guards.ts';
-import { sendFacultyActivationEmail } from '../activation.server.ts';
+import { sendFacultyActivationEmail, sendFacultyRejectionEmail } from '../activation.server.ts';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -117,6 +117,24 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
         { profileId, userId: row.user_id, adminUserId: admin.userId },
         { context: 'approval' },
       );
+      emailSent = sent.emailSent;
+    }
+  }
+  // Rejection (first and only — REJECTED has no outgoing transitions,
+  // so this post-commit send runs exactly once per rejection action):
+  // the rejected faculty member receives the admin's exact reason.
+  // The reason is required for REJECTED (validated above via str(), so
+  // it is non-null here); a send failure is recorded + audited and
+  // reported via emailSent — the rejection itself still stands.
+  if (decision === 'REJECTED' && reason !== null) {
+    const row: any = await deps.db.get('SELECT user_id FROM fac_faculty_profiles WHERE id = ?', [profileId]);
+    if (row) {
+      const sent = await sendFacultyRejectionEmail(deps, {
+        profileId,
+        userId: row.user_id,
+        adminUserId: admin.userId,
+        reason,
+      });
       emailSent = sent.emailSent;
     }
   }

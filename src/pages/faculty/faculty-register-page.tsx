@@ -120,8 +120,8 @@ export function FacultyRegisterPage() {
       <div className="flex flex-col gap-6">
         <PageHeader
           kicker="Faculty"
-          title="Application received"
-          lede="Your faculty account is pending administrator approval. You will receive an email as soon as it is approved. You cannot access faculty tools until then."
+          title="Your account verification is in progress"
+          lede="We will send a confirmation to your email once your credentials are verified."
         />
         <div>
           <Link to="/faculty/dashboard" className={BTN}>

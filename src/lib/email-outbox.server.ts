@@ -239,14 +239,17 @@ export type DecisionEmailInput = {
  *   No token, no reusable credential, nothing that grants access by itself.
  *   (Agent A is restoring the post-approval activation link + OTP flow;
  *   the approval text here is that agent's to update.)
- * - Rejection: communicates the decision with the admin's reason and a
- *   plain re-registration link (`{baseUrl}/register?reregister=1` —
- *   rendered at send time, no token: the link opens the OTP-first
- *   re-registration step, and the backend enforces the state rules +
- *   the OTP gate (only a rejected application may re-register, and only
- *   with a valid token; any other taken email still gets the generic
- *   duplicate response). No unnecessary internal data (no OCR scores,
- *   no reviewer identity, no internal codes).
+ * - Rejection: communicates the decision with the admin's reason, in the
+ *   exact owner-specified structure (subject "Your UniConnect account
+ *   application update", three lines: review sentence, "Reason: <reason>",
+ *   re-register / contact-admin sentence). No re-registration link is
+ *   included in the email — re-registration itself is unchanged and
+ *   still works via `/register?reregister=1` (OTP-first, backend
+ *   enforces the state rules + the OTP gate; only a rejected
+ *   application may re-register, and only with a valid token; any other
+ *   taken email still gets the generic duplicate response). No
+ *   unnecessary internal data (no OCR scores, no reviewer identity,
+ *   no internal codes).
  */
 export function buildDecisionEmailInput(
   input: DecisionEmailInput,
@@ -267,7 +270,7 @@ export function buildDecisionEmailInput(
     subject:
       input.decision === "APPROVED"
         ? "Your UniConnect registration was approved"
-        : "Your UniConnect registration decision",
+        : "Your UniConnect account application update",
     purpose,
     template: purpose,
     templateData,
@@ -476,10 +479,9 @@ export async function requeueOutboxEmail(db: OutboxDb, id: string): Promise<void
 /**
  * Render a queued row into a sendable message. Pure — no I/O, no secrets.
  * Renderable templates: approval (decision mail with a plain login link)
- * and rejection (decision mail with the admin's reason and a plain
- * re-registration link to `/register?reregister=1` — see 0021: the link
- * opens the OTP-first re-registration step, so the applicant proves
- * inbox ownership before submitting a new application) and the six
+ * and rejection (decision mail in the exact owner-specified structure:
+ * review sentence, the admin's reason, re-register / contact-admin
+ * sentence — no link, no greeting, no sign-off) and the six
  * notification templates (migration 0018 — a generic title/body/detail
  * render, no link that grants access).
  * Password-reset / signup templates throw: their mail carries a
@@ -530,41 +532,27 @@ export function renderOutboxEmail(
     };
   }
   if (row.template === "rejection") {
-    // Re-registration (0020, owner brief 2026-11-30 §3 — D1 superseded
-    // in part; OTP-GATED by 0021, owner decision H1, 2026-12-02): a
-    // rejected applicant may submit a NEW registration with the same
-    // email and student ID, but only after proving inbox ownership —
-    // the link opens the OTP-first re-registration step
-    // (`/register?reregister=1`), which sends a verification code to
-    // this address and issues a single-use token on success. The link
-    // carries no token — the backend enforces the state rules and the
-    // OTP gate (only a rejected application may re-register, and only
-    // with a valid token; any other taken email still gets the generic
-    // duplicate response).
-    const registerUrl = `${options.baseUrl}/register?reregister=1`;
+    // Owner-specified rejection structure, verbatim: the review
+    // sentence, the admin's exact reason, and the re-register /
+    // contact-admin sentence — nothing else. No greeting, no
+    // re-registration link, no sign-off: the structure IS the whole
+    // body. (Re-registration itself is unchanged — a rejected
+    // applicant can still re-register via `/register?reregister=1`,
+    // OTP-first, backend-enforced — the email simply does not link
+    // it.) The reason is HTML-escaped in the HTML body and verbatim
+    // in the text body.
     const text =
-      `${greeting}Thank you for registering for UniConnect. After review, ` +
-      `your registration was not approved.\n\n` +
-      (reason ? `Reason given by the reviewer:\n${reason}\n\n` : "") +
-      `You can submit a new registration with a clear photo of ` +
-      `your student ID card. First we will send a verification code to ` +
-      `this email address to confirm it is yours:\n${registerUrl}\n\n` +
-      `If you believe this is a mistake, please contact the university ` +
-      `administration.\n\n` +
-      `— The UniConnect team`;
+      `We reviewed your request for a student account on UniConnect, but we could not approve it due to the following reason:\n\n` +
+      `Reason: ${reason}\n\n` +
+      `You are welcome to register again with updated information, or reach out to the administrator if you need any help.`;
     return {
       to: row.recipient,
       subject: row.subject,
       text,
       html:
-        `<p>${name ? `Hi ${escapeHtml(name)},` : "Hi,"}</p>` +
-        `<p>Thank you for registering for UniConnect. After review, your registration was not approved.</p>` +
-        (reason
-          ? `<p>Reason given by the reviewer:<br>${escapeHtml(reason)}</p>`
-          : "") +
-        `<p>You can <a href="${escapeHtml(registerUrl)}">submit a new registration</a> with a clear photo of your student ID card. First we will send a verification code to this email address to confirm it is yours.</p>` +
-        `<p>If you believe this is a mistake, please contact the university administration.</p>` +
-        `<p>— The UniConnect team</p>`,
+        `<p>We reviewed your request for a student account on UniConnect, but we could not approve it due to the following reason:</p>` +
+        `<p>Reason: ${escapeHtml(reason)}</p>` +
+        `<p>You are welcome to register again with updated information, or reach out to the administrator if you need any help.</p>`,
     };
   }
   if (isNotificationTemplate(row.template)) {

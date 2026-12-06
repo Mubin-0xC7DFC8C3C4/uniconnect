@@ -248,12 +248,16 @@ export type OpenActivationLinkResult = {
 /**
  * Open an activation LINK (the `?token=` from the approval email).
  *
- * (a) Link token LIVE + request status `approved`: atomically consume the
- *     link token, create a 60-minute session, transition the request to
- *     `pending_email_verification` (guarded UPDATE), and return the
- *     plaintext SESSION token. The OTP itself is issued by the caller
- *     (`openActivationLink` in `./activation.functions.ts`) after this
- *     returns, so a mail failure never rolls back the session.
+ * (a) Link token LIVE + request status `approved` (or already
+ *     `pending_email_verification` — a FRESH link re-issued by the
+ *     admin resend for a stranded application, whose first link was
+ *     consumed and whose session lapsed): atomically consume the
+ *     link token, create a 60-minute session, transition the request
+ *     to `pending_email_verification` (guarded UPDATE), and return
+ *     the plaintext SESSION token. The OTP itself is issued by the
+ *     caller (`openActivationLink` in `./activation.functions.ts`)
+ *     after this returns, so a mail failure never rolls back the
+ *     session.
  * (b) Link token already CONSUMED: find the session created from it. If a
  *     LIVE session exists, ROTATE it (consume the old session, create a
  *     fresh 60-minute one for the same request, return the NEW plaintext
@@ -321,12 +325,16 @@ export async function openActivationLink(
       if (!freshRow || freshRow.consumed_at === null) throw invalidLink();
       return resumeActivationSessionInTx(freshRow, tx);
     }
-    // Guarded transition: only an APPROVED request may enter email
-    // verification. A 0-row update rolls the whole transaction back
+    // Guarded transition: an APPROVED request enters email
+    // verification; a request ALREADY in `pending_email_verification`
+    // may re-enter it via a FRESH link — the admin resend for a
+    // stranded application (link consumed, session lapsed) mints
+    // exactly such a link, and without this the fresh link could
+    // never open. A 0-row update rolls the whole transaction back
     // (including the consume above), so the link stays usable.
     const moved = await tx.query(
       `update verification_requests set status = 'pending_email_verification'
-        where id = $1 and status = 'approved' returning id`,
+        where id = $1 and status in ('approved', 'pending_email_verification') returning id`,
       [String(tokenRow.verification_request_id)],
     );
     if (moved.length === 0) {
@@ -351,6 +359,15 @@ export async function openActivationLink(
     const sessionExpiresAt = new Date(
       Date.now() + ACTIVATION_SESSION_TTL_MINUTES * 60 * 1000,
     ).toISOString();
+    // A re-opened (resent) link may find a live session from the
+    // earlier open still standing — consume it first, so the
+    // one-live-session index can never fail the insert below (same
+    // consume-before-insert discipline as the resume path).
+    await tx.query(
+      `update activation_sessions set consumed_at = now()
+        where verification_request_id = $1 and consumed_at is null`,
+      [String(tokenRow.verification_request_id)],
+    );
     await tx.query(
       `insert into activation_sessions
          (session_token_hash, verification_request_id, user_id,
@@ -557,6 +574,35 @@ export async function hasLiveActivationLink(
   const db = deps.db ?? (await defaultDb());
   const rows = await db.query(
     `select token_hash from activation_tokens
+      where verification_request_id = $1 and consumed_at is null
+        and expires_at > now() limit 1`,
+    [verificationRequestId],
+  );
+  return rows.length > 0;
+}
+
+/**
+ * Whether a live activation SESSION exists for a verification request
+ * (admin panel display). A session is live while unconsumed and
+ * unexpired — the exact predicate the resend guard in
+ * `resendActivationLinkImpl` (`@/lib/admin/review.server`) uses, so
+ * the admin panel's Resend button mirrors the server rule. Never
+ * returns a token, only a boolean.
+ *
+ * Deliberately NOT `hasLiveActivationLink`: opening a link consumes
+ * the link token and creates the session, so a student sitting on
+ * the OTP page has NO live link but a LIVE session. The resend guard
+ * refuses while a session is live, so the stranded-application
+ * Resend button must use THIS signal — the link signal would show
+ * Resend for a student who still has a working OTP page.
+ */
+export async function hasLiveActivationSession(
+  verificationRequestId: string,
+  deps: { db?: DbPort } = {},
+): Promise<boolean> {
+  const db = deps.db ?? (await defaultDb());
+  const rows = await db.query(
+    `select session_token_hash from activation_sessions
       where verification_request_id = $1 and consumed_at is null
         and expires_at > now() limit 1`,
     [verificationRequestId],

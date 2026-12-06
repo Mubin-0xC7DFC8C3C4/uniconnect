@@ -98,6 +98,7 @@ import {
   generateActivationToken,
   hashActivationToken,
   hasLiveActivationLink,
+  hasLiveActivationSession,
   issueActivationToken,
   revokeActivationLinkAndSession,
 } from "@/lib/registration/activation.server";
@@ -260,6 +261,18 @@ export interface ApplicationDetail {
   activationEmailSentAt: string | null;
   /** Whether a live (unconsumed, unexpired) activation link exists for this request. */
   hasLiveActivationLink: boolean;
+  /**
+   * Whether a live (unconsumed, unexpired) activation SESSION exists
+   * for this request. This is the signal the admin panel's Resend
+   * button uses: `resendActivationLinkImpl` accepts a stranded
+   * `pending_email_verification` application only when no live
+   * session exists, and refuses while one is live
+   * (ACTIVATION_ALREADY_OPEN). It differs from
+   * `hasLiveActivationLink` — opening a link consumes the token and
+   * creates the session, so a student on the OTP page has no live
+   * link but a live session.
+   */
+  hasLiveActivationSession: boolean;
   documents: { front: IdDocumentRef | null; back: IdDocumentRef | null };
   reviews: AdminReviewEntry[];
 }
@@ -543,6 +556,7 @@ export async function getApplicationImpl(
       ? activationEmailStatusRaw
       : null;
   const liveLink = await hasLiveActivationLink(id);
+  const liveSession = await hasLiveActivationSession(id);
   return {
     id: String(row.id),
     userId: String(row.user_id),
@@ -567,6 +581,7 @@ export async function getApplicationImpl(
     activationEmailError: (row.activation_email_error as string | null) ?? null,
     activationEmailSentAt: toIso(row.activation_email_sent_at),
     hasLiveActivationLink: liveLink,
+    hasLiveActivationSession: liveSession,
     documents: {
       front: bySide.get("front") ?? null,
       back: bySide.get("back") ?? null,
@@ -1145,18 +1160,24 @@ export async function decideApplicationImpl(
 }
 
 /**
- * Resend the activation link for an APPROVED application (admin-only).
+ * Resend the activation link for an APPROVED application (admin-only),
+ * or for a STRANDED `pending_email_verification` one (see below).
  *
- * Only an application whose request status is exactly `approved` may be
- * resent: `pending_email_verification` already has a live session (the
- * student should use the link they have, or Resend on the OTP page),
- * `active` is already activated, and `rejected` is terminal. The old
- * live link token AND any live session created from it are revoked
- * first (set consumed_at), then a fresh 7-day link token is issued and
- * the approval email is sent directly. At most one live link AND one
- * live session ever exist per request (partial unique indexes). The
- * outcome is recorded in `activation_email_*` + an audit row
- * (`activation_link.resent`), and the result is honest (sent vs failed).
+ * An `approved` application may always be resent. A
+ * `pending_email_verification` application may be resent ONLY when it
+ * is stranded — its link consumed and its session lapsed, so no live
+ * session exists: the student then has no working path (re-opening
+ * the consumed link and OTP resend both 404), so a fresh link is the
+ * only exit. While a live session still exists the resend is refused
+ * with ACTIVATION_ALREADY_OPEN (the student should use the link they
+ * have, or Resend on the OTP page). `active` is already activated,
+ * and `rejected` is terminal. The old live link token AND any live
+ * session created from it are revoked first (set consumed_at), then a
+ * fresh 7-day link token is issued and the approval email is sent
+ * directly. At most one live link AND one live session ever exist per
+ * request (partial unique indexes). The outcome is recorded in
+ * `activation_email_*` + an audit row (`activation_link.resent`), and
+ * the result is honest (sent vs failed).
  */
 export async function resendActivationLinkImpl(
   input: GetApplicationInput,
@@ -1185,18 +1206,31 @@ export async function resendActivationLinkImpl(
   const status = String(row.status);
   if (status !== "approved") {
     if (status === "pending_email_verification") {
+      // Stranded vs live: a live session means the student still has
+      // a working OTP page — refuse, as before. Only a stranded
+      // application (link consumed, session lapsed, nothing live)
+      // falls through to the fresh-link resend below.
+      const liveSessions = await sql.query(
+        `select session_token_hash from activation_sessions
+          where verification_request_id = $1 and consumed_at is null
+            and expires_at > now() limit 1`,
+        [id],
+      );
+      if (liveSessions.length > 0) {
+        throw new Error(
+          "ACTIVATION_ALREADY_OPEN: this application already has an active activation session — the student should use the link they received.",
+        );
+      }
+    } else {
+      if (status === "active") {
+        throw new Error(
+          "ACTIVATION_ALREADY_ACTIVE: this account is already activated.",
+        );
+      }
       throw new Error(
-        "ACTIVATION_ALREADY_OPEN: this application already has an active activation session — the student should use the link they received.",
+        `INVALID_STATUS: only an approved application can have its activation link resent (current status: ${status}).`,
       );
     }
-    if (status === "active") {
-      throw new Error(
-        "ACTIVATION_ALREADY_ACTIVE: this account is already activated.",
-      );
-    }
-    throw new Error(
-      `INVALID_STATUS: only an approved application can have its activation link resent (current status: ${status}).`,
-    );
   }
   const recipient = (row.email as string | null) ?? null;
   const studentUserId = String(row.user_id);
@@ -1210,7 +1244,7 @@ export async function resendActivationLinkImpl(
       error,
       auditAction: "activation_link.resent",
     });
-    return { applicationId: id, status: "approved", emailSent: false, emailError: error };
+    return { applicationId: id, status: status as ReviewStatus, emailSent: false, emailError: error };
   }
   // Revoke the old live link + its live session, then issue a fresh
   // token (issueActivationToken revokes again inside its own
@@ -1230,7 +1264,7 @@ export async function resendActivationLinkImpl(
   });
   return {
     applicationId: id,
-    status: "approved",
+    status: status as ReviewStatus,
     emailSent: sent.sent,
     emailError: sent.error,
   };

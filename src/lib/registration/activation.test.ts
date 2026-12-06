@@ -42,6 +42,7 @@ import {
   hashActivationToken,
   hashActivationSessionToken,
   hasLiveActivationLink,
+  hasLiveActivationSession,
   issueActivationToken,
   openActivationLink,
   resolveActivationSession,
@@ -279,6 +280,23 @@ class FakeDb {
     ) {
       const row = this.sessions.get(String(params[0]));
       return row ? [{ ...row }] : [];
+    }
+    if (
+      sql.startsWith("select session_token_hash from activation_sessions") &&
+      sql.includes("where verification_request_id = $1")
+    ) {
+      // `hasLiveActivationSession` — the admin panel's Resend signal:
+      // a session is live while unconsumed and unexpired (same
+      // predicate as the resend guard in `resendActivationLinkImpl`).
+      for (const row of this.sessions.values()) {
+        if (
+          String(row.verification_request_id) === String(params[0]) &&
+          isLive(row, now)
+        ) {
+          return [{ session_token_hash: row.session_token_hash }];
+        }
+      }
+      return [];
     }
 
     // ── verification_requests ──
@@ -819,6 +837,47 @@ describe("activation tokens + sessions", () => {
     });
     assert.notEqual(fresh, token);
     assert.equal(await hasLiveActivationLink(requestId, { db: db as unknown as DbPort }), true);
+  });
+
+  it("hasLiveActivationSession: true while the OTP-page session is live — even though the link is already consumed", async () => {
+    // THE divergence the admin Resend button must respect: opening a
+    // link consumes the token and creates the session, so a student
+    // sitting on the OTP page has NO live link but a LIVE session.
+    // The link signal alone would show Resend for them; the session
+    // signal (what the resend guard checks) correctly says no.
+    const db = makeDb();
+    const { userId, requestId } = seedApprovedStudent(db);
+    assert.equal(await hasLiveActivationSession(requestId, { db: db as unknown as DbPort }), false);
+    const token = await issueActivationToken(requestId, userId, {
+      db: db as unknown as DbPort,
+      tx: db.tx,
+    });
+    await openActivationLink(token, { db: db as unknown as DbPort, tx: db.tx });
+    assert.equal(await hasLiveActivationLink(requestId, { db: db as unknown as DbPort }), false);
+    assert.equal(await hasLiveActivationSession(requestId, { db: db as unknown as DbPort }), true);
+  });
+
+  it("hasLiveActivationSession: false once the session is consumed or expired (stranded)", async () => {
+    const db = makeDb();
+    const { userId, requestId } = seedApprovedStudent(db);
+    const token = await issueActivationToken(requestId, userId, {
+      db: db as unknown as DbPort,
+      tx: db.tx,
+    });
+    const opened = await openActivationLink(token, {
+      db: db as unknown as DbPort,
+      tx: db.tx,
+    });
+    assert.equal(await hasLiveActivationSession(requestId, { db: db as unknown as DbPort }), true);
+    // Consumed session (OTP verified / revoked): stranded.
+    const session = [...db.sessions.values()][0];
+    session.consumed_at = new Date();
+    assert.equal(await hasLiveActivationSession(requestId, { db: db as unknown as DbPort }), false);
+    // Expired session (lapsed 60-minute window): stranded too.
+    session.consumed_at = null;
+    session.expires_at = new Date(Date.now() - 1000);
+    assert.equal(await hasLiveActivationSession(requestId, { db: db as unknown as DbPort }), false);
+    assert.ok(opened.sessionToken);
   });
 
   it("openActivationLink: an already-active account returns ACTIVATION_ALREADY_ACTIVE (409)", async () => {

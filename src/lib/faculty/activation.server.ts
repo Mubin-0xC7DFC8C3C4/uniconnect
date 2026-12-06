@@ -580,6 +580,86 @@ export function facultyActivationEmailText(name: string, activationUrl: string):
   );
 }
 
+// ── Rejection email (module Deps) ───────────────────────────────────────────
+
+export type SendFacultyRejectionEmailResult = {
+  emailSent: boolean;
+  /** Human-readable reason when the email was not sent. */
+  error?: string;
+};
+
+/**
+ * Send the faculty REJECTION email directly (after the rejection
+ * transaction commits — never inside it, mirroring the approval
+ * activation email). The body is the exact owner-specified structure:
+ * the review sentence, "Reason: <the admin's exact reason>", and the
+ * re-register / contact-admin sentence — nothing else (no greeting,
+ * no link, no sign-off). The reason is never invented here: the
+ * caller (`decideFaculty`) validates it as required for REJECTED
+ * before the decision commits, so this function always receives the
+ * admin-entered reason.
+ *
+ * - Called only for a rejection (`decideFaculty` REJECTED). REJECTED
+ *   has no outgoing transitions, so the post-commit send runs exactly
+ *   once per rejection action.
+ * - A send failure is audited (`FACULTY_REJECTION_EMAIL_FAILED`) and
+ *   `{ emailSent: false }` is returned — the rejection itself still
+ *   stands. Never throws for a missing user or a failed send.
+ */
+export async function sendFacultyRejectionEmail(
+  deps: Deps,
+  input: { profileId: string; userId: string; adminUserId: string; reason: string },
+): Promise<SendFacultyRejectionEmailResult> {
+  const audit = async (action: string, error?: string): Promise<void> => {
+    await deps.audit.write({
+      actorUserId: input.adminUserId,
+      actorRole: "ADMIN",
+      action,
+      entityType: "faculty_profile",
+      entityId: input.profileId,
+      metadata: error ? { error } : {},
+    });
+  };
+
+  const user = await deps.identity.getUserSummary(input.userId);
+  if (!user) {
+    await audit("FACULTY_REJECTION_EMAIL_FAILED", "Faculty user not found");
+    return { emailSent: false, error: "Faculty account not found" };
+  }
+  try {
+    await deps.email.send({
+      to: user.email,
+      subject: "Your UniConnect account application update",
+      html: facultyRejectionEmailHtml(input.reason),
+      text: facultyRejectionEmailText(input.reason),
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : "Email send failed";
+    await audit("FACULTY_REJECTION_EMAIL_FAILED", error);
+    return { emailSent: false, error };
+  }
+  await audit("FACULTY_REJECTION_EMAIL_SENT");
+  return { emailSent: true };
+}
+
+/** Rejection email body — exact owner-specified structure, reason HTML-escaped. */
+export function facultyRejectionEmailHtml(reason: string): string {
+  return (
+    `<p>We reviewed your request for a faculty account on UniConnect, but we could not approve it due to the following reason:</p>` +
+    `<p>Reason: ${esc(reason)}</p>` +
+    `<p>You are welcome to register again with updated information, or reach out to the administrator if you need any help.</p>`
+  );
+}
+
+/** Rejection email body — exact owner-specified structure, reason verbatim. */
+export function facultyRejectionEmailText(reason: string): string {
+  return (
+    `We reviewed your request for a faculty account on UniConnect, but we could not approve it due to the following reason:\n\n` +
+    `Reason: ${reason}\n\n` +
+    `You are welcome to register again with updated information, or reach out to the administrator if you need any help.`
+  );
+}
+
 // Re-exported so callers share one source of truth for the OTP limits.
 export { OTP_MAX_ATTEMPTS };
 export type { ActivationOtpError };

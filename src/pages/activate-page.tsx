@@ -7,6 +7,7 @@ import {
   resendActivationOtp,
   verifyActivationOtp,
 } from "@/lib/registration-api";
+import { activationLinkKind } from "@/lib/registration/activation.functions";
 import {
   ACTIVATION_KIND_STORAGE_KEY,
   openFacultyActivationLink,
@@ -32,15 +33,21 @@ import { OtpInput } from "@/components/ui/otp-input";
  * SESSION token — kept in the browser's localStorage so a refresh,
  * tab close, or network failure does not strand the applicant (the
  * page resumes from the stored session token and never re-opens the
- * link). Student and faculty links share this page: the student open
- * is tried first, and a 404 falls through to the faculty open; the
- * flow kind is stored next to the session token so verify/resend use
- * the right endpoints. The copy is generic for both flows.
+ * link). Student and faculty links share this page: the link is
+ * routed by token SHAPE (`activationLinkKind` — a `v1.…` token is a
+ * faculty link, anything else is tried as a student link first) and
+ * a 404 falls through to the other flow; the flow kind is stored
+ * next to the session token so verify/resend use the right endpoints.
+ * The copy is generic for both flows.
  *
  * On mount:
- * - a stored session token exists -> resume directly (show the OTP form);
- * - otherwise the `?token=` link token is opened once -> the session
- *   token is stored in localStorage and the OTP form is shown;
+ * - a `?token=` link token is present -> open it (it takes precedence
+ *   over any stored session: the admin may have re-issued a fresh
+ *   link after the stored session lapsed, and a dead stored session
+ *   must not swallow the fresh link);
+ * - otherwise a stored session token exists -> resume directly (show
+ *   the OTP form);
+ * - otherwise (no link, no stored session) -> invalid.
  * - an invalid / expired / fully-used link -> "This activation link is
  *   invalid or has expired." + "Contact the university administration."
  *   (no OTP input — the caller cannot tell whether the token ever
@@ -86,47 +93,59 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
   useEffect(() => {
     if (openedRef.current) return;
     openedRef.current = true;
-    // Resume first: a session token already in localStorage means the
-    // link was opened before (refresh / tab close / network failure).
-    // It is the OTP page's credential — use it directly, never re-open
-    // the (consumed) link.
-    let stored: string | null = null;
-    try {
-      stored = window.localStorage.getItem(ACTIVATION_SESSION_STORAGE_KEY);
-    } catch {
-      stored = null;
-    }
-    if (stored) {
-      // Resume with the stored kind (default `student` for sessions
-      // stored before faculty activation existed).
-      try {
-        if (window.localStorage.getItem(ACTIVATION_KIND_STORAGE_KEY) === "faculty") {
-          setKind("faculty");
-        }
-      } catch {
-        /* storage unavailable — student is the safe default */
-      }
-      setSessionToken(stored);
-      setPhase("otp");
-      return;
-    }
+    // A link token in the URL wins over any stored session: the admin
+    // may have re-issued a fresh link after the stored session lapsed,
+    // and a dead stored session must not swallow the fresh link. Only
+    // when there is NO link token do we resume the stored session
+    // (refresh / tab close on the OTP page).
     if (!linkToken) {
+      let stored: string | null = null;
+      try {
+        stored = window.localStorage.getItem(ACTIVATION_SESSION_STORAGE_KEY);
+      } catch {
+        stored = null;
+      }
+      if (stored) {
+        // Resume with the stored kind (default `student` for sessions
+        // stored before faculty activation existed).
+        try {
+          if (window.localStorage.getItem(ACTIVATION_KIND_STORAGE_KEY) === "faculty") {
+            setKind("faculty");
+          }
+        } catch {
+          /* storage unavailable — student is the safe default */
+        }
+        setSessionToken(stored);
+        setPhase("otp");
+        return;
+      }
       setPhase("invalid");
       return;
     }
-    void (async () => {
+    const token = linkToken;
+    // Route the link by token SHAPE: a `v1.…` token is a faculty link
+    // (a student token is 43 dot-free chars and can never look like
+    // that), anything else is tried as a student link first. Only a
+    // 404 falls through to the other flow — a 429, 503 or network
+    // error stays "invalid" rather than burning the other bucket.
+    type OpenOutcome = "opened" | "invalid-link" | "active" | "failed";
+    async function tryOpen(kind: "student" | "faculty"): Promise<OpenOutcome> {
       try {
-        const opened = await openActivationLink(linkToken);
+        const opened =
+          kind === "faculty"
+            ? await openFacultyActivationLink(token)
+            : await openActivationLink(token);
         try {
           window.localStorage.setItem(
             ACTIVATION_SESSION_STORAGE_KEY,
             opened.sessionToken,
           );
-          window.localStorage.setItem(ACTIVATION_KIND_STORAGE_KEY, "student");
+          window.localStorage.setItem(ACTIVATION_KIND_STORAGE_KEY, kind);
         } catch {
           // Storage unavailable — the session token is still usable for
           // this page load; a refresh would need the link again.
         }
+        setKind(kind);
         setSessionToken(opened.sessionToken);
         setPhase("otp");
         if (!opened.otpSent && !opened.resumed) {
@@ -134,52 +153,39 @@ export function ActivatePage({ linkToken }: { linkToken?: string }) {
             "We could not send the code just now — use Resend below to request a new one.",
           );
         }
+        return "opened";
       } catch (err) {
         if (err instanceof ApiError && err.code === "ACTIVATION_ALREADY_ACTIVE") {
-          setPhase("active");
-          return;
+          return "active";
         }
-        // Not a student link (only a 404 falls through — a 429 or 503
-        // stays "invalid" rather than burning the faculty bucket):
-        // try the faculty flow before giving up.
-        if (
-          !(err instanceof ApiError) ||
-          err.code !== "ACTIVATION_LINK_INVALID"
-        ) {
-          setPhase("invalid");
-          return;
+        if (err instanceof ApiError && err.code === "ACTIVATION_LINK_INVALID") {
+          return "invalid-link";
         }
-        try {
-          const opened = await openFacultyActivationLink(linkToken);
-          try {
-            window.localStorage.setItem(
-              ACTIVATION_SESSION_STORAGE_KEY,
-              opened.sessionToken,
-            );
-            window.localStorage.setItem(ACTIVATION_KIND_STORAGE_KEY, "faculty");
-          } catch {
-            // Storage unavailable — the session token is still usable
-            // for this page load; a refresh would need the link again.
-          }
-          setKind("faculty");
-          setSessionToken(opened.sessionToken);
-          setPhase("otp");
-          if (!opened.otpSent) {
-            setNotice(
-              "We could not send the code just now — use Resend below to request a new one.",
-            );
-          }
-        } catch (facultyErr) {
-          if (
-            facultyErr instanceof ApiError &&
-            facultyErr.code === "ACTIVATION_ALREADY_ACTIVE"
-          ) {
-            setPhase("active");
-          } else {
-            setPhase("invalid");
-          }
-        }
+        return "failed";
       }
+    }
+    void (async () => {
+      const firstKind = activationLinkKind(token);
+      const secondKind = firstKind === "student" ? "faculty" : "student";
+      const first = await tryOpen(firstKind);
+      if (first === "opened") return;
+      if (first === "active") {
+        setPhase("active");
+        return;
+      }
+      if (first === "failed") {
+        setPhase("invalid");
+        return;
+      }
+      // Not a link of the first kind (only a 404 falls through):
+      // try the other flow before giving up.
+      const second = await tryOpen(secondKind);
+      if (second === "opened") return;
+      if (second === "active") {
+        setPhase("active");
+        return;
+      }
+      setPhase("invalid");
     })();
   }, [linkToken]);
 

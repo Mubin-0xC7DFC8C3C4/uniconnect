@@ -148,6 +148,13 @@ export type OpenActivationLinkResponse = {
  * Consumes the link, creates (or resumes) the 60-minute session, and
  * issues the OTP on a fresh open. An unknown / expired / fully-used
  * link is 404 `ACTIVATION_LINK_INVALID` — the caller cannot tell which.
+ *
+ * A malformed link token is rejected by the server-function validator
+ * before the handler runs (a thrown RPC error). That is an invalid
+ * LINK, not a network failure: when the transport preserves the
+ * validator's message it is surfaced here as the generic 404, so the
+ * caller (the `/activate` page's faculty fall-through) treats it as
+ * "not a student link" instead of giving up.
  */
 export async function openActivationLink(
   token: string,
@@ -156,6 +163,13 @@ export async function openActivationLink(
   try {
     result = await openActivationLinkFn({ data: { token } });
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith("INVALID_INPUT")) {
+      throw new ApiError(
+        404,
+        "ACTIVATION_LINK_INVALID",
+        "This activation link is invalid or has expired.",
+      );
+    }
     throw toApiError(err);
   }
   if (!result.ok) {

@@ -17,6 +17,11 @@
  * - Admin approve/reject run through the REAL `decideApplicationImpl`
  *   (via the UI), which the handler-level test file cannot import
  *   (`@/` alias — see `src/lib/e2e/registration-auth.e2e.test.ts`).
+ * - A second decide on an already-decided application (H-08d) is
+ *   refused with ALREADY_DECIDED and enqueues no second rejection
+ *   email: exactly-once through the real implementation, invoked via
+ *   the dev server's module runner (the UI offers no second Reject —
+ *   decision buttons render only for pending/manual_review).
  *
  * WHAT IS SIMULATED / ABSENT (labelled — never live proof):
  * - NO `GEMINI_API_KEY` is set, so Gemini cannot run: every
@@ -38,6 +43,13 @@
  *
  * WHAT IS DELIBERATELY NOT PROVEN HERE (see the handoff):
  * - OTP issue/verify over HTTP (code unobservable by design — see above).
+ * - Post-activation login over HTTP: the OTP code is unobservable by
+ *   design (the log adapter never prints the body; `issueActivationOtp`
+ *   returns only `{ ok: true }`), so the real link -> OTP -> active path
+ *   cannot be completed honestly here. H-07 therefore proves the BLOCKED
+ *   login (approved-but-unactivated must not reach /dashboard); the OTP
+ *   path is handler-proven (E2E-04/05) and the active-student gate is
+ *   the same `getSessionGate` the login page consults.
  * - Admin suspend over HTTP (no suspend control exists in the admin UI;
  *   proven handler-level via `suspendStudentImpl`).
  * - Student own-image endpoint over HTTP (server-function URL; proven
@@ -152,6 +164,16 @@ async function main() {
   const server = await createServer({
     root: ROOT,
     server: { port: PORT, host: "127.0.0.1", strictPort: true },
+    // HARNESS-ONLY boot option (2026-12-06): exclude the native
+    // `@napi-rs/canvas` package from Vite's client dep optimizer. The
+    // optimizer's static scan reaches it via pdfjs-dist's
+    // `NodeCanvasFactory` (a Node-only `require`, never executed in the
+    // browser), and rolldown in Vite 8.4.0 tries to read its `.node`
+    // binary as UTF-8 and crashes the dev server at listen(). Excluding
+    // it changes neither the app under test nor any assertion — the
+    // browser never calls that path, and SSR externalizes native
+    // modules anyway. No vite.config / package.json / app-code change.
+    optimizeDeps: { exclude: ["@napi-rs/canvas"] },
   });
   let browser;
   try {
@@ -297,16 +319,49 @@ async function main() {
       throw new Error(`field ${selector} did not hold its value (hydration race?)`);
     }
 
-    async function login(page, email, password, expectUrl) {
+    // A login attempt by a NON-ACTIVE student (pending / rejected /
+    // approved-but-unactivated): Better Auth denies the sign-in because
+    // the email is not verified (`requireEmailVerification: true`), so
+    // NO session is created and the page stays on /login showing the
+    // one generic denial (SEC-29 — the specific state is never revealed
+    // for a failed sign-in). See `src/pages/login-page.tsx` header +
+    // `onSubmit` (the /not verified/ branch sets NOT_ACTIVE_MESSAGE).
+    // Returns after the denial is visible; the caller asserts the
+    // settled path and the DB session count.
+    async function attemptLoginExpectDenial(page, email, password) {
       await page.goto(`${BASE}/login`);
       await waitForHydrated(page, "#email");
       await fillStable(page, "#email", email);
       await fillStable(page, "#password", password);
       await page.getByRole("button", { name: "Log in" }).click();
+      await page
+        .getByText("Your account is not active yet", { exact: false })
+        .first()
+        .waitFor({ timeout: 60000 });
+    }
+
+    async function adminLogin(page, email, password, expectUrl) {
+      // Admin sign-in goes through the DEDICATED /admin/login page
+      // (Round 2 hardening, 2026-12-02): the shared /login endpoint
+      // refuses admins with 403 ADMIN_SIGN_IN_NOT_ALLOWED before any
+      // session is minted, so an admin login driven through /login can
+      // never navigate. The admin page signs in via the dedicated
+      // POST /api/auth/admin/sign-in endpoint and lands on /admin.
+      await page.goto(`${BASE}/admin/login`);
+      await waitForHydrated(page, "#email");
+      await fillStable(page, "#email", email);
+      await fillStable(page, "#password", password);
+      await page.getByRole("button", { name: "Log in as admin" }).click();
       await page.waitForURL(expectUrl, { timeout: 60000 });
     }
 
     async function registerStudent(page, s) {
+      // Single-step form (current app, unified sign-up 2026-12-05): ALL
+      // fields are on one page — there is no "Continue" button and no
+      // step-2 #phone wait. Fill every field, attach both ID files,
+      // then submit once. Post-submit the app navigates to
+      // /registration-submitted (not the old /verification route,
+      // which no longer exists).
       await page.goto(`${BASE}/register`);
       await waitForHydrated(page, "#fullName");
       await fillStable(page, "#fullName", s.fullName);
@@ -316,26 +371,17 @@ async function main() {
       // listener attached, so the file is never registered.
       await page.locator("#idFront").setInputFiles(frontPath);
       await page.locator("#idBack").setInputFiles(backPath);
-      await page.getByRole("button", { name: "Continue" }).click();
-      try {
-        await page.locator("#phone").waitFor({ timeout: 30000 });
-      } catch {
-        const errors = await page.locator("body").innerText();
-        throw new Error(
-          `step 1 did not advance; visible page text: ${errors.slice(0, 600)}`,
-        );
-      }
       await fillStable(page, "#phone", s.phone);
       await fillStable(page, "#email", s.email);
       await fillStable(page, "#password", s.password);
       await fillStable(page, "#confirmPassword", s.password);
       await page.getByRole("button", { name: "Submit for verification" }).click();
-      await page.waitForURL(/\/verification/, { timeout: 120000 });
+      await page.waitForURL(/\/registration-submitted/, { timeout: 120000 });
       // The URL changes the instant the router transition STARTS, but
       // the old route stays rendered until the new route's code is
       // ready (slow in dev) — so wait for the new route to RENDER, not
       // just for the URL to change, or the next read sees stale DOM.
-      await page.getByText("Verification in progress").waitFor({ timeout: 60000 });
+      await page.getByText("Registration Submitted Successfully").waitFor({ timeout: 60000 });
     }
 
     async function waitForHydratedButton(page, labelPattern) {
@@ -384,32 +430,11 @@ async function main() {
       await page.locator("#review-decision-reason").waitFor({ timeout: 60000 });
     }
 
-    async function signOut(page) {
-      // The real UI path: the "Account menu" button opens the dropdown,
-      // "Sign out" is a menu item (not a button) that calls the app's
-      // own signOut server function. Fall back to a direct Better Auth
-      // sign-out POST (JSON body) and record which path was used.
-      try {
-        await page.getByLabel("Account menu").click({ timeout: 10000 });
-        await page.getByRole("menuitem", { name: "Sign out" }).click({ timeout: 10000 });
-        await page.waitForURL(/\/login/, { timeout: 30000 });
-        return "UI sign out";
-      } catch {
-        const res = await page.context().request.post(`${BASE}/api/auth/sign-out`, {
-          headers: { Origin: BASE, "content-type": "application/json" },
-          data: {},
-        });
-        expect(res.status() === 200, `API sign-out returned ${res.status()}`);
-        await page.goto(`${BASE}/dashboard`);
-        await page.waitForURL(/\/login/, { timeout: 30000 });
-        return "API sign-out (UI menu not reached)";
-      }
-    }
-
-    // After a login navigation, wait for the URL to SETTLE: the login
-    // page first navigates to /dashboard and the route guard then
-    // redirects a non-active student to /verification, so an assertion
-    // taken the instant /dashboard matches can catch the URL mid-flight.
+    // After a navigation, wait for the URL to SETTLE before asserting
+    // it: a router transition can match a URL an instant before the
+    // render (or a guard redirect) lands, so an assertion taken the
+    // instant a URL matches can catch it mid-flight. (There is no
+    // /verification route anymore — a denied login stays on /login.)
     async function assertSettledPath(page, expectedPath) {
       await page.waitForTimeout(2500);
       const actual = new URL(page.url()).pathname;
@@ -424,15 +449,16 @@ async function main() {
     const pageA = await ctxA.newPage();
     pageA.setDefaultTimeout(60000);
     let requestA = null;
-    await step("H-05", "register student A via UI -> /verification, pending_review (Gemini unavailable, fail-closed)", async () => {
+    await step("H-05", "register student A via UI -> /registration-submitted, pending_review (Gemini unavailable, fail-closed)", async () => {
       await registerStudent(pageA, STUDENT_A);
-      const bodyText = (await pageA.locator("body").innerText()).toLowerCase();
-      // The pending state's heading is "Verification in progress" (the
-      // "being reviewed" copy only appears after a delay), so assert on
-      // the real copy — the DB oracle below is the authoritative proof.
+      // The submit lands on /registration-submitted (heading
+      // "Registration Submitted Successfully" — see
+      // src/pages/registration-submitted-page.tsx:39). There is no
+      // /verification route anymore and no pending-state copy here.
+      const bodyText = await pageA.locator("body").innerText();
       expect(
-        bodyText.includes("verification in progress"),
-        `verification page shows no pending state; url=${pageA.url()} body starts: ${(await pageA.locator("body").innerText()).slice(0, 400)}`,
+        bodyText.includes("Registration Submitted Successfully"),
+        `registration-submitted page shows no success heading; url=${pageA.url()} body starts: ${bodyText.slice(0, 400)}`,
       );
       const profiles = await dbq(
         `select status from student_profiles where personal_email = $1`,
@@ -453,25 +479,26 @@ async function main() {
         [requestA],
       );
       expect(docs.length === 2, `expected 2 id_documents, got ${docs.length}`);
-      const otps = await dbq(
-        `select id from otp_codes where identifier = $1 and purpose = 'signup_email'`,
-        [STUDENT_A.email],
-      );
-      expect(otps.length >= 1, "no signup OTP row was issued (best-effort issue)");
-      const tokens = await dbq(
-        `select token_hash from verification_status_tokens where verification_request_id = $1`,
-        [requestA],
-      );
-      expect(tokens.length === 1, "no status token issued at registration");
-      return `request pending_review, 2 id_documents, OTP issued, status token issued`;
+      // NO signup-OTP or status-token assertion here, deliberately:
+      // registration issues neither. `signup_email` has zero references
+      // in src/ (OTP purposes are only 'activation' and
+      // 'reregistration'), and nothing ever INSERTs into
+      // verification_status_tokens (no INSERT in src/ or migrations/ —
+      // only a source pin asserting review.server.ts does NOT use it).
+      // The authoritative proof of the registration is the rows above.
+      return `request pending_review, 2 id_documents, /registration-submitted shown`;
     });
 
     // ── H-06: admin approves A over the real UI ──
     const ctxAdmin = await browser.newContext();
     const pageAdmin = await ctxAdmin.newPage();
     pageAdmin.setDefaultTimeout(60000);
-    await step("H-06", "admin approves A via UI -> profile active, decision email enqueued", async () => {
-      await login(pageAdmin, ADMIN.email, ADMIN.password, /\/dashboard|\/admin/);
+    await step("H-06", "admin approves A via UI -> request approved, profile stays pending_review, activation link minted, no outbox row", async () => {
+      // NOTE: the expected URL must NOT be /\/admin/ — that regex also
+      // matches /admin/login itself, so the wait would return instantly
+      // before the sign-in completes and the next goto would abort the
+      // in-flight login. Match the exact /admin pathname instead.
+      await adminLogin(pageAdmin, ADMIN.email, ADMIN.password, (url) => new URL(url).pathname === "/admin");
       await openApplication(pageAdmin, STUDENT_A.fullName);
       await pageAdmin.getByRole("button", { name: "Approve", exact: true }).click();
       await pageAdmin.getByRole("button", { name: "Confirm Approve" }).click();
@@ -483,11 +510,16 @@ async function main() {
         (await requestStatus(requestA)) === "approved",
         `request status is ${await requestStatus(requestA)}`,
       );
+      // Approval does NOT activate: the decide CTE leaves the profile
+      // untouched on approve (`set status = case when $2 = 'rejected'
+      // then 'rejected' else status end` — review.server.ts:1032-1033),
+      // so the profile stays pending_review until the OTP on /activate
+      // sets it active. The old "profile active" expectation was wrong.
       const profiles = await dbq(
         `select status from student_profiles where personal_email = $1`,
         [STUDENT_A.email],
       );
-      expect(profiles[0].status === "active", `profile status is ${profiles[0].status}`);
+      expect(profiles[0].status === "pending_review", `profile status is ${profiles[0].status} (expected pending_review — approval alone must not activate)`);
       const reviews = await dbq(
         `select decision from admin_reviews where verification_request_id = $1`,
         [requestA],
@@ -495,33 +527,61 @@ async function main() {
       // admin_reviews.decision stores the lowercase status ('approved'),
       // not the input enum ('APPROVED') — see the CHECK in 0002.
       expect(reviews.length === 1 && reviews[0].decision === "approved", "no approved admin_reviews row");
+      // The approval email is sent DIRECTLY after the decision commits
+      // (sendApprovalEmail, review.server.ts:836+) — never via the
+      // outbox (the decide CTE's outbox insert is guarded
+      // `where ... $2 = 'rejected'`, review.server.ts:1009-1013). So an
+      // approval must leave ZERO outbox rows for this request.
       const outbox = await dbq(
         `select id from email_outbox where verification_request_id = $1`,
         [requestA],
       );
-      expect(outbox.length === 1, `expected 1 outbox row, got ${outbox.length}`);
+      expect(outbox.length === 0, `expected 0 outbox rows for an approval, got ${outbox.length}`);
+      // The durable artifact of the approval is the activation LINK:
+      // the decide CTE inserts a live activation_tokens row
+      // (review.server.ts:1024-1028) and the direct send records
+      // activation_email_status='sent' (recordActivationEmailOutcome,
+      // review.server.ts:789-824; the log adapter succeeds in this env).
       const tokens = await dbq(
-        `select consumed_at from verification_status_tokens where verification_request_id = $1`,
+        `select token_hash from activation_tokens where verification_request_id = $1 and consumed_at is null and expires_at > now()`,
         [requestA],
       );
-      expect(tokens[0].consumed_at !== null, "status token was not revoked at decision");
-      return "approved, active, outbox enqueued, token revoked";
+      expect(tokens.length === 1, `expected 1 live activation token, got ${tokens.length}`);
+      const emailStatus = await dbq(
+        `select activation_email_status from verification_requests where id = $1`,
+        [requestA],
+      );
+      expect(emailStatus[0].activation_email_status === "sent", `activation_email_status is ${emailStatus[0].activation_email_status}`);
+      return "approved, profile pending_review, 1 live activation token, activation email sent, 0 outbox rows";
     });
 
-    // ── H-07: student A logs in, reaches /dashboard, signs out, session dies ──
-    await step("H-07", "student A login -> /dashboard allowed; logout -> session invalid", async () => {
-      await login(pageA, STUDENT_A.email, STUDENT_A.password, /\/dashboard/);
-      await assertSettledPath(pageA, "/dashboard");
+    // ── H-07: student A (approved, NOT yet activated) must NOT log in ──
+    await step("H-07", "student A login before activation -> denied, no session, stays on /login", async () => {
+      // Approval alone must NOT grant login (owner brief 2026-11-30):
+      // only the OTP on /activate sets emailVerified. A fresh sign-in
+      // is denied by Better Auth (requireEmailVerification) before any
+      // session is minted, and the login page shows the one generic
+      // denial and stays on /login (login-page.tsx onSubmit).
+      await attemptLoginExpectDenial(pageA, STUDENT_A.email, STUDENT_A.password);
+      await assertSettledPath(pageA, "/login");
       const userRows = await dbq(`select id from "user" where email = $1`, [STUDENT_A.email]);
       const userA = userRows[0].id;
       const sessions = await dbq(`select id from "session" where "userId" = $1`, [userA]);
-      expect(sessions.length === 1, `expected 1 live session, got ${sessions.length}`);
-      const how = await signOut(pageA);
-      const after = await dbq(`select id from "session" where "userId" = $1`, [userA]);
-      expect(after.length === 0, `session row survived logout (${how})`);
-      await pageA.goto(`${BASE}/dashboard`);
-      await pageA.waitForURL(/\/login/, { timeout: 30000 });
-      return `${how}; session row deleted; /dashboard -> /login`;
+      expect(sessions.length === 0, `denied login still minted ${sessions.length} session(s)`);
+      // Approval changed nothing about activation state.
+      const user = await dbq(`select "emailVerified" from "user" where id = $1`, [userA]);
+      expect(user[0].emailVerified === false, "approval set emailVerified without OTP");
+      const profiles = await dbq(
+        `select status from student_profiles where personal_email = $1`,
+        [STUDENT_A.email],
+      );
+      expect(profiles[0].status === "pending_review", `profile status is ${profiles[0].status} (expected pending_review)`);
+      // NOT PROVEN HERE — the post-activation login path: the OTP code
+      // is unobservable by design (the log adapter never prints the
+      // body; issueActivationOtp returns only { ok: true }), so the
+      // real link -> OTP -> active path cannot be completed honestly
+      // in this harness. The OTP path is handler-proven (E2E-04/05).
+      return "login denied before activation; 0 sessions; still pending_review, emailVerified false";
     });
 
     // ── H-08: student B registers, is gated while pending, is rejected, stays gated ──
@@ -541,17 +601,33 @@ async function main() {
       return "B pending_review";
     });
 
-    await step("H-08b", "pending student B signs in but the route gate sends /dashboard -> /verification", async () => {
-      await login(pageB, STUDENT_B.email, STUDENT_B.password, /\/verification/);
-      await assertSettledPath(pageB, "/verification");
-      return "gate refused dashboard, /verification shown";
-    });
-
-    await step("H-08c", "admin rejects B via UI -> sessions revoked, gate still refuses after re-login", async () => {
+    await step("H-08b", "pending student B signs in -> generic denial, no session, stays on /login", async () => {
+      // There is NO /verification route anymore (no
+      // src/routes/verification.tsx, zero "/verification" references in
+      // src/). A pending student's fresh sign-in is denied by Better
+      // Auth (email not verified) before any session is minted, and the
+      // login page shows the generic denial and stays on /login
+      // (login-page.tsx header + onSubmit; the SPECIFIC denial only
+      // ever appears for a stale authenticated session).
+      await attemptLoginExpectDenial(pageB, STUDENT_B.email, STUDENT_B.password);
+      await assertSettledPath(pageB, "/login");
       const userRows = await dbq(`select id from "user" where email = $1`, [STUDENT_B.email]);
       const userB = userRows[0].id;
+      const sessions = await dbq(`select id from "session" where "userId" = $1`, [userB]);
+      expect(sessions.length === 0, `denied login minted ${sessions.length} session(s) for B`);
+      return "gate refused: generic denial, 0 sessions, stays on /login";
+    });
+
+    await step("H-08c", "admin rejects B via UI -> rejected, sessions stay zero, outbox enqueued, login still denied", async () => {
+      const userRows = await dbq(`select id from "user" where email = $1`, [STUDENT_B.email]);
+      const userB = userRows[0].id;
+      // A pending student's session is revoked at login by design —
+      // H-08b's sign-in was DENIED before any session was minted — so
+      // the correct precondition is ZERO live sessions, not >= 1. The
+      // old `liveBefore >= 1` expectation assumed a session survived
+      // the gate; it never does (login-page.tsx:60-70).
       const liveBefore = await dbq(`select id from "session" where "userId" = $1`, [userB]);
-      expect(liveBefore.length >= 1, "B has no live session to revoke");
+      expect(liveBefore.length === 0, `B unexpectedly holds ${liveBefore.length} live session(s) before rejection`);
       await openApplication(pageAdmin, STUDENT_B.fullName);
       await fillStable(pageAdmin, "#review-decision-reason", "E2E HTTP reject probe: synthetic identity does not match.");
       await pageAdmin.getByRole("button", { name: "Reject", exact: true }).click();
@@ -571,10 +647,54 @@ async function main() {
         [requestB],
       );
       expect(outbox.length === 1, `expected 1 outbox row for the rejection, got ${outbox.length}`);
-      // Re-login: auth still mints a session, but the gate refuses it.
-      await login(pageB, STUDENT_B.email, STUDENT_B.password, /\/verification/);
-      await assertSettledPath(pageB, "/verification");
-      return "rejected, sessions revoked, outbox enqueued, gate refuses after re-login";
+      // Re-login after rejection: still denied (email never verified),
+      // generic denial, stays on /login, still no session.
+      await attemptLoginExpectDenial(pageB, STUDENT_B.email, STUDENT_B.password);
+      await assertSettledPath(pageB, "/login");
+      const liveAfterRelogin = await dbq(`select id from "session" where "userId" = $1`, [userB]);
+      expect(liveAfterRelogin.length === 0, `re-login after rejection minted ${liveAfterRelogin.length} session(s)`);
+      return "rejected, sessions stay zero, outbox enqueued, login still denied after re-login";
+    });
+
+    await step("H-08d", "second reject of the same application is refused and enqueues no second rejection email", async () => {
+      // Exactly-once, through the REAL decision implementation: the
+      // first reject (H-08c) already enqueued one outbox row. A second
+      // decide on the same application must be refused BEFORE any
+      // write — `validateDecision` rejects terminal statuses with
+      // ALREADY_DECIDED, and the decide CTE's
+      // `status in ('pending_review','manual_review')` guard is the
+      // concurrent second layer — so no second outbox row, no second
+      // admin_reviews row, and the status stays `rejected`.
+      // The UI offers no second Reject (decision buttons render only
+      // for pending/manual_review), so the impl is invoked directly
+      // through the dev server's own module runner — the same
+      // `getSql()` PGLite singleton the UI handlers use, and the same
+      // seam this harness uses for its `dbq` oracle above.
+      const reviewMod = await server.ssrLoadModule("/src/lib/admin/review.server.ts");
+      let refusal = null;
+      try {
+        await reviewMod.decideApplicationImpl(
+          { id: requestB, decision: "REJECTED", reason: "Second reject attempt — must be refused." },
+          adminId,
+        );
+      } catch (err) {
+        refusal = err instanceof Error ? err.message : String(err);
+      }
+      expect(refusal !== null, "second decide unexpectedly succeeded");
+      expect(refusal.includes("ALREADY_DECIDED"), `second decide refused with the wrong error: ${refusal}`);
+      const reqs = await dbq(`select status from verification_requests where id = $1`, [requestB]);
+      expect(reqs[0].status === "rejected", `request status moved to ${reqs[0].status}`);
+      const outbox = await dbq(
+        `select id from email_outbox where verification_request_id = $1`,
+        [requestB],
+      );
+      expect(outbox.length === 1, `expected still 1 outbox row after the refused second decide, got ${outbox.length}`);
+      const reviews = await dbq(
+        `select id from admin_reviews where verification_request_id = $1`,
+        [requestB],
+      );
+      expect(reviews.length === 1, `expected still 1 admin_reviews row after the refused second decide, got ${reviews.length}`);
+      return "second decide refused ALREADY_DECIDED; outbox + reviews still 1 row each";
     });
 
     // ── Deliberately not proven over HTTP (see header) ──

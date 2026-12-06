@@ -32,10 +32,16 @@ import {
 //   The account becomes `active` (profile `active` + `activated_at` +
 //   `"emailVerified" = true` + request `active`) ONLY when the student
 //   opens the link and enters the correct OTP (`verifyActivationOtp`).
-// - `resendActivationLinkImpl` (section 3b, source pins): approved-only
-//   (`pending_email_verification` -> ACTIVATION_ALREADY_OPEN, `active`
-//   -> ACTIVATION_ALREADY_ACTIVE); revokes the old link + session and
+// - `resendActivationLinkImpl` (section 3b, source pins): accepted for
+//   an approved application, AND for a STRANDED
+//   `pending_email_verification` one (link consumed, session lapsed —
+//   no live activation session exists); refused with
+//   ACTIVATION_ALREADY_OPEN while a live session still exists (the
+//   student should use the link they have), and `active` ->
+//   ACTIVATION_ALREADY_ACTIVE; revokes the old link + session and
 //   mints a fresh 7-day token, then re-sends the activation email.
+//   The admin panel mirrors this rule with the
+//   `hasLiveActivationSession` signal (see `getApplicationImpl`).
 // - The real rate limiter with the wrapper's EXACT keys + presets
 //   (fix 2): `admin-review:ip:<ip>` / `admin-review:user:<user>` at the
 //   60/hr sensitive preset (60 pass, 61st -> 429 RATE_LIMITED, per-user
@@ -426,10 +432,10 @@ describe("decideApplicationImpl — approval mints an activation token, does NOT
   });
 });
 
-// ── (3b) Resend mints a FRESH activation link, only for approved ────────
+// ── (3b) Resend mints a FRESH activation link — approved, or stranded ──
 
-describe("resendActivationLinkImpl — fresh token, approved only", () => {
-  it("only an approved application may be resent", () => {
+describe("resendActivationLinkImpl — fresh token, approved or stranded (no live session)", () => {
+  it("only an approved application — or a stranded pending_email_verification one with no live session — may be resent", () => {
     const block = functionBlock(reviewServerSrc, "resendActivationLinkImpl");
     assert.ok(
       block.includes('if (status !== "approved")'),
@@ -466,6 +472,24 @@ describe("resendActivationLinkImpl — fresh token, approved only", () => {
     assert.ok(
       block.includes('"activation_link.resent"'),
       "resend must audit as activation_link.resent",
+    );
+  });
+
+  it("the detail loader wires the live-SESSION signal the Resend button mirrors", () => {
+    // The panel must gate on the live session, not the live link:
+    // opening a link consumes it, so a student on the OTP page has no
+    // live link but a live session — the link signal alone would show
+    // Resend while the server refuses. The loader therefore computes
+    // `hasLiveActivationSession` (same predicate as the guard) and
+    // exposes it on the detail.
+    const block = functionBlock(reviewServerSrc, "getApplicationImpl");
+    assert.ok(
+      block.includes("const liveSession = await hasLiveActivationSession(id);"),
+      "detail loader must compute the live-session signal",
+    );
+    assert.ok(
+      block.includes("hasLiveActivationSession: liveSession,"),
+      "detail loader must expose the live-session signal on the detail",
     );
   });
 });

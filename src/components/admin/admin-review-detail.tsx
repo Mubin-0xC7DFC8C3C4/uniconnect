@@ -253,6 +253,23 @@ export function AdminReviewDetail({
   if (!application) return null;
   const decidable =
     application.status === "pending_review" || application.status === "manual_review";
+  /**
+   * Whether the server would accept a resend for this application —
+   * the Resend button mirrors `resendActivationLinkImpl` exactly
+   * (display only; the server remains the authority). An `approved`
+   * application may always be resent. A stranded
+   * `pending_email_verification` application — link consumed, session
+   * lapsed — may be resent only when NO live activation session
+   * exists; while a session is live the student still has a working
+   * OTP page and the server refuses (ACTIVATION_ALREADY_OPEN). Note
+   * the signal is the live SESSION, not the live link: opening a link
+   * consumes it, so a student on the OTP page has no live link but a
+   * live session. `active` (already activated) never shows Resend.
+   */
+  const canResendActivationLink =
+    application.status === "approved" ||
+    (application.status === "pending_email_verification" &&
+      !application.hasLiveActivationSession);
 
   async function handleDecide(decision: "APPROVED" | "REJECTED") {
     if (!application) return;
@@ -426,7 +443,10 @@ export function AdminReviewDetail({
           {/* Activation email — shown once the application is approved
               (or further along the activation flow). The activation link
               is emailed on approval; the account activates only after the
-              student opens the link and enters the verification code. */}
+              student opens the link and enters the verification code. A
+              stranded pending_email_verification application (no live
+              session) also offers Resend; one with a live session does
+              not — the student still has a working OTP page. */}
           {(application.status === "approved" ||
             application.status === "pending_email_verification" ||
             application.status === "active") && (
@@ -449,13 +469,15 @@ export function AdminReviewDetail({
                       Last attempt {formatDateLabel(application.activationEmailSentAt)}
                     </p>
                   ) : null}
-                  <Button
-                    variant="secondary"
-                    onClick={handleResendActivationLink}
-                    disabled={resending}
-                  >
-                    {resending ? "Resending…" : "Resend Activation Link"}
-                  </Button>
+                  {canResendActivationLink ? (
+                    <Button
+                      variant="secondary"
+                      onClick={handleResendActivationLink}
+                      disabled={resending}
+                    >
+                      {resending ? "Resending…" : "Resend Activation Link"}
+                    </Button>
+                  ) : null}
                 </div>
               ) : application.activationEmailStatus === "sent" ? (
                 <div className="space-y-2">
@@ -465,7 +487,7 @@ export function AdminReviewDetail({
                       ? ` · ${formatDateLabel(application.activationEmailSentAt)}`
                       : ""}
                   </p>
-                  {application.status === "approved" ? (
+                  {canResendActivationLink ? (
                     <Button
                       variant="secondary"
                       onClick={handleResendActivationLink}
@@ -480,7 +502,7 @@ export function AdminReviewDetail({
                   <p className="type-sm text-muted">
                     No activation email has been sent for this application yet.
                   </p>
-                  {application.status === "approved" ? (
+                  {canResendActivationLink ? (
                     <Button
                       variant="secondary"
                       onClick={handleResendActivationLink}
