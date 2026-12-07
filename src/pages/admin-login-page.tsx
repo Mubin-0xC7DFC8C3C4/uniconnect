@@ -3,6 +3,11 @@ import { ArrowLeft } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { authClient, signOut, storePreviewSessionToken } from "@/lib/auth/client";
 import { getSessionGate } from "@/lib/auth/session.functions";
+import {
+  SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+  SESSION_EXPIRED_MESSAGE,
+  hasSessionExpiredNotice,
+} from "@/lib/auth/session-expired";
 import { isEmail } from "@/lib/format";
 import { useAppStore } from "@/lib/store";
 import { BootScreen } from "@/components/shell/boot-screen";
@@ -82,12 +87,27 @@ export function AdminLoginPage() {
     };
   }, [hydrated, gateChecked, navigate]);
 
+  // Session-expired notice (BUG 2, 2026-12-07): after a logout, or when
+  // an admin route guard redirects an unauthenticated visitor here, the
+  // URL carries `?session=expired` — show the message. A plain visit to
+  // /admin/login shows nothing. Runs as an effect (not a state
+  // initializer) so the server render stays identical and hydration
+  // never mismatches.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (hasSessionExpiredNotice(window.location.search)) {
+      setErrors((prev) =>
+        prev.form ? prev : { ...prev, form: SESSION_EXPIRED_MESSAGE },
+      );
+    }
+  }, []);
+
   if (!hydrated || !gateChecked) return <BootScreen />;
 
   async function onSignOutClick() {
     setSigningOut(true);
     try {
-      await signOut("/admin/login");
+      await signOut(SESSION_EXPIRED_ADMIN_LOGIN_HREF);
       signOutStore();
       setAlreadyStudent(false);
     } catch {

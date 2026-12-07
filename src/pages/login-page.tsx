@@ -2,7 +2,13 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { authClient } from "@/lib/auth/client";
+import { resolvePostLoginDecision } from "@/lib/auth/login-destination";
 import { getSessionGate } from "@/lib/auth/session.functions";
+import {
+  SESSION_EXPIRED_MESSAGE,
+  hasSessionExpiredNotice,
+} from "@/lib/auth/session-expired";
+import { getFacultyGate } from "@/lib/faculty/route-gate.functions";
 import { isEmail } from "@/lib/format";
 import { useAppStore } from "@/lib/store";
 import { BootScreen } from "@/components/shell/boot-screen";
@@ -33,8 +39,10 @@ import { Field, TextInput } from "@/components/ui/field";
  * navigation. Remember-me is passed through to Better Auth (`rememberMe`),
  * which controls real session persistence server-side.
  *
- * After sign-in the destination depends on the account's standing:
- * active -> /dashboard; signed in but no student profile -> /register.
+ * After sign-in the destination depends on the account's standing
+ * (`resolvePostLoginDecision` in `@/lib/auth/login-destination`):
+ * active student -> /dashboard; activated faculty -> /faculty/dashboard;
+ * signed in but no student or faculty profile -> /register.
  * An ADMIN is never admitted here: an admin account signing in on
  * this page (the shared student + faculty entry point — there is no
  * separate faculty login page by design) is signed OUT again and shown
@@ -145,6 +153,20 @@ export function LoginPage() {
   // `signOut()` helper in `@/lib/auth/client`: that helper redirects
   // away, which would lose the denial message; here the session is
   // revoked server-side and the page stays put to show it.
+  // Session-expired notice (BUG 2, 2026-12-07): after a logout, or when
+  // a route guard redirects an unauthenticated visitor here, the URL
+  // carries `?session=expired` — show the message. A plain visit to
+  // /login shows nothing. Runs as an effect (not a state initializer)
+  // so the server render stays identical and hydration never mismatches.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (hasSessionExpiredNotice(window.location.search)) {
+      setErrors((prev) =>
+        prev.form ? prev : { ...prev, form: SESSION_EXPIRED_MESSAGE },
+      );
+    }
+  }, []);
+
   useEffect(() => {
     if (!hydrated || !signedIn) return;
     let cancelled = false;
@@ -156,11 +178,28 @@ export function LoginPage() {
           storeSignOut();
           return;
         }
-        if (gate.devMode || gate.studentStatus === "active") {
+        // The faculty gate is consulted only for a live, non-dev session:
+        // in dev mode the decision is /dashboard regardless (see
+        // resolvePostLoginDecision), and there is no session to resolve
+        // a faculty profile from when signed out.
+        const facultyGate = gate.devMode ? null : await getFacultyGate();
+        if (cancelled) return;
+        const decision = resolvePostLoginDecision({
+          signedIn: gate.signedIn,
+          devMode: gate.devMode,
+          studentStatus: gate.studentStatus,
+          isAdmin: gate.isAdmin,
+          facultyStatus: facultyGate?.facultyStatus ?? null,
+        });
+        if (decision === "faculty-dashboard") {
+          void navigate({ to: "/faculty/dashboard", replace: true });
+          return;
+        }
+        if (decision === "dashboard") {
           void navigate({ to: "/dashboard", replace: true });
           return;
         }
-        if (gate.isAdmin && gate.studentStatus !== "active") {
+        if (decision === "sign-out-admin") {
           // An admin who landed here with a live session (e.g. signed
           // in on this page before the separation, or via a stale
           // session): revoke it and explain where admins sign in.
@@ -175,7 +214,10 @@ export function LoginPage() {
           setErrors({ form: ADMIN_ENTRY_POINT_MESSAGE });
           return;
         }
-        // Stale session, non-active student: revoke it and explain why.
+        // "register" and "sign-out-denial" both revoke here: a signed-in
+        // visitor on /login with no student profile is a stale session
+        // (the post-sign-in flow sends such a visitor to /register
+        // instead — see onSubmit), so revoke it and explain why.
         try {
           await authClient.signOut();
         } catch {
@@ -256,16 +298,25 @@ export function LoginPage() {
         return;
       }
       // Backend confirmed the session. Check the account's standing
-      // server-side before choosing the destination — only an active
-      // student may land on the dashboard (a pending / rejected student
-      // can never reach sign-in success at all, so any non-active gate
-      // here is a stale session).
-      let destination: "/dashboard" | "/register" = "/dashboard";
+      // server-side before choosing the destination — the decision
+      // (including the faculty branch: an activated faculty member has
+      // no student profile, so without it they landed on /register —
+      // BUG 1) lives in `resolvePostLoginDecision`, shared with the
+      // mount effect so the two sites cannot diverge again. A pending /
+      // rejected student can never reach sign-in success at all, so any
+      // non-active gate here is a stale session.
+      let destination: "/dashboard" | "/faculty/dashboard" | "/register" = "/dashboard";
       try {
         const gate = await getSessionGate();
-        if (!gate.signedIn) {
-          destination = "/dashboard";
-        } else if (gate.isAdmin && gate.studentStatus !== "active") {
+        const facultyGate = gate.signedIn && !gate.devMode ? await getFacultyGate() : null;
+        const decision = resolvePostLoginDecision({
+          signedIn: gate.signedIn,
+          devMode: gate.devMode,
+          studentStatus: gate.studentStatus,
+          isAdmin: gate.isAdmin,
+          facultyStatus: facultyGate?.facultyStatus ?? null,
+        });
+        if (decision === "sign-out-admin") {
           // An admin signing in through the student/faculty login page
           // is NOT sent to the admin area: the session just minted is
           // revoked server-side and the visitor is told to use
@@ -275,8 +326,8 @@ export function LoginPage() {
           // way — e.g. before the fix, or a stale session — not the
           // primary protection; see the header note.)
           // Dual-role edge, unchanged: an admin who is ALSO an active
-          // student falls through to the /dashboard branch below,
-          // exactly as `classifyGate` decides (audit G6).
+          // student is admitted to /dashboard, exactly as `classifyGate`
+          // decides (audit G6) — see `resolvePostLoginDecision`.
           try {
             await authClient.signOut();
           } catch {
@@ -285,11 +336,8 @@ export function LoginPage() {
           storeSignOut();
           setErrors({ form: ADMIN_ENTRY_POINT_MESSAGE });
           return;
-        } else if (gate.devMode || gate.studentStatus === "active") {
-          destination = "/dashboard";
-        } else if (gate.studentStatus === null) {
-          destination = "/register";
-        } else {
+        }
+        if (decision === "sign-out-denial") {
           // Stale session, non-active student: sign it out and show the
           // specific denial (authenticated, so the specific status may
           // be shown — see the mount effect).
@@ -302,6 +350,12 @@ export function LoginPage() {
           setErrors({ form: denialMessageForGate(gate) });
           return;
         }
+        destination =
+          decision === "faculty-dashboard"
+            ? "/faculty/dashboard"
+            : decision === "register"
+              ? "/register"
+              : "/dashboard";
       } catch {
         // Gate lookup failed (network): FAIL CLOSED (security review
         // 2026-11-30, M1). The session's standing is unverified, so do

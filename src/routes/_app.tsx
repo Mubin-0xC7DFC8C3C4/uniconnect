@@ -3,6 +3,7 @@ import { AppShell } from "@/components/shell/app-shell";
 import { BootScreen } from "@/components/shell/boot-screen";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import { classifyGate } from "@/lib/auth/session-gate";
+import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { useAppStore } from "@/lib/store";
 
 /**
@@ -36,7 +37,7 @@ export const Route = createFileRoute("/_app")({
       throw redirect({ to: "/login" });
     }
     const decision = classifyGate(gate, "student");
-    if (decision === "login") throw redirect({ to: "/login" });
+    if (decision === "login") throw redirect({ href: SESSION_EXPIRED_LOGIN_HREF });
     if (decision === "register") throw redirect({ to: "/register" });
     if (decision === "admin") throw redirect({ to: "/admin" });
   },

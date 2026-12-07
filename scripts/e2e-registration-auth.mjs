@@ -4,9 +4,10 @@
  *
  * Boots the REAL Vite dev server in-process on 127.0.0.1 (PGLite +
  * real migrations, applied by the server itself), seeds ONE platform
- * admin directly in that database, then drives the REAL UI in a real
- * Chromium (Playwright) through registration → admin approve/reject →
- * login → logout, with raw HTTP checks for the auth mount.
+ * admin (plus the H-11/H-12/H-13 users) directly in that database,
+ * then drives the REAL UI in a real Chromium (Playwright) through
+ * registration → admin approve/reject → login → logout, with raw HTTP
+ * checks for the auth mount.
  *
  * WHAT IS REAL HERE (not stubbed):
  * - The dev server, the TanStack Start server functions
@@ -43,13 +44,31 @@
  *
  * WHAT IS DELIBERATELY NOT PROVEN HERE (see the handoff):
  * - OTP issue/verify over HTTP (code unobservable by design — see above).
- * - Post-activation login over HTTP: the OTP code is unobservable by
- *   design (the log adapter never prints the body; `issueActivationOtp`
- *   returns only `{ ok: true }`), so the real link -> OTP -> active path
- *   cannot be completed honestly here. H-07 therefore proves the BLOCKED
- *   login (approved-but-unactivated must not reach /dashboard); the OTP
- *   path is handler-proven (E2E-04/05) and the active-student gate is
- *   the same `getSessionGate` the login page consults.
+ * - The real link -> OTP -> active path over HTTP: the OTP code is
+ *   unobservable by design (the log adapter never prints the body;
+ *   `issueActivationOtp` returns only `{ ok: true }`), so it cannot be
+ *   completed honestly here. H-07 proves the BLOCKED login
+ *   (approved-but-unactivated must not reach /dashboard); the OTP path
+ *   is handler-proven (E2E-04/05). What H-11 DOES prove is the
+ *   post-activation LOGIN ROUTING: a faculty user seeded in exactly the
+ *   state the OTP leaves behind (emailVerified + APPROVED, no student
+ *   profile) logs in through the real UI and lands on
+ *   /faculty/dashboard. H-13 proves the logout/Back behaviour the same
+ *   way. (The `no-store` header itself does NOT run in dev — Nitro
+ *   `server/middleware/*` only runs in the built output — so H-13
+ *   disables the browser cache for its context via CDP
+ *   (`Network.setCacheDisabled`) to exercise the same condition the
+ *   header guarantees in production (no cache reuse: the Back
+ *   navigation must re-fetch, and the re-fetch hits the server-side
+ *   guard), and the header is verified separately against the built
+ *   server. What H-13 proves in the browser is the guard layer +
+ *   session invalidation + notice + API refusal. The pageshow/bfcache
+ *   layer is NOT exercised here: bfcache never engages under a
+ *   CDP-driven browser (every goBack is a fresh `back_forward`
+ *   load), so the pageshow handler is implemented and typechecked
+ *   but has no in-browser proof in this harness — it is
+ *   defense-in-depth for restores that still happen in a real
+ *   browser, e.g. pages cached before the header shipped.)
  * - Admin suspend over HTTP (no suspend control exists in the admin UI;
  *   proven handler-level via `suspendStudentImpl`).
  * - Student own-image endpoint over HTTP (server-function URL; proven
@@ -103,6 +122,37 @@ const STUDENT_B = {
   phone: "+8801712000002",
   email: "e2e-http-reject@e2e-test.example",
   password: "E2eHttpPass2",
+};
+
+// An ACTIVE student (the state the student OTP leaves behind) and an
+// ACTIVATED faculty member (the state the faculty OTP leaves behind:
+// emailVerified + APPROVED fac profile, NO student profile), plus a
+// PENDING faculty member (emailVerified false — must still be denied).
+// Seeded directly, like the admin above: the OTP code itself is
+// unobservable by design, so the post-activation LOGIN ROUTING is what
+// H-11/H-13 prove — not the OTP step (handler-proven, E2E-04/05).
+const ACTIVE_STUDENT = {
+  fullName: "E2E HTTP Active",
+  studentId: "HTTP-200003",
+  phone: "+8801712000003",
+  email: "e2e-http-active@e2e-test.example",
+  password: "E2eHttpPass3",
+};
+
+const ACTIVATED_FACULTY = {
+  fullName: "E2E HTTP Faculty",
+  department: "CSE",
+  phone: "+8801712000004",
+  email: "e2e-http-faculty@e2e-test.example",
+  password: "E2eHttpPass4",
+};
+
+const PENDING_FACULTY = {
+  fullName: "E2E HTTP Pending Faculty",
+  department: "CSE",
+  phone: "+8801712000005",
+  email: "e2e-http-pending-faculty@e2e-test.example",
+  password: "E2eHttpPass5",
 };
 
 // ── Step runner ────────────────────────────────────────────────────────────
@@ -235,6 +285,62 @@ async function main() {
        values ($1, 'platform_admin', null, null)`,
       [adminId],
     );
+
+    // Seed the H-11/H-12/H-13 users in the exact post-OTP states (see
+    // the fixtures above): active student, activated faculty, pending
+    // faculty. Same direct-insert pattern as the admin seed.
+    const activeStudentId = randomUUID();
+    const activeStudentHash = await hashPassword(ACTIVE_STUDENT.password);
+    await pg.query(
+      `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
+       values ($1, $2, $3, true, $4, $4)`,
+      [activeStudentId, ACTIVE_STUDENT.fullName, ACTIVE_STUDENT.email, now],
+    );
+    await pg.query(
+      `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
+       values ($1, $2, 'credential', $3, $4, $5, $5)`,
+      [randomUUID(), activeStudentId, activeStudentId, activeStudentHash, now],
+    );
+    await pg.query(
+      `insert into student_profiles (user_id, full_name, phone, personal_email, university, department, batch, student_id, address, status, activated_at, created_at, updated_at)
+       values ($1, $2, $3, $4, 'Metropolitan University', 'CSE', '2023', $5, 'Sylhet', 'active', $6, $6, $6)`,
+      [
+        activeStudentId,
+        ACTIVE_STUDENT.fullName,
+        ACTIVE_STUDENT.phone,
+        ACTIVE_STUDENT.email,
+        ACTIVE_STUDENT.studentId,
+        now,
+      ],
+    );
+    await pg.query(
+      `insert into verification_requests (id, user_id, status, decided_at, decided_by)
+       values ($1, $2, 'approved', $3, $4)`,
+      [randomUUID(), activeStudentId, now, adminId],
+    );
+
+    async function seedFaculty(fixture, emailVerified, approvalStatus) {
+      const userId = randomUUID();
+      const hash = await hashPassword(fixture.password);
+      await pg.query(
+        `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
+         values ($1, $2, $3, $4, $5, $5)`,
+        [userId, fixture.fullName, fixture.email, emailVerified, now],
+      );
+      await pg.query(
+        `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
+         values ($1, $2, 'credential', $3, $4, $5, $5)`,
+        [randomUUID(), userId, userId, hash, now],
+      );
+      await pg.query(
+        `insert into fac_faculty_profiles (id, user_id, designation, department, phone, approval_status, created_at, updated_at)
+         values ($1, $2, 'Faculty', $3, $4, $5, $6, $6)`,
+        [randomUUID(), userId, fixture.department, fixture.phone, approvalStatus, now],
+      );
+      return userId;
+    }
+    await seedFaculty(ACTIVATED_FACULTY, true, "APPROVED");
+    await seedFaculty(PENDING_FACULTY, false, "PENDING");
 
     const originHeaders = { Origin: BASE, Referer: `${BASE}/login` };
 
@@ -695,6 +801,145 @@ async function main() {
       );
       expect(reviews.length === 1, `expected still 1 admin_reviews row after the refused second decide, got ${reviews.length}`);
       return "second decide refused ALREADY_DECIDED; outbox + reviews still 1 row each";
+    });
+
+    // ── H-11: BUG 1 — activated faculty logs in via /login -> /faculty/dashboard ──
+    const ctxF = await browser.newContext();
+    const pageF = await ctxF.newPage();
+    pageF.setDefaultTimeout(60000);
+    await step("H-11", "activated faculty logs in via /login -> /faculty/dashboard (BUG 1)", async () => {
+      // The OTP step itself is still not completable here (code
+      // unobservable by design), so the faculty user is seeded in exactly
+      // the state the OTP leaves behind: emailVerified=true, APPROVED
+      // fac profile, NO student profile. The regression under test is
+      // the post-sign-in ROUTING: before the fix the login page saw
+      // studentStatus null and sent every faculty member to /register.
+      await pageF.goto(`${BASE}/login`);
+      await waitForHydrated(pageF, "#email");
+      await fillStable(pageF, "#email", ACTIVATED_FACULTY.email);
+      await fillStable(pageF, "#password", ACTIVATED_FACULTY.password);
+      await pageF.getByRole("button", { name: "Log in" }).click();
+      await pageF.waitForURL(/\/faculty\/dashboard/, { timeout: 60000 });
+      await assertSettledPath(pageF, "/faculty/dashboard");
+      await pageF.getByText("My week").first().waitFor({ timeout: 60000 });
+      const userRows = await dbq(`select id from "user" where email = $1`, [ACTIVATED_FACULTY.email]);
+      const sessions = await dbq(`select id from "session" where "userId" = $1`, [userRows[0].id]);
+      expect(sessions.length === 1, `faculty login minted ${sessions.length} sessions (expected 1)`);
+      return "faculty login -> /faculty/dashboard, 'My week' renders, 1 live session";
+    });
+
+    // ── H-12: BUG 1 no-bypass — pending (unactivated) faculty login is denied ──
+    await step("H-12", "pending (unactivated) faculty login is denied, no session (BUG 1)", async () => {
+      // Same gate as H-07/H-08b for students: Better Auth denies the
+      // sign-in (email not verified) before any session is minted, and
+      // the new faculty branch must not admit an unverified account.
+      const ctxP = await browser.newContext();
+      const pageP = await ctxP.newPage();
+      pageP.setDefaultTimeout(60000);
+      await attemptLoginExpectDenial(pageP, PENDING_FACULTY.email, PENDING_FACULTY.password);
+      await assertSettledPath(pageP, "/login");
+      const userRows = await dbq(`select id from "user" where email = $1`, [PENDING_FACULTY.email]);
+      const sessions = await dbq(`select id from "session" where "userId" = $1`, [userRows[0].id]);
+      expect(sessions.length === 0, `denied faculty login minted ${sessions.length} session(s)`);
+      return "pending faculty denied: generic denial, 0 sessions, stays on /login";
+    });
+
+    // ── H-13: BUG 2 — logout invalidates the session; Back/refresh/direct URL cannot reach protected pages ──
+    const ctxS = await browser.newContext();
+    const pageS = await ctxS.newPage();
+    pageS.setDefaultTimeout(60000);
+    // HARNESS-ONLY cache disable (2026-12-07): the production
+    // `no-store` middleware (`server/middleware/security-headers.ts`)
+    // runs ONLY in the built output, so the Vite dev server serves
+    // cacheable SSR HTML — and a Back navigation reuses the stale
+    // authenticated /results HTML (responseEnd ~3 ms, TanStack Start
+    // trusts the SSR gate decision on hydration, so the client guard
+    // never re-runs). In production the header forbids exactly that
+    // reuse (verified against the built server: /login and /api/health
+    // answer `cache-control: no-store`). Disabling the browser cache
+    // for this context makes the dev Back flow exercise the same
+    // condition production guarantees — the back navigation must
+    // re-fetch, and the re-fetch hits the server-side guard. It changes
+    // no app code and no assertion; the pageshow/bfcache layer itself
+    // cannot be exercised here because bfcache never engages under a
+    // CDP-driven browser (see the header note).
+    {
+      const cdp = await ctxS.newCDPSession(pageS);
+      await cdp.send("Network.enable");
+      await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+    }
+    await step("H-13", "logout invalidates session; Back/refresh/direct URL after logout -> /login with notice (BUG 2)", async () => {
+      // Authenticated navigation still works first (the fix must not
+      // break it): the active student logs in, reaches /dashboard, then
+      // /results.
+      await pageS.goto(`${BASE}/login`);
+      await waitForHydrated(pageS, "#email");
+      await fillStable(pageS, "#email", ACTIVE_STUDENT.email);
+      await fillStable(pageS, "#password", ACTIVE_STUDENT.password);
+      await pageS.getByRole("button", { name: "Log in" }).click();
+      await pageS.waitForURL(/\/dashboard/, { timeout: 60000 });
+      await pageS.getByText("Academic Overview").first().waitFor({ timeout: 60000 });
+      await pageS.goto(`${BASE}/results`);
+      await pageS.getByText("Results & Transcript").first().waitFor({ timeout: 60000 });
+      // Capture the session cookie BEFORE logout: after logout the same
+      // cookie must no longer resolve to a session (API proof).
+      const cookiesBefore = await ctxS.cookies();
+      const sessionCookie =
+        cookiesBefore.find((c) => c.name.includes("session_token")) ??
+        cookiesBefore.find((c) => c.name.toLowerCase().includes("session"));
+      expect(sessionCookie !== undefined, "no session cookie after login");
+      const userRows = await dbq(`select id from "user" where email = $1`, [ACTIVE_STUDENT.email]);
+      const liveBefore = await dbq(`select id from "session" where "userId" = $1`, [userRows[0].id]);
+      expect(liveBefore.length === 1, `expected 1 live session before logout, got ${liveBefore.length}`);
+      // Log out through the real UI (Account menu -> Sign out). The
+      // server must confirm the revocation before the redirect happens.
+      await pageS.getByLabel("Account menu").click();
+      await pageS.getByRole("menuitem", { name: "Sign out" }).click();
+      await pageS.waitForURL(/\/login\?session=expired/, { timeout: 60000 });
+      await pageS
+        .getByText("Your session has expired or you have been logged out. Please log in again.")
+        .waitFor({ timeout: 60000 });
+      const liveAfter = await dbq(`select id from "session" where "userId" = $1`, [userRows[0].id]);
+      expect(liveAfter.length === 0, `logout left ${liveAfter.length} live session(s)`);
+      // The revoked cookie resolves to no session over the real API.
+      const sessionRes = await fetch(`${BASE}/api/auth/get-session`, {
+        headers: { cookie: `${sessionCookie.name}=${sessionCookie.value}` },
+      });
+      const sessionBody = await sessionRes.json();
+      expect(
+        !sessionBody?.session && !sessionBody?.user,
+        `revoked cookie still resolves a session: ${JSON.stringify(sessionBody).slice(0, 200)}`,
+      );
+      // Browser Back: the protected page must NOT come back — neither
+      // from bfcache (pageshow revalidation) nor from a fresh load
+      // (route guard). Either layer lands on /login with the notice.
+      // The browser cache is disabled for this context (see the CDP
+      // setup above), so the Back navigation re-fetches and the
+      // server-side guard redirects it.
+      const backStarted = Date.now();
+      await pageS.goBack();
+      await pageS.waitForURL(/\/login/, { timeout: 60000 });
+      const backMs = Date.now() - backStarted;
+      await assertSettledPath(pageS, "/login");
+      expect(
+        new URL(pageS.url()).search.includes("session=expired"),
+        "Back landing lost the session-expired notice",
+      );
+      await pageS
+        .getByText("Your session has expired or you have been logged out. Please log in again.")
+        .waitFor({ timeout: 60000 });
+      const bodyAfterBack = await pageS.locator("body").innerText();
+      expect(!bodyAfterBack.includes("Academic Overview"), "Back restored the protected dashboard content");
+      // Refresh of a protected URL and direct entry of a protected URL.
+      // (Same slow-dev note as above: wait for the redirect, then
+      // assert the settled path.)
+      await pageS.goto(`${BASE}/dashboard`);
+      await pageS.waitForURL(/\/login/, { timeout: 60000 });
+      await assertSettledPath(pageS, "/login");
+      await pageS.goto(`${BASE}/results`);
+      await pageS.waitForURL(/\/login/, { timeout: 60000 });
+      await assertSettledPath(pageS, "/login");
+      return `logout revokes session (0 live, cookie dead); Back/refresh/direct -> /login with notice, no protected content (Back redirect took ${backMs} ms)`;
     });
 
     // ── Deliberately not proven over HTTP (see header) ──

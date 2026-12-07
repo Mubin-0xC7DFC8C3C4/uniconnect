@@ -2,6 +2,7 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import { classifyGate } from "@/lib/auth/session-gate";
+import { SESSION_EXPIRED_ADMIN_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { AdminHeader, type AdminTab } from "@/components/admin/admin-header";
 import { AdminOverview } from "@/components/admin/admin-overview";
 import { AdminReview } from "@/components/admin/admin-review";
@@ -43,7 +44,7 @@ export const Route = createFileRoute("/admin/")({
       throw redirect({ to: "/admin/login" });
     }
     const decision = classifyGate(gate, "admin");
-    if (decision === "login") throw redirect({ to: "/admin/login" });
+    if (decision === "login") throw redirect({ href: SESSION_EXPIRED_ADMIN_LOGIN_HREF });
     if (decision === "dashboard") throw redirect({ to: "/dashboard" });
   },
   component: AdminControlCenterPage,

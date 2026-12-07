@@ -12,6 +12,7 @@ import {
   Users,
 } from "lucide-react";
 import { signOut } from "@/lib/auth/client";
+import { SESSION_EXPIRED_ADMIN_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { Button } from "@/components/ui/button";
 
 // Admin tabs (2026-11-30, Phase 2 Stage B): Overview and Applications
@@ -103,7 +104,7 @@ export function AdminHeader({ currentTab, onTabChange, pendingReviewCount, activ
             type="button"
             variant="secondary"
             className="h-9 gap-1.5 px-3.5 text-xs font-medium"
-            onClick={() => void signOut("/admin/login")}
+            onClick={() => void signOut(SESSION_EXPIRED_ADMIN_LOGIN_HREF)}
           >
             <LogOut size={14} className="text-muted" />
             <span>Log out</span>

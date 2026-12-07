@@ -90,7 +90,16 @@ describe("admin login page — dedicated /admin/login", () => {
   it("the admin header has a Log out button that revokes the session and returns to /admin/login", () => {
     const header = read("src/components/admin/admin-header.tsx");
     assert.ok(header.includes("Log out"));
-    assert.ok(header.includes('signOut("/admin/login")'));
+    // The sign-out target is the session-expired login href: /admin/login
+    // with the ?session=expired notice flag (BUG 2, 2026-12-07) — the
+    // destination is still /admin/login, never the student /login.
+    assert.ok(header.includes("signOut(SESSION_EXPIRED_ADMIN_LOGIN_HREF)"));
+    assert.ok(header.includes("from \"@/lib/auth/session-expired\""));
+    const expired = read("src/lib/auth/session-expired.ts");
+    assert.ok(
+      expired.includes('SESSION_EXPIRED_ADMIN_LOGIN_HREF = `/admin/login?'),
+      "the admin logout target must be /admin/login (with the notice flag)",
+    );
     assert.ok(header.includes("from \"@/lib/auth/client\""));
   });
 });
@@ -160,11 +169,22 @@ describe("student/faculty login page — an admin signing in here is refused + s
 
   it("an admin landing here with a live session is signed OUT and shown the error — never sent to /admin", () => {
     const page = read("src/pages/login-page.tsx");
-    // The admin branch: gate.isAdmin + not an active student -> revoke
-    // the session and show the entry-point error.
+    // The admin branch lives in `resolvePostLoginDecision` now (shared
+    // with the mount effect so the two sites cannot diverge): an admin
+    // who is not an active student gets "sign-out-admin", and the page
+    // revokes the session and shows the entry-point error for it.
+    const decision = read("src/lib/auth/login-destination.ts");
     assert.ok(
-      page.includes("if (gate.isAdmin && gate.studentStatus !== \"active\")"),
-      "the admin branch must be gated on isAdmin + not an active student",
+      decision.includes('if (input.isAdmin) return "sign-out-admin";'),
+      "the decision must sign out an admin who is not an active student",
+    );
+    assert.ok(
+      page.includes("resolvePostLoginDecision("),
+      "the login page must consult the shared post-login decision",
+    );
+    assert.ok(
+      page.includes('if (decision === "sign-out-admin")'),
+      "the page must branch on the sign-out-admin decision",
     );
     assert.ok(
       page.includes("setErrors({ form: ADMIN_ENTRY_POINT_MESSAGE })"),
@@ -194,7 +214,7 @@ describe("student/faculty login page — an admin signing in here is refused + s
       "a stale non-active session must be shown the gate-specific denial",
     );
     assert.ok(
-      page.includes("Stale session, non-active student: revoke it and explain why."),
+      page.includes('"register" and "sign-out-denial" both revoke here'),
       "the stale-session branch must be documented as a revocation",
     );
   });

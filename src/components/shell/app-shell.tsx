@@ -6,6 +6,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { notices } from "@/data/demo";
 import { formatDateLabel } from "@/lib/format";
 import { signOut as serverSignOut } from "@/lib/auth/client";
+import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
 import { NAV } from "@/components/shell/nav";
@@ -298,7 +299,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                       <DropdownMenu.Item
                         className="block w-full cursor-pointer px-2 py-2 text-left type-sm text-danger r-sm outline-none data-[highlighted]:bg-sunken"
                         onSelect={() => {
-                          void serverSignOut("/login")
+                          void serverSignOut(SESSION_EXPIRED_LOGIN_HREF)
                             .then(() => clearLocalSession())
                             .catch(() => undefined);
                         }}

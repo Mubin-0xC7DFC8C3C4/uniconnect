@@ -3,7 +3,7 @@
  *
  * Auto-registered as global h3 middleware because vite.config.ts sets
  * `serverDir: "./server"` (same mechanism as `grok-pwa.ts`). Runs ONLY in
- * the built Nitro output (Cloudflare Workers) — `vite dev` does not run
+ * the built Nitro output (Render node-server) — `vite dev` does not run
  * `server/middleware/*`, so dev responses carry no headers; that is
  * expected and harmless.
  *
@@ -75,6 +75,29 @@ export default async function securityHeadersMiddleware(
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
       result.headers.set(name, value);
     }
+    // `Cache-Control: no-store` on authenticated/private responses
+    // (BUG 2, 2026-12-07): without it the browser may keep a protected
+    // page in the Back/Forward cache and restore it after logout
+    // without the route guards ever running. A `no-store` document is
+    // not eligible for bfcache, so Back after logout triggers a fresh
+    // load and the guards redirect to login. Static assets never carry
+    // private content and stay cacheable; everything else — HTML
+    // documents and /api/* responses — gets `no-store`.
+    if (shouldSendNoStore(_event.url.pathname)) {
+      result.headers.set("cache-control", "no-store");
+    }
   }
   return result;
+}
+
+/**
+ * Whether the response for this path must not be stored anywhere
+ * (HTTP cache or Back/Forward cache). Pure, so it is unit-tested
+ * (`src/lib/security-headers.test.ts`).
+ */
+export function shouldSendNoStore(pathname: string): boolean {
+  if (pathname.startsWith("/assets/")) return false;
+  if (pathname === "/favicon.svg") return false;
+  if (pathname.startsWith("/__grok/")) return false;
+  return true;
 }
