@@ -110,6 +110,49 @@ export async function reopenClass(deps: Deps, p: Principal | null, courseId: str
   return { sessionId: id, date, status: 'HELD' as const };
 }
 
+/**
+ * Attendance history (Phase 2B): one row per class session for the
+ * caller's own section course, newest first — total / attended / not
+ * attended / percentage. Cancelled sessions keep their preserved
+ * records in the counts but are flagged CANCELLED; whether they count
+ * as held is decided by the matrix (they never do). Ownership is
+ * enforced by `requireOwnedSectionCourse`, exactly as for the other
+ * attendance verbs.
+ */
+export async function getHistory(deps: Deps, p: Principal | null, courseId: string) {
+  const { course } = await requireOwnedSectionCourse(deps, p, courseId);
+  const rows = await deps.db.all<any>(
+    `SELECT s.id, s.session_date, s.status, s.cancel_reason, s.cancelled_at, s.reopened_at,
+            COUNT(r.id) AS total,
+            COALESCE(SUM(CASE WHEN r.status = 'PRESENT' THEN 1 ELSE 0 END), 0) AS attended
+       FROM fac_attendance_sessions s
+       LEFT JOIN fac_attendance_records r ON r.session_id = s.id
+      WHERE s.section_course_id = ?
+      GROUP BY s.id, s.session_date, s.status, s.cancel_reason, s.cancelled_at, s.reopened_at
+      ORDER BY s.session_date DESC`,
+    [courseId],
+  );
+  return {
+    course: { id: course.id, courseCode: course.courseCode, courseTitle: course.courseTitle, batch: course.batchLabel, section: course.sectionLabel },
+    sessions: rows.map((r) => {
+      const total = Number(r.total ?? 0);
+      const attended = Number(r.attended ?? 0);
+      return {
+        sessionId: String(r.id),
+        date: String(r.session_date),
+        status: r.status as 'HELD' | 'CANCELLED',
+        cancelReason: (r.cancel_reason as string | null) ?? null,
+        cancelledAt: (r.cancelled_at as string | null) ?? null,
+        reopenedAt: (r.reopened_at as string | null) ?? null,
+        total,
+        attended,
+        notAttended: total - attended,
+        percentage: fmt(attendancePercentage(attended, total)),
+      };
+    }),
+  };
+}
+
 export async function getMatrix(deps: Deps, p: Principal | null, courseId: string) {
   const { course } = await requireOwnedSectionCourse(deps, p, courseId);
   const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);

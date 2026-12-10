@@ -222,6 +222,18 @@ export function FacultyDashboardPage() {
           >
             Download routine (CSV)
           </button>
+          <Link to="/faculty/routine" className={BTN_GHOST}>
+            Routine
+          </Link>
+          <Link to="/faculty/attendance" className={BTN_GHOST}>
+            Attendance
+          </Link>
+          <Link to="/faculty/results" className={BTN_GHOST}>
+            Result
+          </Link>
+          <Link to="/faculty/settings" className={BTN_GHOST}>
+            Settings
+          </Link>
         </div>
         <div className="grid gap-6 lg:grid-cols-2">
           <section className="rounded-md border border-line bg-surface p-5">

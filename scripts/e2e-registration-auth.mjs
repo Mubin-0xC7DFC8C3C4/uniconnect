@@ -23,6 +23,37 @@
  *   email: exactly-once through the real implementation, invoked via
  *   the dev server's module runner (the UI offers no second Reject —
  *   decision buttons render only for pending/manual_review).
+ * - Phase 2F enrollment (H-26/H-27): a student registers WITH
+ *   Batch/Section over the real UI, the admin approves over the real
+ *   UI, and the approval creates one enrollment per offering of that
+ *   batch+section in the ACTIVE session (H-26 — the H-14 session is
+ *   flipped to `active` first, since it defaults to `upcoming`); a
+ *   student whose batch+section has no offering is flagged
+ *   "enrolment pending" in the review detail and the Students list,
+ *   and the admin resolves it from the review detail once the
+ *   offering exists (H-27). The faculty re-registration OTP gate
+ *   (H-28) is proven through the real server modules with a capture
+ *   email adapter — the same documented limitation as H-10, since
+ *   the log adapter makes codes unobservable over HTTP. The faculty
+ *   re-registration SUBMIT is deliberately NOT proven here: it is
+ *   schema-blocked (`fac_faculty_profiles.user_id` is UNIQUE, so a
+ *   NEW PENDING row on the same user row is impossible without a
+ *   migration), and H-28 pins that blocker instead of working
+ *   around it.
+ * - Phase 2G faculty settings + deletion (H-29–H-32): the activated
+ *   faculty changes theme on /faculty/settings and a reload proves
+ *   Mechanism A persistence (same `uniconnect-demo` store key, never
+ *   the dashboard-local `theme` key); a dedicated faculty member
+ *   requests account deletion over the real UI (wrong password /
+ *   wrong confirmation refused first, then success) and the request
+ *   suspends login pending review; the platform admin approves the
+ *   request over the real /admin/deletion-requests UI and the
+ *   anonymization is verified against the live database (user row
+ *   kept with a `deleted+…@invalid.local` placeholder, ID-image
+ *   bytes + rows removed, sessions/tokens consumed, teaching history
+ *   preserved verbatim); sign-out from Settings is proven the same
+ *   way H-13 proves it for the student (H-13 itself is NOT
+ *   re-run here — it stays green by the full-harness run).
  *
  * WHAT IS SIMULATED / ABSENT (labelled — never live proof):
  * - NO `GEMINI_API_KEY` is set, so Gemini cannot run: every
@@ -81,7 +112,7 @@
  * all secrets are random per run and never printed.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -122,6 +153,50 @@ const STUDENT_B = {
   phone: "+8801712000002",
   email: "e2e-http-reject@e2e-test.example",
   password: "E2eHttpPass2",
+};
+
+// Phase 2F (H-26/H-27): students who register WITH Batch/Section.
+// C picks 60/A (offerings exist in the ACTIVE session after the
+// H-26 flip); D picks 61/A (no offering exists at approval, so the
+// approval must flag enrolment pending, never invent one).
+const STUDENT_C = {
+  fullName: "E2E HTTP Enrolled",
+  studentId: "HTTP-200006",
+  phone: "+8801712000006",
+  email: "e2e-http-enrolled@e2e-test.example",
+  password: "E2eHttpPass6",
+};
+
+const STUDENT_D = {
+  fullName: "E2E HTTP Pending Enrol",
+  studentId: "HTTP-200007",
+  phone: "+8801712000007",
+  email: "e2e-http-pending-enrol@e2e-test.example",
+  password: "E2eHttpPass7",
+};
+
+// Phase 2F (H-28): a REJECTED faculty member (OTP gate only — the
+// submit is schema-blocked, see H-28). Seeded via `seedFaculty`
+// inside the step, like the H-11 users above.
+const REJECTED_FACULTY = {
+  fullName: "E2E HTTP Rejected Faculty",
+  department: "CSE",
+  phone: "+8801712000008",
+  email: "e2e-http-rejected-faculty@e2e-test.example",
+  password: "E2eHttpPass8",
+};
+
+// Phase 2G (H-29–H-32): a faculty member who requests account
+// deletion (theme is proven on the H-11 activated faculty; the
+// request + admin approve + sign-out use this dedicated member, so
+// the anonymization cannot disturb the H-11/H-14 history). Seeded
+// via `seedFaculty` inside H-30, like the H-28 rejected faculty.
+const DELETION_FACULTY = {
+  fullName: "E2E HTTP Deletion Faculty",
+  department: "CSE",
+  phone: "+8801712000009",
+  email: "e2e-http-deletion-faculty@e2e-test.example",
+  password: "E2eHttpPass9",
 };
 
 // An ACTIVE student (the state the student OTP leaves behind) and an
@@ -210,6 +285,7 @@ async function main() {
   const { createServer } = await import("vite");
   const { chromium } = await import("playwright");
   const { hashPassword } = await import("better-auth/crypto");
+  const { default: readXlsxFile } = await import("read-excel-file/node");
 
   const server = await createServer({
     root: ROOT,
@@ -339,7 +415,7 @@ async function main() {
       );
       return userId;
     }
-    await seedFaculty(ACTIVATED_FACULTY, true, "APPROVED");
+    const activatedFacultyUserId = await seedFaculty(ACTIVATED_FACULTY, true, "APPROVED");
     await seedFaculty(PENDING_FACULTY, false, "PENDING");
 
     const originHeaders = { Origin: BASE, Referer: `${BASE}/login` };
@@ -534,6 +610,75 @@ async function main() {
       }
       await row.getByRole("button", { name: "Review", exact: true }).click();
       await page.locator("#review-decision-reason").waitFor({ timeout: 60000 });
+    }
+
+    async function approveApplicationViaUi(page, studentName) {
+      // H-06's approve flow, reused by H-26/H-27: open the pending
+      // application, approve, confirm, wait for the success toast
+      // (the modal closes on success).
+      await openApplication(page, studentName);
+      await page.getByRole("button", { name: "Approve", exact: true }).click();
+      await page.getByRole("button", { name: "Confirm Approve" }).click();
+      await page.getByText("Application approved.").waitFor({ timeout: 60000 });
+    }
+
+    async function openDecidedApplication(page, studentName, statusValue) {
+      // Re-open an ALREADY-DECIDED application from the review queue:
+      // the decision form (`#review-decision-reason`) renders only
+      // for pending/manual_review, so `openApplication`'s wait would
+      // time out here. Filter the queue to the decided status and
+      // wait for the dialog itself (titled with the student name).
+      await page.goto(`${BASE}/admin`);
+      await waitForHydratedButton(page, "Applications");
+      await page.getByRole("button", { name: /Applications/ }).first().click();
+      const statusSelect = page.locator("select", {
+        has: page.locator(`option[value='${statusValue}']`),
+      });
+      await statusSelect.selectOption(statusValue);
+      const row = page.locator("tr", { hasText: studentName }).first();
+      try {
+        await row.waitFor({ timeout: 60000 });
+      } catch {
+        const text = await page.locator("body").innerText();
+        throw new Error(
+          `no ${statusValue} queue row for ${studentName}; page at ${page.url()} shows: ${text.slice(0, 800)}`,
+        );
+      }
+      await row.getByRole("button", { name: "Review", exact: true }).click();
+      await page.getByRole("dialog", { name: studentName }).waitFor({ timeout: 60000 });
+    }
+
+    async function registerStudentWithAcademic(page, s, academic) {
+      // Phase 2F (2A dropdowns): like `registerStudent`, plus the
+      // Department -> Batch -> Section picks (by id value). The
+      // selects render only once the DB-backed options load; batch
+      // stays disabled until a department is chosen, section until a
+      // batch is chosen — each selectOption waits for its own
+      // actionability, so the cascade settles in order.
+      await page.goto(`${BASE}/register`);
+      await waitForHydrated(page, "#fullName");
+      await fillStable(page, "#fullName", s.fullName);
+      await fillStable(page, "#studentId", s.studentId);
+      await page.locator("#idFront").setInputFiles(frontPath);
+      await page.locator("#idBack").setInputFiles(backPath);
+      await fillStable(page, "#phone", s.phone);
+      await fillStable(page, "#email", s.email);
+      await fillStable(page, "#password", s.password);
+      await fillStable(page, "#confirmPassword", s.password);
+      await page.locator("#departmentId").waitFor({ timeout: 60000 });
+      // `<option>` elements inside a closed `<select>` are never
+      // "visible" to Playwright — wait for them to be ATTACHED to the
+      // DOM instead. `selectOption` itself then waits for the option
+      // to exist before selecting it.
+      await page.locator(`#departmentId option[value='${academic.departmentId}']`).waitFor({ state: "attached", timeout: 60000 });
+      await page.locator("#departmentId").selectOption(academic.departmentId);
+      await page.locator(`#batchId option[value='${academic.batchId}']`).waitFor({ state: "attached", timeout: 60000 });
+      await page.locator("#batchId").selectOption(academic.batchId);
+      await page.locator(`#sectionId option[value='${academic.sectionId}']`).waitFor({ state: "attached", timeout: 60000 });
+      await page.locator("#sectionId").selectOption(academic.sectionId);
+      await page.getByRole("button", { name: "Submit for verification" }).click();
+      await page.waitForURL(/\/registration-submitted/, { timeout: 120000 });
+      await page.getByText("Registration Submitted Successfully").waitFor({ timeout: 60000 });
     }
 
     // After a navigation, wait for the URL to SETTLE before asserting
@@ -940,6 +1085,1068 @@ async function main() {
       await pageS.waitForURL(/\/login/, { timeout: 60000 });
       await assertSettledPath(pageS, "/login");
       return `logout revokes session (0 live, cookie dead); Back/refresh/direct -> /login with notice, no protected content (Back redirect took ${backMs} ms)`;
+    });
+
+    // ── H-14/H-15/H-16: Phase 2B attendance (faculty marks via UI ->
+    // history -> student view -> faculty corrects -> student view
+    // updates). Seed the post-assignment state directly (same pattern
+    // as the admin/user seeds above): the academic core, the active
+    // student's enrollment, and the activated faculty member's section
+    // course. The assignment-creation path itself is handler-proven
+    // in src/lib/faculty/faculty.test.ts; what H-14 proves is the UI
+    // flow on top of that state.
+    let h14CourseId = "";
+    let h14Date = "";
+    {
+      const facProfileRows = await dbq(
+        `select id from fac_faculty_profiles where user_id = $1`,
+        [activatedFacultyUserId],
+      );
+      const facProfileId = facProfileRows[0].id;
+      await pg.exec(
+        `insert into departments(id,name,code) values('d-h14','Computer Science and Engineering','CSE');
+         insert into programs(id,department_id,name,code) values('p-h14','d-h14','BSc CSE','BSC-CSE');
+         insert into batches(id,program_id,batch_no,name) values('b-h14','p-h14',60,'60th');
+         insert into sections(id,batch_id,name) values('s-h14a','b-h14','A');
+         insert into academic_sessions(id,name,term,year) values('as-h14','Autumn 2026','Autumn',2026);
+         insert into courses(id,code,title,short_form) values('c-h14','CSE-421','Artificial Intelligence','AI');
+         insert into course_offerings(id,course_id,academic_session_id,batch_id,section_id)
+           values('o-h14','c-h14','as-h14','b-h14','s-h14a');
+         insert into enrollments(id,student_user_id,course_offering_id,batch_id,section_id)
+           values('e-h14','${activeStudentId}','o-h14','b-h14','s-h14a');
+         insert into fac_section_courses(id,faculty_profile_id,course_code,course_title,batch_ref,batch_label,section_ref,section_label,course_offering_id,max_assignment_marks,max_project_marks,max_others_marks,max_attendance_marks,active,created_by,created_at,updated_at)
+           values('sc-h14','${facProfileId}','CSE-421','Artificial Intelligence','b-h14','60','s-h14a','A','o-h14',10,15,5,10,true,'${adminId}','${now}','${now}')`,
+      );
+      h14CourseId = "sc-h14";
+    }
+
+    await step("H-14", "faculty marks attendance via UI -> history shows the session", async () => {
+      // pageF is still signed in as the activated faculty member
+      // from H-11.
+      await pageF.goto(`${BASE}/faculty/attendance`);
+      await waitForHydrated(pageF, "#attendance-batch");
+      await pageF.locator("#attendance-batch").selectOption({ label: "60" });
+      await pageF.locator("#attendance-section").selectOption({ label: "A" });
+      await pageF.locator("#attendance-course").selectOption({ label: "CSE-421 — Artificial Intelligence" });
+      await pageF.getByRole("link", { name: "Mark attendance" }).click();
+      await pageF.waitForURL(/\/faculty\/sections\/sc-h14/, { timeout: 60000 });
+      await pageF.getByText("Save attendance").waitFor({ timeout: 60000 });
+      h14Date = await pageF.locator('input[type="date"]').inputValue();
+      expect(/^\d{4}-\d{2}-\d{2}$/.test(h14Date), `date input held ${JSON.stringify(h14Date)}`);
+      await pageF.getByRole("button", { name: "Mark everyone present" }).click();
+      await pageF.getByRole("button", { name: "Save attendance" }).click();
+      await pageF.getByText("Saved: 1 present, 0 absent").waitFor({ timeout: 60000 });
+      // Back on the index: the same query must now list the session.
+      await pageF.goto(`${BASE}/faculty/attendance`);
+      await waitForHydrated(pageF, "#attendance-batch");
+      await pageF.locator("#attendance-batch").selectOption({ label: "60" });
+      await pageF.locator("#attendance-section").selectOption({ label: "A" });
+      await pageF.locator("#attendance-course").selectOption({ label: "CSE-421 — Artificial Intelligence" });
+      const row = pageF.locator("tr", { hasText: h14Date }).first();
+      await row.waitFor({ timeout: 60000 });
+      const rowText = await row.innerText();
+      expect(rowText.includes("100.00%"), `history row does not show 100.00%: ${rowText}`);
+      const sessions = await dbq(
+        `select count(*) as n from fac_attendance_sessions where section_course_id = $1`,
+        [h14CourseId],
+      );
+      expect(Number(sessions[0].n) === 1, `expected 1 session row, got ${sessions[0].n}`);
+      return `session ${h14Date} saved (1 present); history shows 100.00%`;
+    });
+
+    // ── H-15: the student view shows the same numbers ──
+    const ctxAtt = await browser.newContext();
+    const pageAtt = await ctxAtt.newPage();
+    pageAtt.setDefaultTimeout(60000);
+    await step("H-15", "student attendance view shows the same numbers as the faculty history", async () => {
+      await pageAtt.goto(`${BASE}/login`);
+      await waitForHydrated(pageAtt, "#email");
+      await fillStable(pageAtt, "#email", ACTIVE_STUDENT.email);
+      await fillStable(pageAtt, "#password", ACTIVE_STUDENT.password);
+      await pageAtt.getByRole("button", { name: "Log in" }).click();
+      await pageAtt.waitForURL(/\/dashboard/, { timeout: 60000 });
+      await pageAtt.goto(`${BASE}/attendance`);
+      await pageAtt.getByText("My Attendance").waitFor({ timeout: 60000 });
+      // "By course" renders only after the server data arrives — the
+      // header alone is not proof the fetch finished, and reading the
+      // body during "Loading your attendance…" sees no rows.
+      await pageAtt.getByText("By course").waitFor({ timeout: 60000 });
+      const body = await pageAtt.locator("body").innerText();
+      expect(body.includes("CSE-421"), "student view shows no CSE-421 row");
+      expect(body.includes("100%"), `student view does not show 100%: ${body.slice(0, 600)}`);
+      expect(body.includes("Present"), "student history shows no Present row");
+      const recs = await dbq(
+        `select r.status from fac_attendance_records r
+            join fac_attendance_sessions s on s.id = r.session_id
+          where r.student_ref = $1 and s.section_course_id = $2`,
+        [activeStudentId, h14CourseId],
+      );
+      expect(recs.length === 1 && recs[0].status === "PRESENT", `expected 1 PRESENT record, got ${JSON.stringify(recs)}`);
+      return "student view: CSE-421, 1 conducted, 1 attended, 100%, Present";
+    });
+
+    // ── H-16: faculty corrects one record -> student view updates ──
+    await step("H-16", "faculty corrects a record via UI -> student view updates", async () => {
+      await pageF.goto(`${BASE}/faculty/sections/${h14CourseId}?tab=attendance&date=${h14Date}`);
+      await pageF.getByText("Save attendance").waitFor({ timeout: 60000 });
+      await pageF.getByText("Absent", { exact: true }).click();
+      await pageF.getByRole("button", { name: "Save attendance" }).click();
+      await pageF.getByText("Saved: 0 present, 1 absent").waitFor({ timeout: 60000 });
+      await pageAtt.goto(`${BASE}/attendance`);
+      await pageAtt.getByText("My Attendance").waitFor({ timeout: 60000 });
+      await pageAtt.getByText("By course").waitFor({ timeout: 60000 });
+      const body = await pageAtt.locator("body").innerText();
+      expect(body.includes("0%"), `student view did not update to 0%: ${body.slice(0, 600)}`);
+      expect(body.includes("Absent"), "student history shows no Absent row after the correction");
+      return "correction saved (0 present, 1 absent); student view now 0% with an Absent row";
+    });
+
+    // ── H-17/H-18/H-19: Phase 2C routine (admin publishes a seeded
+    // routine via the UI -> faculty routine shows only their classes
+    // with Prev/Today/Next -> student routine shows only their own
+    // section -> linked faculty + enrolled student are notified).
+    // Seed the post-extraction state directly (same pattern as the
+    // H-14 seed): the host faculty profile for the activated faculty
+    // member, the routine upload + entries (one class per academic
+    // day for section A, plus a section-B decoy that must never leak
+    // to either the section-A student or the section-A faculty
+    // member). The publish itself goes through the REAL Admin UI.
+    const ROUTINE_UPLOAD_ID = "u-h17";
+    {
+      const facProfileRows = await dbq(
+        `select id from fac_faculty_profiles where user_id = $1`,
+        [activatedFacultyUserId],
+      );
+      const facProfileId = facProfileRows[0].id;
+      await pg.exec(
+        `insert into faculty_profiles(id, user_id, designation, short_form, approval_status)
+           values('fp-h17','${activatedFacultyUserId}','Faculty','E2E','APPROVED');
+         update course_offerings set faculty_profile_id = 'fp-h17' where id = 'o-h14';
+         insert into sections(id, batch_id, name) values('s-h14b','b-h14','B');
+         insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id)
+           values('o-h14b','c-h14','as-h14','b-h14','s-h14b');
+         insert into routine_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, status, extraction_summary)
+           values('${ROUTINE_UPLOAD_ID}','${adminId}','h17-routine.pdf','routine-uploads/${ROUTINE_UPLOAD_ID}/h17-routine.pdf','as-h14','extracted','{"total": 6, "matched": 6, "unknownCourse": 0, "unknownFaculty": 0, "missingBatchSection": 0, "ambiguous": 0, "validationErrors": 0, "publishable": true}'::jsonb);
+         insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status)
+           values ('re-h17-sun','${ROUTINE_UPLOAD_ID}','o-h14',0,'09:00','10:30','503','b-h14','s-h14a','fp-h17','AI','E2E','matched'),
+                  ('re-h17-mon','${ROUTINE_UPLOAD_ID}','o-h14',1,'09:00','10:30','503','b-h14','s-h14a','fp-h17','AI','E2E','matched'),
+                  ('re-h17-tue','${ROUTINE_UPLOAD_ID}','o-h14',2,'09:00','10:30','503','b-h14','s-h14a','fp-h17','AI','E2E','matched'),
+                  ('re-h17-wed','${ROUTINE_UPLOAD_ID}','o-h14',3,'09:00','10:30','503','b-h14','s-h14a','fp-h17','AI','E2E','matched'),
+                  ('re-h17-thu','${ROUTINE_UPLOAD_ID}','o-h14',4,'09:00','10:30','503','b-h14','s-h14a','fp-h17','AI','E2E','matched'),
+                  -- Decoy: section B, same course, different room — must
+                  -- never appear for the section-A student or faculty.
+                  ('re-h17-decoy','${ROUTINE_UPLOAD_ID}','o-h14b',1,'09:00','10:30','999','b-h14','s-h14b',NULL,'AI',NULL,'matched')`,
+      );
+    }
+
+    const fmtDay = (d) =>
+      new Intl.DateTimeFormat("en-GB", {
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      }).format(d);
+
+    await step("H-17", "admin publishes routine via UI -> faculty routine shows only their classes with Prev/Today/Next", async () => {
+      await pageAdmin.goto(`${BASE}/admin/routine`);
+      await waitForHydratedButton(pageAdmin, "Preview");
+      await pageAdmin.locator("tr", { hasText: "h17-routine.pdf" }).first().click();
+      await waitForHydratedButton(pageAdmin, "Publish routine");
+      await pageAdmin.getByRole("button", { name: "Publish routine", exact: true }).click();
+      await pageAdmin.getByRole("button", { name: "Published", exact: true }).waitFor({ timeout: 60000 });
+      const versions = await dbq(
+        `select version_no, is_current from routine_versions where routine_upload_id = $1`,
+        [ROUTINE_UPLOAD_ID],
+      );
+      expect(versions.length === 1 && versions[0].version_no === 1 && versions[0].is_current === true, `expected current version 1, got ${JSON.stringify(versions)}`);
+      const upload = await dbq(`select status from routine_uploads where id = $1`, [ROUTINE_UPLOAD_ID]);
+      expect(upload[0].status === "published", `upload status is ${upload[0].status}`);
+
+      // Faculty routine (pageF is still signed in as the activated
+      // faculty member from H-11).
+      const today = new Date();
+      const dow = today.getDay();
+      await pageF.goto(`${BASE}/faculty/routine`);
+      await pageF.getByText("Routine", { exact: true }).first().waitFor({ timeout: 60000 });
+      await pageF.locator("#routine-day-heading").waitFor({ timeout: 60000 });
+      const headingToday = await pageF.locator("#routine-day-heading").innerText();
+      expect(headingToday === fmtDay(today), `day heading is ${JSON.stringify(headingToday)}, expected ${JSON.stringify(fmtDay(today))}`);
+      const bodyF = await pageF.locator("body").innerText();
+      expect(bodyF.includes("Routine version 1"), `faculty routine shows no version 1 line: ${bodyF.slice(0, 400)}`);
+      if (dow <= 4) {
+        expect(bodyF.includes("CSE-421"), "faculty routine shows no CSE-421 class for today");
+        expect(bodyF.includes("Room 503"), "faculty routine shows no Room 503 class for today");
+        expect(!bodyF.includes("Room 999"), "faculty routine leaked the section-B decoy (Room 999)");
+      } else {
+        expect(bodyF.includes("No classes on"), `Friday/Saturday Today view shows no honest empty state: ${bodyF.slice(0, 400)}`);
+      }
+      // Prev / Today / Next move one calendar day (never skipping
+      // Friday/Saturday) and Today returns to the current date.
+      const next = new Date(today);
+      next.setDate(next.getDate() + 1);
+      await pageF.locator("#routine-next-day").click();
+      await pageF.waitForFunction(
+        (expected) => document.querySelector("#routine-day-heading")?.textContent === expected,
+        fmtDay(next),
+        { timeout: 60000 },
+      );
+      const prev = new Date(today);
+      prev.setDate(prev.getDate() - 1);
+      await pageF.locator("#routine-prev-day").click();
+      await pageF.locator("#routine-prev-day").click();
+      await pageF.waitForFunction(
+        (expected) => document.querySelector("#routine-day-heading")?.textContent === expected,
+        fmtDay(prev),
+        { timeout: 60000 },
+      );
+      await pageF.locator("#routine-today").click();
+      await pageF.waitForFunction(
+        (expected) => document.querySelector("#routine-day-heading")?.textContent === expected,
+        fmtDay(today),
+        { timeout: 60000 },
+      );
+      return "routine published as version 1 via UI; faculty sees only their section-A classes, day navigation moves one day at a time";
+    });
+
+    // ── H-18: the student routine shows only the student's own section ──
+    await step("H-18", "student routine shows only their own section's classes", async () => {
+      await pageAtt.goto(`${BASE}/routine`);
+      await pageAtt.getByText("Master Class Routine").waitFor({ timeout: 60000 });
+      const body = await pageAtt.locator("body").innerText();
+      expect(body.includes("CSE-421"), "student routine shows no CSE-421 class");
+      expect(body.includes("Room 503"), "student routine shows no Room 503 class");
+      expect(!body.includes("Room 999"), "student routine leaked the section-B decoy (Room 999)");
+      expect(body.includes("Routine version 1"), "student routine shows no version 1 line");
+      expect(body.includes("Batch 60"), "student routine shows no Batch 60 header");
+      return "student routine: CSE-421, Room 503, version 1; no section-B decoy";
+    });
+
+    // ── H-19: routine-publish notifications reach the linked faculty + the enrolled student ──
+    await step("H-19", "routine publish notifies the linked faculty and the enrolled student (deduped)", async () => {
+      const facNotes = await dbq(
+        `select count(*) as n from notifications where user_id = $1 and type = 'routine_published' and entity_id = $2`,
+        [activatedFacultyUserId, ROUTINE_UPLOAD_ID],
+      );
+      expect(Number(facNotes[0].n) === 1, `expected 1 routine notification for the linked faculty, got ${facNotes[0].n}`);
+      const facMail = await dbq(
+        `select count(*) as n from email_outbox where purpose = 'routine_published' and recipient = $1 and template_data ->> 'entityId' = $2`,
+        [ACTIVATED_FACULTY.email, ROUTINE_UPLOAD_ID],
+      );
+      expect(Number(facMail[0].n) === 1, `expected 1 routine outbox email for the linked faculty, got ${facMail[0].n}`);
+      const stuNotes = await dbq(
+        `select count(*) as n from notifications where user_id = $1 and type = 'routine_published' and entity_id = $2`,
+        [activeStudentId, ROUTINE_UPLOAD_ID],
+      );
+      expect(Number(stuNotes[0].n) === 1, `expected 1 routine notification for the enrolled student, got ${stuNotes[0].n}`);
+      return "1 in-app + 1 outbox row each for linked faculty and enrolled student";
+    });
+
+    // ── H-20/H-21/H-22: Phase 2D results (admin corrects one
+    // unknown via UI -> publishes seeded results -> faculty summary
+    // shows correct totals/distribution -> student sees only own
+    // rows with credit -> CGPA stays blocked). Seed the
+    // post-extraction state directly (same pattern as the H-17
+    // seed): the upload + records (one unknown_student to correct,
+    // one record for a non-enrolled student that must never leak
+    // anywhere). The correction target is a CSE-421 record for the
+    // active student (enrolled in o-h14 since H-14, with no CSE-421
+    // result yet), so the correction matches cleanly at attempt 1.
+    const RESULT_UPLOAD_ID = "u-h20";
+    {
+      const facProfileRows = await dbq(
+        `select id from fac_faculty_profiles where user_id = $1`,
+        [activatedFacultyUserId],
+      );
+      const facProfileId = facProfileRows[0].id;
+      await pg.exec(
+        `insert into "user"(id, name, email, "emailVerified", "createdAt", "updatedAt")
+           values ('u-h20-other','E2E HTTP Other','e2e-http-other@e2e-test.example',true,'${now}','${now}');
+         insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
+           values ('u-h20-other','E2E HTTP Other','+8801712000099','e2e-http-other@e2e-test.example','Metropolitan University','CSE','60','HTTP-200099','active');
+         insert into semesters(id, academic_session_id, name, year_no, term_no) values('sem-h20','as-h14','3rd year 1st term',3,1);
+         insert into courses(id, code, title, short_form, credit) values
+           ('c-h20a','CSE-134','Data Structure Lab','DSP','1.5'),
+           ('c-h20b','CSE-238','Microprocessor and Interfacing Lab','MPL','1.5');
+         insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id, semester_id, faculty_profile_id)
+           values ('o-h20a','c-h20a','as-h14','b-h14','s-h14a','sem-h20','fp-h17'),
+                  ('o-h20b','c-h20b','as-h14','b-h14','s-h14a','sem-h20','fp-h17');
+         insert into enrollments(id, student_user_id, course_offering_id, batch_id, section_id)
+           values ('e-h20a','${activeStudentId}','o-h20a','b-h14','s-h14a'),
+                  ('e-h20b','${activeStudentId}','o-h20b','b-h14','s-h14a');
+         insert into fac_section_courses(id, faculty_profile_id, course_code, course_title, batch_ref, batch_label, section_ref, section_label, course_offering_id, max_assignment_marks, max_project_marks, max_others_marks, max_attendance_marks, active, created_by, created_at, updated_at)
+           values ('sc-h20a','${facProfileId}','CSE-134','Data Structure Lab','b-h14','60','s-h14a','A','o-h20a',10,15,5,10,true,'${adminId}','${now}','${now}'),
+                  ('sc-h20b','${facProfileId}','CSE-238','Microprocessor and Interfacing Lab','b-h14','60','s-h14a','A','o-h20b',10,15,5,10,true,'${adminId}','${now}','${now}');
+         insert into result_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, semester_id, status, extraction_summary)
+           values ('${RESULT_UPLOAD_ID}','${adminId}','h20-results.pdf','result-uploads/${RESULT_UPLOAD_ID}/h20-results.pdf','as-h14','sem-h20','extracted','{}'::jsonb);
+         insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status, is_published)
+           values ('rr-h20-a1','${RESULT_UPLOAD_ID}','${activeStudentId}','${ACTIVE_STUDENT.studentId}','c-h20a','CSE-134','A-','3.5','regular','sem-h20','as-h14',1,'matched',false),
+                  ('rr-h20-a2','${RESULT_UPLOAD_ID}','${activeStudentId}','${ACTIVE_STUDENT.studentId}','c-h20b','CSE-238','B+','3.25','regular','sem-h20','as-h14',1,'matched',false),
+                  ('rr-h20-x1','${RESULT_UPLOAD_ID}',NULL,'299-115-001','c-h14','CSE-421','C','2.25','regular','sem-h20','as-h14',1001,'unknown_student',false),
+                  ('rr-h20-o1','${RESULT_UPLOAD_ID}','u-h20-other','HTTP-200099','c-h20a','CSE-134','A+','4','regular','sem-h20','as-h14',1,'matched',false)`,
+      );
+    }
+
+    await step("H-20", "admin corrects one unknown result via UI -> publishes -> faculty summary shows correct totals/distribution", async () => {
+      await pageAdmin.goto(`${BASE}/admin/results`);
+      await waitForHydratedButton(pageAdmin, "Preview");
+      await pageAdmin.locator("tr", { hasText: "h20-results.pdf" }).first().click();
+      await waitForHydratedButton(pageAdmin, "Publish results");
+      // Correct the unknown record (roll 299-115-001) to the active
+      // student's ID — it must become matched, not stay unknown.
+      const row = pageAdmin.locator("tr", { hasText: "299-115-001" }).first();
+      await row.getByRole("button", { name: "Correct" }).click();
+      await pageAdmin
+        .locator("label", { hasText: "Student ID (Roll Number)" })
+        .locator("input")
+        .fill(ACTIVE_STUDENT.studentId);
+      await pageAdmin.getByRole("button", { name: "Save correction" }).click();
+      await pageAdmin.getByText("Record corrected — now matched").waitFor({ timeout: 60000 });
+      await pageAdmin.getByRole("button", { name: "Publish results", exact: true }).click();
+      await pageAdmin.getByRole("button", { name: "Published", exact: true }).waitFor({ timeout: 60000 });
+      const pubs = await dbq(
+        `select is_current from result_publications where result_upload_id = $1`,
+        [RESULT_UPLOAD_ID],
+      );
+      expect(pubs.length === 1 && pubs[0].is_current === true, `expected current publication, got ${JSON.stringify(pubs)}`);
+      const unpub = await dbq(
+        `select count(*) as n from result_records where result_upload_id = $1 and not is_published`,
+        [RESULT_UPLOAD_ID],
+      );
+      expect(Number(unpub[0].n) === 0, `expected all records published, got ${unpub[0].n} unpublished`);
+      // Notifications: linked faculty + enrolled student, deduped.
+      const facNotes = await dbq(
+        `select count(*) as n from notifications where user_id = $1 and type = 'result_published' and entity_id = $2`,
+        [activatedFacultyUserId, RESULT_UPLOAD_ID],
+      );
+      expect(Number(facNotes[0].n) === 1, `expected 1 result notification for the linked faculty, got ${facNotes[0].n}`);
+      const stuNotes = await dbq(
+        `select count(*) as n from notifications where user_id = $1 and type = 'result_published' and entity_id = $2`,
+        [activeStudentId, RESULT_UPLOAD_ID],
+      );
+      expect(Number(stuNotes[0].n) === 1, `expected 1 result notification for the enrolled student, got ${stuNotes[0].n}`);
+
+      // Faculty summary (pageF is still signed in as the activated
+      // faculty member from H-11).
+      await pageF.goto(`${BASE}/faculty/results`);
+      await pageF.locator("#results-batch").waitFor({ timeout: 60000 });
+      await pageF.locator("#results-batch").selectOption({ label: "60" });
+      await pageF.locator("#results-section").selectOption({ label: "A" });
+      await pageF.getByText("Batch 60 (A)").waitFor({ timeout: 60000 });
+      const flatF = (await pageF.locator("body").innerText()).replace(/\s+/g, " ").toLowerCase();
+      expect(flatF.includes("cse-134"), "faculty summary shows no CSE-134 card");
+      expect(flatF.includes("cse-238"), "faculty summary shows no CSE-238 card");
+      expect((flatF.match(/total students 1/g) || []).length === 2, `expected two "Total students 1" cards, got ${JSON.stringify(flatF.slice(0, 600))}`);
+      expect(!flatF.includes("total students 2"), "faculty summary counted the non-enrolled student's record");
+      expect(flatF.includes("pass/fail unavailable"), "faculty summary shows no pass/fail-blocked notice");
+      return "unknown corrected -> matched; published 4 records; faculty sees CSE-134 + CSE-238, 1 student each, pass/fail blocked";
+    });
+
+    // ── H-21: the student sees only their own published rows, with credit ──
+    await step("H-21", "student results show only the student's own published rows, with per-row credit", async () => {
+      await pageAtt.goto(`${BASE}/results`);
+      await pageAtt.getByText("Results & Transcript").waitFor({ timeout: 60000 });
+      // "Total credits completed" renders only after the server data
+      // arrives — reading the body during "Loading your results…"
+      // sees no rows (how run 3 lost this step).
+      await pageAtt.getByText("Total credits completed").waitFor({ timeout: 60000 });
+      const body = await pageAtt.locator("body").innerText();
+      expect(body.includes("CSE-134"), "student view shows no CSE-134 row");
+      expect(body.includes("CSE-238"), "student view shows no CSE-238 row");
+      expect(body.includes("CSE-421"), "student view shows no corrected CSE-421 row");
+      expect(body.includes("Credit"), "student view shows no Credit column");
+      expect(body.includes("1.50"), "student view shows no per-row credit value");
+      expect(!body.includes("A+"), "another student's A+ leaked into the student's view");
+      expect(!body.includes("E2E HTTP Other"), "the other student's identity leaked into the student's view");
+      return "own rows only (CSE-134 A-, CSE-238 B+, CSE-421 C) with Credit 1.50; no A+, no other student";
+    });
+
+    // ── H-22: CGPA stays blocked until the grading policy is configured ──
+    await step("H-22", "CGPA stays blocked until the grading policy is configured", async () => {
+      const body = await pageAtt.locator("body").innerText();
+      expect(body.includes("not finalised"), "student view shows no CGPA-blocked notice");
+      expect(body.includes("grading policy is not configured"), "student view names no missing policy");
+      await pageAdmin.goto(`${BASE}/admin/results`);
+      await waitForHydratedButton(pageAdmin, "Preview");
+      await pageAdmin.locator("tr", { hasText: "h20-results.pdf" }).first().click();
+      await waitForHydratedButton(pageAdmin, "Finalise CGPA");
+      const disabled = await pageAdmin.getByRole("button", { name: "Finalise CGPA" }).isDisabled();
+      expect(disabled, "Finalise CGPA is enabled while the grading policies are unconfigured");
+      const cgpa = await dbq(
+        `select count(*) as n from cgpa_records where student_user_id = $1`,
+        [activeStudentId],
+      );
+      expect(Number(cgpa[0].n) === 0, `expected 0 cgpa_records, got ${cgpa[0].n}`);
+      return "student CGPA shows the blocked reason; Finalise CGPA disabled; 0 cgpa_records";
+    });
+
+    // ── H-23/H-24/H-25: Phase 2E .xlsx downloads (faculty downloads
+    // the attendance + results workbooks via the real UI; unauthorized
+    // downloads refused over HTTP). The attendance record is the
+    // H-16-corrected one (Absent); the results are the H-20-published
+    // ones (pass/fail blocked — no grading policy configured).
+    await step("H-23", "faculty downloads attendance .xlsx via UI -> workbook matches the corrected record", async () => {
+      await pageF.goto(`${BASE}/faculty/attendance`);
+      await waitForHydrated(pageF, "#attendance-batch");
+      await pageF.locator("#attendance-batch").selectOption({ label: "60" });
+      await pageF.locator("#attendance-section").selectOption({ label: "A" });
+      await pageF.locator("#attendance-course").selectOption({ label: "CSE-421 — Artificial Intelligence" });
+      const [download] = await Promise.all([
+        pageF.waitForEvent("download", { timeout: 60000 }),
+        pageF.getByRole("button", { name: "Download (.xlsx)" }).click(),
+      ]);
+      const suggested = download.suggestedFilename();
+      expect(/^attendance-CSE-421-60-A-\d{4}-\d{2}-\d{2}\.xlsx$/.test(suggested), `unexpected download filename: ${suggested}`);
+      const dlPath = await download.path();
+      expect(dlPath !== null, "download has no path");
+      const sheets = await readXlsxFile(dlPath);
+      expect(sheets.map((s) => s.sheet).join(",") === "Attendance,Summary", `unexpected sheets: ${JSON.stringify(sheets.map((s) => s.sheet))}`);
+      const detail = sheets.find((s) => s.sheet === "Attendance").data;
+      expect(JSON.stringify(detail[0]) === JSON.stringify(["Date", "Student Name", "Student ID", "Present/Absent"]), `unexpected header: ${JSON.stringify(detail[0])}`);
+      expect(detail.length === 2, `expected 1 data row, got ${detail.length - 1}`);
+      expect(JSON.stringify(detail[1]) === JSON.stringify([h14Date, ACTIVE_STUDENT.fullName, ACTIVE_STUDENT.studentId, "Absent"]), `unexpected row: ${JSON.stringify(detail[1])}`);
+      const summary = sheets.find((s) => s.sheet === "Summary").data;
+      expect(JSON.stringify(summary[1]) === JSON.stringify([h14Date, "Held", 1, 0, 1, "0.00%"]), `unexpected summary row: ${JSON.stringify(summary[1])}`);
+      expect(JSON.stringify(summary[2]) === JSON.stringify(["All sessions", null, 1, 0, 1, "0.00%"]), `unexpected totals row: ${JSON.stringify(summary[2])}`);
+      // Same endpoint over HTTP with the faculty session: headers must
+      // be the XLSX MIME type + attachment disposition.
+      const res = await ctxF.request.get(`${BASE}/api/faculty/faculty/sections/${h14CourseId}/attendance.xlsx`);
+      expect(res.status() === 200, `HTTP download status ${res.status()}`);
+      expect(res.headers()["content-type"] === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", `content-type is ${res.headers()["content-type"]}`);
+      const cd = res.headers()["content-disposition"] ?? "";
+      expect(/^attachment; filename="attendance-CSE-421-60-A-\d{4}-\d{2}-\d{2}\.xlsx"$/.test(cd), `content-disposition is ${cd}`);
+      const body = await res.body();
+      expect(body.subarray(0, 2).toString("latin1") === "PK", "download body is not a ZIP (PK magic missing)");
+      return `attendance workbook via UI: ${suggested}; 1 Absent row, summary 0/1, 0.00%`;
+    });
+
+    await step("H-24", "faculty downloads results .xlsx via UI -> one sheet per course, aggregate-only", async () => {
+      await pageF.goto(`${BASE}/faculty/results`);
+      await pageF.locator("#results-batch").waitFor({ timeout: 60000 });
+      await pageF.locator("#results-batch").selectOption({ label: "60" });
+      await pageF.locator("#results-section").selectOption({ label: "A" });
+      await pageF.getByText("Batch 60 (A)").waitFor({ timeout: 60000 });
+      const [download] = await Promise.all([
+        pageF.waitForEvent("download", { timeout: 60000 }),
+        pageF.getByRole("button", { name: "Download (.xlsx)" }).click(),
+      ]);
+      const suggested = download.suggestedFilename();
+      expect(/^results-60-A-\d{4}-\d{2}-\d{2}\.xlsx$/.test(suggested), `unexpected download filename: ${suggested}`);
+      const dlPath = await download.path();
+      expect(dlPath !== null, "download has no path");
+      const sheets = await readXlsxFile(dlPath);
+      // Three sheets: CSE-134 + CSE-238 (1 student each, from H-20)
+      // and CSE-421 — the H-14 course, linked but with no published
+      // record in this semester (its offering has no semester, the
+      // published record is in sem-h20), so its sheet is an honest
+      // all-zero aggregate, not a missing course.
+      expect(sheets.map((s) => s.sheet).join(",") === "CSE-134,CSE-238,CSE-421", `unexpected sheets: ${JSON.stringify(sheets.map((s) => s.sheet))}`);
+      const flat = JSON.stringify(sheets);
+      expect(!flat.includes(ACTIVE_STUDENT.studentId), "student ID leaked into the aggregate workbook");
+      expect(!flat.includes(ACTIVE_STUDENT.fullName), "student name leaked into the aggregate workbook");
+      expect(!flat.includes("E2E HTTP Other"), "the other student's identity leaked into the workbook");
+      const s134 = sheets.find((s) => s.sheet === "CSE-134").data;
+      expect(s134[1][6] === 1 && s134[1][7] === "—" && s134[1][8] === "—", `CSE-134 totals wrong: ${JSON.stringify(s134[1])}`);
+      expect(s134[1][11] === 1, `CSE-134 A- count wrong: ${JSON.stringify(s134[1])}`);
+      const s238 = sheets.find((s) => s.sheet === "CSE-238").data;
+      expect(s238[1][6] === 1 && s238[1][7] === "—", `CSE-238 totals wrong: ${JSON.stringify(s238[1])}`);
+      expect(s238[1][12] === 1, `CSE-238 B+ count wrong: ${JSON.stringify(s238[1])}`);
+      const s421 = sheets.find((s) => s.sheet === "CSE-421").data;
+      expect(s421[1][6] === 0 && s421[1][7] === "—" && s421[1][8] === "—", `CSE-421 totals wrong: ${JSON.stringify(s421[1])}`);
+      expect(s421[1].slice(9).every((v) => v === 0), `CSE-421 distribution is not all zero: ${JSON.stringify(s421[1])}`);
+      return `results workbook via UI: ${suggested}; sheets CSE-134 + CSE-238 (1 student each, pass/fail blocked) + CSE-421 (0 students), no student rows`;
+    });
+
+    await step("H-25", "unauthorized .xlsx downloads are refused (anon 401, student 403, forged id 404)", async () => {
+      const anon = await fetch(`${BASE}/api/faculty/faculty/sections/${h14CourseId}/attendance.xlsx`);
+      expect(anon.status === 401, `anonymous download got ${anon.status}, expected 401`);
+      const asStudent = await ctxAtt.request.get(`${BASE}/api/faculty/faculty/sections/${h14CourseId}/attendance.xlsx`);
+      expect(asStudent.status() === 403, `student attendance download got ${asStudent.status()}, expected 403`);
+      const asStudentResults = await ctxAtt.request.get(`${BASE}/api/faculty/faculty/sections/sc-h20a/results.xlsx`);
+      expect(asStudentResults.status() === 403, `student results download got ${asStudentResults.status()}, expected 403`);
+      const forged = await ctxF.request.get(`${BASE}/api/faculty/faculty/sections/does-not-exist/attendance.xlsx`);
+      expect(forged.status() === 404, `forged attendance download got ${forged.status()}, expected 404`);
+      const forgedResults = await ctxF.request.get(`${BASE}/api/faculty/faculty/sections/does-not-exist/results.xlsx`);
+      expect(forgedResults.status() === 404, `forged results download got ${forgedResults.status()}, expected 404`);
+      return "anon 401, student 403 (both endpoints), forged id 404 (both endpoints)";
+    });
+
+    // ── H-26/H-27/H-28: Phase 2F enrollment end-to-end + faculty
+    // re-registration OTP gate. The H-14 session defaults to
+    // 'upcoming' (migration 0014); the approval enrollment CTE and
+    // the standalone writer both require an ACTIVE session, so flip
+    // it here — it is the Autumn 2026 term these offerings belong
+    // to, and nothing earlier in the run depended on it being
+    // upcoming (H-17/H-20 seed their state directly).
+    await pg.exec(`update academic_sessions set status = 'active' where id = 'as-h14'`);
+
+    const ctxC = await browser.newContext();
+    const pageC = await ctxC.newPage();
+    pageC.setDefaultTimeout(60000);
+    let requestC = null;
+    await step("H-26", "student registers with Batch/Section via UI -> approve -> 3 enrollments -> routine shows via enrollment", async () => {
+      await registerStudentWithAcademic(pageC, STUDENT_C, {
+        departmentId: "d-h14",
+        batchId: "b-h14",
+        sectionId: "s-h14a",
+      });
+      const reqs = await dbq(
+        `select id, academic_selection from verification_requests where user_id = (select id from "user" where email = $1)`,
+        [STUDENT_C.email],
+      );
+      expect(reqs.length === 1, `expected 1 request for student C, got ${reqs.length}`);
+      requestC = reqs[0].id;
+      const sel = reqs[0].academic_selection ?? {};
+      expect(sel.departmentId === "d-h14", `stored department is ${sel.departmentId}`);
+      expect(sel.batchId === "b-h14", `stored batch is ${sel.batchId}`);
+      expect(sel.sectionId === "s-h14a", `stored section is ${sel.sectionId}`);
+      await approveApplicationViaUi(pageAdmin, STUDENT_C.fullName);
+      expect(
+        (await requestStatus(requestC)) === "approved",
+        `request status is ${await requestStatus(requestC)}`,
+      );
+      const enr = await dbq(
+        `select course_offering_id from enrollments where student_user_id = (select id from "user" where email = $1) order by course_offering_id`,
+        [STUDENT_C.email],
+      );
+      expect(enr.length === 3, `expected 3 enrollments, got ${enr.length}`);
+      expect(
+        JSON.stringify(enr.map((r) => r.course_offering_id)) === JSON.stringify(["o-h14", "o-h20a", "o-h20b"]),
+        `enrollments are ${JSON.stringify(enr.map((r) => r.course_offering_id))}, expected o-h14 + o-h20a + o-h20b`,
+      );
+      // Set C to the post-OTP state directly in the DB (same pattern
+      // as the H-11 seeds: the OTP code is unobservable via the
+      // log-only adapter, so activation itself is handler-proven, not
+      // re-proven here — what H-26 proves is the enrollment chain
+      // into the routine view).
+      const userRows = await dbq(`select id from "user" where email = $1`, [STUDENT_C.email]);
+      const studentCId = userRows[0].id;
+      await pg.query(`update "user" set "emailVerified" = true where id = $1`, [studentCId]);
+      await pg.query(
+        `update student_profiles set status = 'active', activated_at = now() where user_id = $1`,
+        [studentCId],
+      );
+      await pageC.goto(`${BASE}/login`);
+      await waitForHydrated(pageC, "#email");
+      await fillStable(pageC, "#email", STUDENT_C.email);
+      await fillStable(pageC, "#password", STUDENT_C.password);
+      await pageC.getByRole("button", { name: "Log in" }).click();
+      await pageC.waitForURL(/\/dashboard/, { timeout: 60000 });
+      await pageC.goto(`${BASE}/routine`);
+      await pageC.getByText("Master Class Routine").waitFor({ timeout: 60000 });
+      const body = await pageC.locator("body").innerText();
+      expect(body.includes("CSE-421"), "student C routine shows no CSE-421 class");
+      expect(body.includes("Room 503"), "student C routine shows no Room 503 class");
+      expect(body.includes("Routine version 1"), "student C routine shows no version 1 line");
+      expect(body.includes("Batch 60"), "student C routine shows no Batch 60 header");
+      expect(!body.includes("Room 999"), "student C routine leaked the section-B decoy (Room 999)");
+      return "selection stored (d-h14/b-h14/s-h14a); approve created 3 enrollments (o-h14, o-h20a, o-h20b); routine: CSE-421, Room 503, version 1";
+    });
+
+    const ctxD = await browser.newContext();
+    const pageD = await ctxD.newPage();
+    pageD.setDefaultTimeout(60000);
+    let requestD = null;
+    await step("H-27", "approval with no offering -> enrolment pending visible (review detail + students list) -> admin resolves once the offering exists", async () => {
+      // Batch 61 + Section A exist in the same programme; NO offering
+      // references them yet, so the approval must create NO enrollment
+      // and flag the student pending — never invent one.
+      await pg.exec(
+        `insert into batches(id,program_id,batch_no,name) values('b-h27','p-h14',61,'61st');
+         insert into sections(id,batch_id,name) values('s-h27a','b-h27','A')`,
+      );
+      await registerStudentWithAcademic(pageD, STUDENT_D, {
+        departmentId: "d-h14",
+        batchId: "b-h27",
+        sectionId: "s-h27a",
+      });
+      const reqs = await dbq(
+        `select id from verification_requests where user_id = (select id from "user" where email = $1)`,
+        [STUDENT_D.email],
+      );
+      expect(reqs.length === 1, `expected 1 request for student D, got ${reqs.length}`);
+      requestD = reqs[0].id;
+      await approveApplicationViaUi(pageAdmin, STUDENT_D.fullName);
+      expect(
+        (await requestStatus(requestD)) === "approved",
+        `request status is ${await requestStatus(requestD)}`,
+      );
+      const studentDId = (
+        await dbq(`select id from "user" where email = $1`, [STUDENT_D.email])
+      )[0].id;
+      const enrBefore = await dbq(
+        `select count(*) as n from enrollments where student_user_id = $1`,
+        [studentDId],
+      );
+      expect(Number(enrBefore[0].n) === 0, `expected 0 enrollments after approval, got ${enrBefore[0].n}`);
+      // Pending is visible in the Students list badge …
+      await pageAdmin.goto(`${BASE}/admin`);
+      await waitForHydratedButton(pageAdmin, "Students");
+      await pageAdmin.getByRole("button", { name: "Students", exact: true }).first().click();
+      const listRow = pageAdmin.locator("tr", { hasText: STUDENT_D.fullName }).first();
+      await listRow.waitFor({ timeout: 60000 });
+      const listRowText = await listRow.innerText();
+      expect(listRowText.includes("Enrolment pending"), `students list shows no pending badge for D: ${listRowText}`);
+      // … and in the review detail (Approved filter). Resolving
+      // BEFORE the offering exists must honestly report that nothing
+      // was created and leave the student pending.
+      await openDecidedApplication(pageAdmin, STUDENT_D.fullName, "approved");
+      await pageAdmin.getByText("Enrolment pending").first().waitFor({ timeout: 60000 });
+      await pageAdmin.getByRole("button", { name: "Resolve enrolment" }).click();
+      await pageAdmin.getByText("Still no offering").waitFor({ timeout: 60000 });
+      const enrStill = await dbq(
+        `select count(*) as n from enrollments where student_user_id = $1`,
+        [studentDId],
+      );
+      expect(Number(enrStill[0].n) === 0, `resolve invented an enrollment with no offering: ${enrStill[0].n}`);
+      // The offering appears; resolving now enrols the student.
+      await pageAdmin.getByRole("button", { name: "Close" }).click();
+      await pg.exec(
+        `insert into course_offerings(id,course_id,academic_session_id,batch_id,section_id)
+         values('o-h27','c-h14','as-h14','b-h27','s-h27a')`,
+      );
+      await openDecidedApplication(pageAdmin, STUDENT_D.fullName, "approved");
+      await pageAdmin.getByRole("button", { name: "Resolve enrolment" }).click();
+      await pageAdmin.getByText("Enrolment resolved").waitFor({ timeout: 60000 });
+      const enrAfter = await dbq(
+        `select course_offering_id from enrollments where student_user_id = $1`,
+        [studentDId],
+      );
+      expect(
+        enrAfter.length === 1 && enrAfter[0].course_offering_id === "o-h27",
+        `expected 1 enrollment (o-h27) after resolve, got ${JSON.stringify(enrAfter)}`,
+      );
+      const audit = await dbq(
+        `select action from audit_logs where action = 'enrollment.resolved' and target_user_id = $1`,
+        [studentDId],
+      );
+      expect(audit.length >= 1, "no enrollment.resolved audit row for D");
+      // … and the flag clears: the Students list no longer badges D.
+      await pageAdmin.goto(`${BASE}/admin`);
+      await waitForHydratedButton(pageAdmin, "Students");
+      await pageAdmin.getByRole("button", { name: "Students", exact: true }).first().click();
+      const listRowAfter = pageAdmin.locator("tr", { hasText: STUDENT_D.fullName }).first();
+      await listRowAfter.waitFor({ timeout: 60000 });
+      const listRowAfterText = await listRowAfter.innerText();
+      expect(!listRowAfterText.includes("Enrolment pending"), `students list still badges D pending after resolve: ${listRowAfterText}`);
+      return "0 enrollments at approval (pending visible in review detail + students list); resolve with no offering invented nothing; resolve after offering created o-h27 + audit row; badge cleared";
+    });
+
+    await step("H-28", "rejected faculty OTP gate via real server modules -> code + single-use token; other states get the generic message, no code", async () => {
+      // The OTP code is unobservable over HTTP by design (log-only
+      // adapter, same limitation as H-10), so the gate is proven
+      // through the real server modules with a capture email adapter
+      // — the same seam the handler-level tests use. The SUBMIT is
+      // deliberately NOT attempted: it is schema-blocked (see the
+      // pin at the end of this step).
+      const rejectedFacultyUserId = await seedFaculty(REJECTED_FACULTY, false, "REJECTED");
+      const facMod = await server.ssrLoadModule("/src/lib/faculty/faculty-reregistration.server.ts");
+      const regMod = await server.ssrLoadModule("/src/lib/registration/register.server.ts");
+      const sent = [];
+      const captureEmail = {
+        send: async (m) => {
+          sent.push(m);
+          return { messageId: "h28-1" };
+        },
+      };
+      const requested = await facMod.requestFacultyReregistrationOtp(REJECTED_FACULTY.email, {
+        email: captureEmail,
+        ip: "10.9.9.11",
+      });
+      expect(
+        requested.message === facMod.FACULTY_REREGISTRATION_GENERIC_MESSAGE,
+        `rejected faculty request returned the wrong message: ${requested.message}`,
+      );
+      expect(sent.length === 1, `expected 1 code email for the rejected faculty, got ${sent.length}`);
+      expect(sent[0].subject === "Your UniConnect re-registration code", `unexpected subject: ${sent[0].subject}`);
+      const code = sent[0].text.match(/(\d{6})/)?.[1];
+      expect(/^\d{6}$/.test(code ?? ""), "the captured email carries no 6-digit code");
+      const otpRows = await dbq(
+        `select count(*) as n from otp_codes where identifier = $1 and purpose = 'reregistration' and consumed_at is null`,
+        [REJECTED_FACULTY.email],
+      );
+      expect(Number(otpRows[0].n) === 1, `expected 1 live OTP row, got ${otpRows[0].n}`);
+      const verified = await facMod.verifyFacultyReregistrationOtp(REJECTED_FACULTY.email, code);
+      expect(verified.ok === true, `verify returned ${JSON.stringify(verified)}`);
+      expect(typeof verified.token === "string" && verified.token.length > 0, "verify issued no token");
+      const stored = await dbq(
+        `select token_hash from reregistration_tokens where user_id = $1 and consumed_at is null and expires_at > now()`,
+        [rejectedFacultyUserId],
+      );
+      expect(stored.length === 1, `expected 1 live token row, got ${stored.length}`);
+      expect(
+        stored[0].token_hash === regMod.hashReregistrationToken(verified.token),
+        "stored token hash does not match the issued token (plaintext stored?)",
+      );
+      const consumed = await dbq(
+        `select count(*) as n from otp_codes where identifier = $1 and purpose = 'reregistration' and consumed_at is not null`,
+        [REJECTED_FACULTY.email],
+      );
+      expect(Number(consumed[0].n) === 1, `expected the OTP code consumed after verify, got ${consumed[0].n}`);
+      // Every other state gets the EXACT generic message with no code
+      // and no email — pending faculty, approved faculty, unknown
+      // email (no oracle).
+      for (const [email, ip] of [
+        [PENDING_FACULTY.email, "10.9.9.12"],
+        [ACTIVATED_FACULTY.email, "10.9.9.13"],
+        ["nobody-faculty@e2e-test.example", "10.9.9.14"],
+      ]) {
+        const quiet = [];
+        const res = await facMod.requestFacultyReregistrationOtp(email, {
+          email: { send: async (m) => { quiet.push(m); return { messageId: "h28-q" }; } },
+          ip,
+        });
+        expect(
+          res.message === facMod.FACULTY_REREGISTRATION_GENERIC_MESSAGE,
+          `${email} got a distinguishing message: ${res.message}`,
+        );
+        expect(quiet.length === 0, `an email was sent for ${email}`);
+        const rows = await dbq(
+          `select count(*) as n from otp_codes where identifier = $1 and purpose = 'reregistration' and consumed_at is null`,
+          [email],
+        );
+        expect(Number(rows[0].n) === 0, `an OTP row was created for ${email}`);
+      }
+      // SCHEMA BLOCKER PIN (not a workaround): a NEW PENDING
+      // fac_faculty_profiles row on the same user row is refused by
+      // the UNIQUE on user_id — the A13 submit cannot run until a
+      // migration replaces it with a partial unique index. The
+      // rejected row itself is untouched.
+      let blocker = null;
+      try {
+        await pg.query(
+          `insert into fac_faculty_profiles (id, user_id, designation, department, phone, approval_status, created_at, updated_at)
+           values ($1, $2, 'Faculty', 'CSE', '+8801712000008', 'PENDING', now(), now())`,
+          [randomUUID(), rejectedFacultyUserId],
+        );
+      } catch (err) {
+        blocker = err instanceof Error ? err.message : String(err);
+      }
+      expect(blocker !== null, "second fac_faculty_profiles row unexpectedly succeeded — the blocker is gone");
+      expect(
+        blocker.includes("fac_faculty_profiles_user_id_key"),
+        `second profile refused by the wrong constraint: ${blocker}`,
+      );
+      const profiles = await dbq(
+        `select approval_status from fac_faculty_profiles where user_id = $1`,
+        [rejectedFacultyUserId],
+      );
+      expect(
+        profiles.length === 1 && profiles[0].approval_status === "REJECTED",
+        `rejected profile changed: ${JSON.stringify(profiles)}`,
+      );
+      return "rejected faculty: code sent + verified -> single-use token (hash only at rest), OTP consumed; pending/approved/unknown: generic message, no code, no email; submit pinned BLOCKED by fac_faculty_profiles_user_id_key";
+    });
+
+    // ── H-29/H-30/H-31/H-32: Phase 2G faculty settings + deletion. ──
+    await step("H-29", "faculty changes theme on Settings -> reload persists (Mechanism A); student dashboard key untouched", async () => {
+      // pageF is still signed in as the H-11 activated faculty. If
+      // the session ever died, sign in again first (that would mint a
+      // second session — H-32 asserts exactly one, so a re-login here
+      // would fail loudly there instead of silently).
+      await pageF.goto(`${BASE}/faculty/settings`);
+      if (new URL(pageF.url()).pathname === "/login") {
+        await waitForHydrated(pageF, "#email");
+        await fillStable(pageF, "#email", ACTIVATED_FACULTY.email);
+        await fillStable(pageF, "#password", ACTIVATED_FACULTY.password);
+        await pageF.getByRole("button", { name: "Log in" }).click();
+        await pageF.waitForURL(/\/faculty\/dashboard/, { timeout: 60000 });
+        await pageF.goto(`${BASE}/faculty/settings`);
+      }
+      await waitForHydrated(pageF, "#settings-theme-dark");
+      await pageF.locator("#settings-theme-dark").click();
+      await pageF.waitForFunction(
+        () => document.documentElement.getAttribute("data-theme") === "dark",
+        { timeout: 60000 },
+      );
+      expect(
+        await pageF.locator("#settings-theme-dark").isChecked(),
+        "Dark radio is not checked after choosing it",
+      );
+      const storedDark = await pageF.evaluate(
+        () => JSON.parse(localStorage.getItem("uniconnect-demo") ?? "{}").state?.theme,
+      );
+      expect(storedDark === "dark", `Mechanism A store holds ${storedDark}, expected dark`);
+      // Mechanism B (the student dashboard's local `theme` key) must
+      // never be written by the Settings flow.
+      const mechanismB = await pageF.evaluate(() => localStorage.getItem("theme"));
+      expect(mechanismB === null, `Mechanism B key was written by Settings: ${mechanismB}`);
+      // Reload: the boot script must re-apply the persisted theme.
+      await pageF.reload();
+      await waitForHydrated(pageF, "#settings-theme-dark");
+      const afterReload = await pageF.evaluate(
+        () => document.documentElement.getAttribute("data-theme"),
+      );
+      expect(afterReload === "dark", `data-theme after reload is ${afterReload}, expected dark`);
+      expect(
+        await pageF.locator("#settings-theme-dark").isChecked(),
+        "Dark radio is not checked after reload",
+      );
+      // Leave the run tidy: back to System (no data-theme attribute).
+      await pageF.locator("#settings-theme-system").click();
+      await pageF.waitForFunction(
+        () => document.documentElement.getAttribute("data-theme") === null,
+        { timeout: 60000 },
+      );
+      const storedSystem = await pageF.evaluate(
+        () => JSON.parse(localStorage.getItem("uniconnect-demo") ?? "{}").state?.theme,
+      );
+      expect(storedSystem === "system", `Mechanism A store holds ${storedSystem}, expected system`);
+      return "Dark applied (data-theme + uniconnect-demo store), survived reload, System restored; dashboard-local 'theme' key never written";
+    });
+
+    // The deletion faculty's teaching history + ID images, seeded for
+    // H-30/H-31 (mirrors the handler-level seed in
+    // src/lib/faculty/services/deletion.test.ts and
+    // src/lib/admin/deletion-requests.test.ts).
+    let deletionFacultyUserId = null;
+    let deletionFacProfileId = null;
+    await step("H-30", "faculty requests deletion via Settings -> refusals first -> success suspends login pending review", async () => {
+      deletionFacultyUserId = await seedFaculty(DELETION_FACULTY, true, "APPROVED");
+      deletionFacProfileId = (
+        await dbq(`select id from fac_faculty_profiles where user_id = $1`, [deletionFacultyUserId])
+      )[0].id;
+      await pg.query(
+        `insert into faculty_profiles(id,user_id,designation,department_id,phone,short_form,approval_status,created_at,updated_at)
+         values($1,$2,'Lecturer','d-h14',$3,'DEL','APPROVED',$4,$4)`,
+        [randomUUID(), deletionFacultyUserId, DELETION_FACULTY.phone, now],
+      );
+      const attRecordId = randomUUID();
+      const marksEntryId = randomUUID();
+      // A DIFFERENT course from H-14's CSE-421: fac_section_courses
+      // carries a UNIQUE on (course_code, batch_ref, section_ref), so
+      // re-using CSE-421/b-h14/s-h14a would collide with sc-h14.
+      await pg.exec(
+        `insert into fac_section_courses(id,faculty_profile_id,course_code,course_title,batch_ref,batch_label,section_ref,section_label,max_assignment_marks,max_project_marks,max_others_marks,max_attendance_marks,active,created_by,created_at,updated_at)
+         values('sc-h30','${deletionFacProfileId}','CSE-422','Data Structures','b-h14','60','s-h14a','A',10,15,5,10,true,'${deletionFacultyUserId}',now(),now());
+         insert into fac_attendance_sessions(id,section_course_id,session_date,status,created_by,created_at,updated_at)
+         values('asess-h30','sc-h30','2026-12-06','HELD','${deletionFacultyUserId}',now(),now());
+         insert into fac_attendance_records(id,session_id,student_ref,status)
+         values('${attRecordId}','asess-h30','${activeStudentId}','PRESENT');
+         insert into fac_marks_sheets(id,section_course_id,status,created_at,updated_at)
+         values('ms-h30','sc-h30','DRAFT',now(),now());
+         insert into fac_marks_sheet_entries(id,marks_sheet_id,student_ref,student_number,student_name,assignment_marks,total_marks,updated_at)
+         values('${marksEntryId}','ms-h30','${activeStudentId}','HTTP-200003','E2E HTTP Active',8,8,now())`,
+      );
+      // Real ID-image bytes under the local storage root + the rows
+      // that point at them, so the approve step deletes real bytes.
+      const frontKey = `id-documents/${deletionFacultyUserId}/vr-h30/front`;
+      const backKey = `id-documents/${deletionFacultyUserId}/vr-h30/back`;
+      await pg.exec(
+        `insert into verification_requests(id,user_id,status,submitted_at) values('vr-h30','${deletionFacultyUserId}','approved',now());
+         insert into id_documents(id,user_id,verification_request_id,side,storage_key,content_type,byte_size,sha256_hex,uploaded_at)
+         values('${randomUUID()}','${deletionFacultyUserId}','vr-h30','front','${frontKey}','image/png',44,'${"a".repeat(64)}',now()),
+               ('${randomUUID()}','${deletionFacultyUserId}','vr-h30','back','${backKey}','image/jpeg',40,'${"b".repeat(64)}',now())`,
+      );
+      await mkdir(join(storageRoot, "id-documents", deletionFacultyUserId, "vr-h30"), { recursive: true });
+      await writeFile(join(storageRoot, frontKey), FRONT_PNG);
+      await writeFile(join(storageRoot, backKey), BACK_JPEG);
+
+      const ctxDel = await browser.newContext();
+      const pageDel = await ctxDel.newPage();
+      pageDel.setDefaultTimeout(60000);
+      await pageDel.goto(`${BASE}/login`);
+      await waitForHydrated(pageDel, "#email");
+      await fillStable(pageDel, "#email", DELETION_FACULTY.email);
+      await fillStable(pageDel, "#password", DELETION_FACULTY.password);
+      await pageDel.getByRole("button", { name: "Log in" }).click();
+      await pageDel.waitForURL(/\/faculty\/dashboard/, { timeout: 60000 });
+      await pageDel.goto(`${BASE}/faculty/settings`);
+      await waitForHydrated(pageDel, "#deletion-password");
+      const requestCount = async () =>
+        Number(
+          (
+            await dbq(`select count(*) as n from faculty_deletion_requests where user_id = $1`, [
+              deletionFacultyUserId,
+            ])
+          )[0].n,
+        );
+      // Wrong password first: refused, nothing written.
+      await fillStable(pageDel, "#deletion-password", "wrong password");
+      await fillStable(pageDel, "#deletion-confirmation", "DELETE MY ACCOUNT");
+      await pageDel.getByRole("button", { name: "Request account deletion" }).click();
+      await pageDel.locator('[role="alert"]').first().waitFor({ timeout: 60000 });
+      expect((await requestCount()) === 0, "a refused (wrong password) request wrote a row");
+      // Wrong confirmation (case): refused, nothing written.
+      await fillStable(pageDel, "#deletion-password", DELETION_FACULTY.password);
+      await fillStable(pageDel, "#deletion-confirmation", "delete my account");
+      await pageDel.getByRole("button", { name: "Request account deletion" }).click();
+      await pageDel.locator('[role="alert"]').first().waitFor({ timeout: 60000 });
+      expect((await requestCount()) === 0, "a refused (wrong confirmation) request wrote a row");
+      // Success: password + exact confirmation + reason.
+      await fillStable(pageDel, "#deletion-password", DELETION_FACULTY.password);
+      await fillStable(pageDel, "#deletion-confirmation", "DELETE MY ACCOUNT");
+      await fillStable(pageDel, "#deletion-reason", "Leaving the university");
+      await pageDel.getByRole("button", { name: "Request account deletion" }).click();
+      await pageDel.getByText("Deletion request pending review").waitFor({ timeout: 60000 });
+      const req = await dbq(
+        `select status, reason from faculty_deletion_requests where user_id = $1`,
+        [deletionFacultyUserId],
+      );
+      expect(req.length === 1 && req[0].status === "pending", `request row is ${JSON.stringify(req)}`);
+      expect(req[0].reason === "Leaving the university", `request reason is ${req[0].reason}`);
+      const fac = await dbq(
+        `select approval_status from fac_faculty_profiles where id = $1`,
+        [deletionFacProfileId],
+      );
+      expect(fac[0].approval_status === "SUSPENDED", `fac profile is ${fac[0].approval_status}, expected SUSPENDED`);
+      const host = await dbq(
+        `select approval_status from faculty_profiles where user_id = $1`,
+        [deletionFacultyUserId],
+      );
+      expect(host[0].approval_status === "SUSPENDED", `host profile is ${host[0].approval_status}, expected SUSPENDED`);
+      const course = await dbq(`select active from fac_section_courses where id = 'sc-h30'`);
+      expect(course[0].active === false, "section course stayed active after the request");
+      const sessions = await dbq(`select id from "session" where "userId" = $1`, [deletionFacultyUserId]);
+      expect(sessions.length === 0, `request left ${sessions.length} live session(s)`);
+      const user = await dbq(`select "emailVerified" from "user" where id = $1`, [deletionFacultyUserId]);
+      expect(user[0].emailVerified === false, "emailVerified stayed true after the request");
+      // Login is blocked while the request is pending (the existing
+      // email-verification gate — no login code touched).
+      const ctxDel2 = await browser.newContext();
+      const pageDel2 = await ctxDel2.newPage();
+      pageDel2.setDefaultTimeout(60000);
+      await attemptLoginExpectDenial(pageDel2, DELETION_FACULTY.email, DELETION_FACULTY.password);
+      await assertSettledPath(pageDel2, "/login");
+      const sessionsAfter = await dbq(`select id from "session" where "userId" = $1`, [deletionFacultyUserId]);
+      expect(sessionsAfter.length === 0, `denied login minted ${sessionsAfter.length} session(s)`);
+      return "wrong password + wrong confirmation refused (0 rows); success -> PENDING, fac+host SUSPENDED, course inactive, 0 sessions, emailVerified false; fresh login denied, 0 sessions";
+    });
+
+    await step("H-31", "admin approves the deletion request -> anonymized, ID images removed, teaching history preserved verbatim", async () => {
+      // Snapshot the history BEFORE the decision; the approve must
+      // leave every row byte-identical.
+      const before = {
+        attendance: await dbq(`select student_ref, status from fac_attendance_records where session_id = 'asess-h30' order by student_ref`),
+        marks: await dbq(`select student_ref, student_number, student_name, assignment_marks, total_marks from fac_marks_sheet_entries where marks_sheet_id = 'ms-h30' order by student_ref`),
+        courses: await dbq(`select course_code, course_title, batch_ref, section_ref from fac_section_courses where id = 'sc-h30'`),
+        sessions: await dbq(`select session_date, status from fac_attendance_sessions where id = 'asess-h30'`),
+      };
+      const frontKey = `id-documents/${deletionFacultyUserId}/vr-h30/front`;
+      const backKey = `id-documents/${deletionFacultyUserId}/vr-h30/back`;
+      const fileExists = async (key) => {
+        try {
+          await access(join(storageRoot, key));
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      expect(await fileExists(frontKey), "front ID-image file missing before approve");
+      expect(await fileExists(backKey), "back ID-image file missing before approve");
+
+      await pageAdmin.goto(`${BASE}/admin/deletion-requests`);
+      await pageAdmin.getByRole("heading", { name: "Deletion requests" }).waitFor({ timeout: 60000 });
+      const row = pageAdmin.locator("tr", { hasText: "E2E HTTP Deletion Faculty" }).first();
+      await row.waitFor({ timeout: 60000 });
+      await row.getByRole("button", { name: "Approve", exact: true }).click();
+      await pageAdmin.getByRole("heading", { name: "Approve — anonymize this account" }).waitFor({ timeout: 60000 });
+      await pageAdmin.getByRole("button", { name: "Confirm approve" }).click();
+      // Poll the DB until the decision lands (the list reloads after
+      // the decide call resolves).
+      let decided = null;
+      for (let i = 0; i < 30; i += 1) {
+        const rows = await dbq(
+          `select status, reviewed_by from faculty_deletion_requests where user_id = $1`,
+          [deletionFacultyUserId],
+        );
+        if (rows[0]?.status === "approved") {
+          decided = rows[0];
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      expect(decided !== null, "the request was never decided to approved");
+      expect(decided.reviewed_by === adminId, `reviewed_by is ${decided.reviewed_by}, expected the platform admin`);
+
+      const user = await dbq(`select name, email, "emailVerified", image from "user" where id = $1`, [deletionFacultyUserId]);
+      expect(user.length === 1, "the user row was deleted by the approve");
+      expect(user[0].name === "Deleted User", `anonymized name is ${user[0].name}`);
+      expect(
+        /^deleted\+[0-9a-f-]{36}@invalid\.local$/.test(user[0].email),
+        `anonymized email is ${user[0].email}`,
+      );
+      expect(user[0].emailVerified === false, "emailVerified is true after anonymization");
+      expect(user[0].image === null, "image was not cleared");
+      const fac = await dbq(
+        `select phone, approval_status from fac_faculty_profiles where id = $1`,
+        [deletionFacProfileId],
+      );
+      expect(fac[0].phone === null, "fac phone was not cleared");
+      expect(fac[0].approval_status === "SUSPENDED", `fac profile is ${fac[0].approval_status} after approve`);
+      const docs = await dbq(`select count(*) as n from id_documents where user_id = $1`, [deletionFacultyUserId]);
+      expect(Number(docs[0].n) === 0, `approve left ${docs[0].n} id_documents row(s)`);
+      expect(!(await fileExists(frontKey)), "front ID-image bytes were not deleted");
+      expect(!(await fileExists(backKey)), "back ID-image bytes were not deleted");
+      const sessions = await dbq(`select id from "session" where "userId" = $1`, [deletionFacultyUserId]);
+      expect(sessions.length === 0, `approve left ${sessions.length} session(s)`);
+      const otp = await dbq(`select count(*) as n from otp_codes where user_id = $1`, [deletionFacultyUserId]);
+      expect(Number(otp[0].n) === 0, `approve left ${otp[0].n} otp_codes row(s)`);
+      const audit = await dbq(
+        `select action from audit_logs where action = 'faculty.deletion_request.approved' and target_id = (select id from faculty_deletion_requests where user_id = $1)`,
+        [deletionFacultyUserId],
+      );
+      expect(audit.length === 1, `expected 1 approve audit row, got ${audit.length}`);
+      // Preserved VERBATIM: identical rows, identical content.
+      const after = {
+        attendance: await dbq(`select student_ref, status from fac_attendance_records where session_id = 'asess-h30' order by student_ref`),
+        marks: await dbq(`select student_ref, student_number, student_name, assignment_marks, total_marks from fac_marks_sheet_entries where marks_sheet_id = 'ms-h30' order by student_ref`),
+        courses: await dbq(`select course_code, course_title, batch_ref, section_ref from fac_section_courses where id = 'sc-h30'`),
+        sessions: await dbq(`select session_date, status from fac_attendance_sessions where id = 'asess-h30'`),
+      };
+      for (const key of ["attendance", "marks", "courses", "sessions"]) {
+        expect(
+          JSON.stringify(after[key]) === JSON.stringify(before[key]),
+          `${key} changed by anonymization: ${JSON.stringify(before[key])} -> ${JSON.stringify(after[key])}`,
+        );
+      }
+      // The old credentials no longer sign in at all (the email no
+      // longer exists under any routable address).
+      const signInRes = await fetch(`${BASE}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: { ...originHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ email: DELETION_FACULTY.email, password: DELETION_FACULTY.password }),
+      });
+      expect(signInRes.status === 401, `old credentials sign-in got HTTP ${signInRes.status}, expected 401`);
+      return `approved by the platform admin; user kept as "Deleted User" <${user[0].email}>; ID images (2 rows + bytes) removed; sessions/OTP 0; attendance/marks/course/session rows identical`;
+    });
+
+    await step("H-32", "sign out from Settings -> Back -> /login with notice (H-13 regression, faculty)", async () => {
+      // Same cache-disable as H-13: the dev server serves cacheable
+      // SSR HTML, so the Back navigation must re-fetch and hit the
+      // server-side guard — the condition the production `no-store`
+      // header guarantees.
+      {
+        const cdp = await ctxF.newCDPSession(pageF);
+        await cdp.send("Network.enable");
+        await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+      }
+      const liveBefore = await dbq(`select id from "session" where "userId" = $1`, [activatedFacultyUserId]);
+      expect(liveBefore.length === 1, `expected exactly 1 live faculty session before sign-out, got ${liveBefore.length}`);
+      await pageF.goto(`${BASE}/faculty/settings`);
+      await waitForHydrated(pageF, "#settings-theme-dark");
+      await pageF.locator('section[aria-label="Sign out"]').getByRole("button", { name: "Sign out" }).click();
+      await pageF.waitForURL(/\/login\?session=expired/, { timeout: 60000 });
+      await pageF
+        .getByText("Your session has expired or you have been logged out. Please log in again.")
+        .waitFor({ timeout: 60000 });
+      const liveAfter = await dbq(`select id from "session" where "userId" = $1`, [activatedFacultyUserId]);
+      expect(liveAfter.length === 0, `sign-out left ${liveAfter.length} live session(s)`);
+      await pageF.goBack();
+      await pageF.waitForURL(/\/login/, { timeout: 60000 });
+      await assertSettledPath(pageF, "/login");
+      expect(
+        new URL(pageF.url()).search.includes("session=expired"),
+        "Back landing lost the session-expired notice",
+      );
+      await pageF
+        .getByText("Your session has expired or you have been logged out. Please log in again.")
+        .waitFor({ timeout: 60000 });
+      const bodyAfterBack = await pageF.locator("body").innerText();
+      expect(!bodyAfterBack.includes("My week"), "Back restored the protected faculty dashboard content");
+      await pageF.goto(`${BASE}/faculty/dashboard`);
+      await pageF.waitForURL(/\/login/, { timeout: 60000 });
+      await assertSettledPath(pageF, "/login");
+      return "Settings sign-out revokes the session (0 live); Back/direct /faculty/dashboard -> /login with notice, no protected content";
     });
 
     // ── Deliberately not proven over HTTP (see header) ──

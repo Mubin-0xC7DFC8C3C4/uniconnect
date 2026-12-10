@@ -9,129 +9,17 @@ import {
   GraduationCap,
   Menu,
   Moon,
-  Phone,
   Sun,
   Users,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { courses } from "@/data/demo";
+import { EmptyState } from "@/components/empty-state";
+import { fetchPublicCatalog, type PublicCatalog } from "@/lib/catalog/client";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
 
-interface ShowcaseCourse {
-  id: string;
-  code: string;
-  title: string;
-  department: string;
-  term: string;
-  instructor: string;
-}
-
-interface InstructorItem {
-  id: string;
-  name: string;
-  designation: string;
-  department: string;
-  coursesTaught: string;
-  bio: string;
-}
-
-const EXTRA_SHOWCASE_COURSES: ShowcaseCourse[] = [
-  {
-    id: "sc-ai",
-    code: "CSE 421",
-    title: "Artificial Intelligence & Intelligent Agents",
-    department: "Computer Science & Engineering",
-    term: "Autumn / Spring",
-    instructor: "Dr. Mahmudul Karim",
-  },
-  {
-    id: "sc-se",
-    code: "CSE 418",
-    title: "Software Engineering & Design Patterns",
-    department: "Computer Science & Engineering",
-    term: "Autumn / Spring",
-    instructor: "Farhana Rahman",
-  },
-  {
-    id: "sc-web",
-    code: "CSE 323",
-    title: "Full-Stack Web Engineering",
-    department: "Software Systems",
-    term: "Summer / Autumn",
-    instructor: "Tanvir Ahmed",
-  },
-  {
-    id: "sc-toc",
-    code: "CSE 405",
-    title: "Theory of Computation & Automata",
-    department: "Theoretical Computing",
-    term: "Winter / Spring",
-    instructor: "Prof. Shafiqul Islam",
-  },
-  {
-    id: "sc-db",
-    code: "CSE 311",
-    title: "Database Management & Distributed Storage",
-    department: "Data Engineering",
-    term: "Summer / Fall",
-    instructor: "Nusrat Jahan",
-  },
-];
-
-const INSTRUCTORS: InstructorItem[] = [
-  {
-    id: "ins-1",
-    name: "Dr. Mahmudul Karim",
-    designation: "Associate Professor · Artificial Intelligence",
-    department: "Department of Computer Science & Engineering",
-    coursesTaught: "CSE 421 Artificial Intelligence, Machine Learning Sessional",
-    bio: "Focuses on probabilistic graphical models, graph-based anomaly detection, and applied machine learning systems for undergraduate research groups.",
-  },
-  {
-    id: "ins-2",
-    name: "Farhana Rahman",
-    designation: "Assistant Professor · Software Architecture",
-    department: "Department of Computer Science & Engineering",
-    coursesTaught: "CSE 418 Software Engineering & Design Pattern Lab",
-    bio: "Guides student engineering teams in clean object-oriented architecture, maintainable system design, and iterative software delivery.",
-  },
-  {
-    id: "ins-3",
-    name: "Prof. Shafiqul Islam",
-    designation: "Professor · Theoretical Computer Science",
-    department: "Department of Computer Science & Engineering",
-    coursesTaught: "CSE 405 Theory of Computation, Compiler Design",
-    bio: "Teaches formal languages, finite automata, and algorithmic complexity with an emphasis on rigorous mathematical reasoning.",
-  },
-  {
-    id: "ins-4",
-    name: "Tanvir Ahmed",
-    designation: "Lecturer · Web & Cloud Systems",
-    department: "Department of Computer Science & Engineering",
-    coursesTaught: "CSE 323 Web Programming, Modern Frontend Systems",
-    bio: "Mentors full-stack student projects covering TypeScript interfaces, relational database schema design, and API engineering.",
-  },
-];
-
-function GmailIcon({ className = "size-4" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className={className} aria-hidden>
-      <rect x="2" y="4" width="20" height="16" rx="3" />
-      <path d="M2 7l10 7 10-7" />
-    </svg>
-  );
-}
-
-function WhatsAppIcon({ className = "size-4" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className={className} aria-hidden>
-      <path d="M3 21l1.65-3.8a9 9 0 1 1 3.4 2.9L3 21" />
-      <path d="M9 10a.5.5 0 0 0 1 0V9a.5.5 0 0 0-1 0v1a5 5 0 0 0 5 5h1a.5.5 0 0 0 0-1h-1a.5.5 0 0 0 0 1" />
-    </svg>
-  );
-}
+type CatalogStatus = "loading" | "ready" | "error";
 
 function useResolvedTheme(theme: ThemeChoice) {
   const [value, setValue] = useState<"light" | "dark">("light");
@@ -145,26 +33,49 @@ function useResolvedTheme(theme: ThemeChoice) {
   return value;
 }
 
+function personInitials(name: string): string {
+  return name
+    .split(" ")
+    .filter((part) => !part.endsWith("."))
+    .slice(0, 2)
+    .map((p) => p[0])
+    .join("");
+}
+
 export function LandingPage() {
   const theme = useAppStore((state) => state.theme);
   const setTheme = useAppStore((state) => state.setTheme);
   const resolved = useResolvedTheme(theme);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [expandedInstructorId, setExpandedInstructorId] = useState<string | null>(INSTRUCTORS[0].id);
+  const [expandedFacultyIndex, setExpandedFacultyIndex] = useState<number | null>(0);
+  const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
+  const [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading");
   const courseScrollerRef = useRef<HTMLDivElement | null>(null);
 
-  const showcaseCourses: ShowcaseCourse[] = [
-    ...courses.map((c) => ({
-      id: c.id,
-      code: c.code,
-      title: c.title,
-      department: "Core Academic Curriculum",
-      term: "Current Term",
-      instructor: c.instructor,
-    })),
-    ...EXTRA_SHOWCASE_COURSES,
-  ];
+  const loadCatalog = () => {
+    setCatalogStatus("loading");
+    fetchPublicCatalog()
+      .then((data) => {
+        setCatalog(data);
+        setCatalogStatus("ready");
+      })
+      .catch(() => {
+        setCatalogStatus("error");
+      });
+  };
+
+  useEffect(() => {
+    loadCatalog();
+  }, []);
+
+  const counts = catalog?.counts;
+  const allCountsZero =
+    counts !== undefined &&
+    counts.departments === 0 &&
+    counts.courses === 0 &&
+    counts.faculty === 0 &&
+    counts.publishedItems === 0;
 
   function scrollToSection(sectionId: string) {
     setMobileMenuOpen(false);
@@ -321,12 +232,17 @@ export function LandingPage() {
         <section className="relative z-10 container-app flex min-h-[32rem] flex-col justify-center px-4 py-14 md:px-8 md:py-20">
           <div className="max-w-2xl py-6">
             <h1 className="type-4xl font-semibold tracking-tight text-fg">
-              Excellence in academic organization.
+              Excellence in academic organisation.
             </h1>
             <p className="measure mt-5 type-base text-muted">
               Manage your semester courses, daily class schedules, faculty advisories, and academic
               transcripts seamlessly from anywhere.
             </p>
+            {catalog?.session ? (
+              <p className="mt-4 type-sm text-muted">
+                Current session: {catalog.session.name} · {catalog.session.term} {catalog.session.year}
+              </p>
+            ) : null}
 
             <div className="mt-8 flex flex-wrap items-center gap-3">
               <Link
@@ -374,7 +290,7 @@ export function LandingPage() {
               <div className="mt-6 grid grid-cols-2 gap-3 border-t border-line pt-6">
                 <div className="border border-line bg-surface p-3.5 r-md">
                   <BookOpen size={18} className="text-fg" />
-                  <p className="mt-2 type-sm font-medium text-fg">Course Catalog</p>
+                  <p className="mt-2 type-sm font-medium text-fg">Course Catalogue</p>
                   <p className="mt-0.5 type-xs text-muted">Credit &amp; syllabus tracking</p>
                 </div>
                 <div className="border border-line bg-surface p-3.5 r-md">
@@ -385,24 +301,50 @@ export function LandingPage() {
               </div>
             </div>
 
-            <dl className="divide-y divide-line border-y border-line">
-              <div className="py-5">
-                <dt className="type-2xl tabular-nums text-fg">2019</dt>
-                <dd className="mt-1 type-sm text-muted">The year the academic framework was established</dd>
+            {catalogStatus === "loading" ? (
+              <p className="type-sm text-muted" role="status">
+                Loading catalogue figures…
+              </p>
+            ) : catalogStatus === "error" ? (
+              <div>
+                <p className="type-sm text-muted">
+                  Catalogue figures could not be loaded. Please try again.
+                </p>
+                <button
+                  type="button"
+                  onClick={loadCatalog}
+                  className="mt-4 inline-flex h-10 items-center justify-center border border-line bg-surface px-4 type-sm font-medium text-fg r-md transition-ui hover:bg-sunken"
+                >
+                  Try again
+                </button>
               </div>
-              <div className="py-5">
-                <dt className="type-2xl tabular-nums text-fg">4,500+</dt>
-                <dd className="mt-1 type-sm text-muted">Students enrolled across undergraduate &amp; graduate cohorts</dd>
+            ) : counts ? (
+              <div>
+                <dl className="divide-y divide-line border-y border-line">
+                  <div className="py-5">
+                    <dt className="type-2xl tabular-nums text-fg">{counts.departments}</dt>
+                    <dd className="mt-1 type-sm text-muted">Departments in the catalogue</dd>
+                  </div>
+                  <div className="py-5">
+                    <dt className="type-2xl tabular-nums text-fg">{counts.courses}</dt>
+                    <dd className="mt-1 type-sm text-muted">Courses offered in the current session</dd>
+                  </div>
+                  <div className="py-5">
+                    <dt className="type-2xl tabular-nums text-fg">{counts.faculty}</dt>
+                    <dd className="mt-1 type-sm text-muted">Approved faculty members</dd>
+                  </div>
+                  <div className="py-5">
+                    <dt className="type-2xl tabular-nums text-fg">{counts.publishedItems}</dt>
+                    <dd className="mt-1 type-sm text-muted">Published routines and results</dd>
+                  </div>
+                </dl>
+                {allCountsZero ? (
+                  <p className="mt-4 type-sm text-muted">
+                    Catalogue data is still being added — check back soon.
+                  </p>
+                ) : null}
               </div>
-              <div className="py-5">
-                <dt className="type-2xl tabular-nums text-fg">50+</dt>
-                <dd className="mt-1 type-sm text-muted">Core theory and laboratory courses offered each term</dd>
-              </div>
-              <div className="py-5">
-                <dt className="type-2xl tabular-nums text-fg">12k+</dt>
-                <dd className="mt-1 type-sm text-muted">Graduates and alumni connected worldwide</dd>
-              </div>
-            </dl>
+            ) : null}
           </div>
         </div>
       </section>
@@ -416,6 +358,11 @@ export function LandingPage() {
             <div>
               <p className="type-label">Curriculum</p>
               <h2 className="mt-1 type-2xl text-fg">Courses</h2>
+              {catalog?.session ? (
+                <p className="mt-1 type-sm text-muted">
+                  {catalog.session.name} · {catalog.session.term} {catalog.session.year}
+                </p>
+              ) : null}
             </div>
 
             <div className="flex items-center gap-2">
@@ -438,45 +385,93 @@ export function LandingPage() {
             </div>
           </div>
 
-          <div
-            ref={courseScrollerRef}
-            className="mt-8 flex snap-x snap-mandatory gap-5 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          >
-            {showcaseCourses.map((course) => (
-              <article
-                key={course.id}
-                className="flex w-72 shrink-0 snap-start flex-col justify-between border border-line bg-bg p-5 r-lg transition-ui hover:border-fg/40"
+          {catalogStatus === "loading" ? (
+            <p className="mt-8 type-sm text-muted" role="status">
+              Loading courses…
+            </p>
+          ) : catalogStatus === "error" ? (
+            <div className="mt-8">
+              <EmptyState
+                title="Courses could not be loaded"
+                body="Something went wrong while loading the course catalogue. Please try again."
+              />
+              <button
+                type="button"
+                onClick={loadCatalog}
+                className="mt-4 inline-flex h-10 items-center justify-center border border-line bg-bg px-4 type-sm font-medium text-fg r-md transition-ui hover:bg-sunken"
               >
-                <div>
-                  <div className="flex h-36 flex-col justify-between border border-line bg-sunken p-4 r-md">
-                    <span className="w-fit border border-line bg-surface px-2.5 py-1 type-xs font-medium text-fg r-sm">
-                      {course.code}
-                    </span>
-                    <p className="type-xs text-muted">{course.term}</p>
-                  </div>
-
-                  <h3 className="mt-4 type-base font-medium text-fg">{course.title}</h3>
-                  <p className="mt-1.5 type-xs text-muted">{course.department}</p>
-                </div>
-
-                <div className="mt-5 border-t border-line pt-3">
-                  <p className="type-xs text-faint">Instructor</p>
-                  <p className="mt-0.5 type-sm text-fg">{course.instructor}</p>
-                </div>
-              </article>
-            ))}
-
-            <Link
-              to="/login"
-              className="group flex w-64 shrink-0 snap-start flex-col items-center justify-center border border-dashed border-line bg-sunken/70 p-6 text-center r-lg transition-ui hover:border-fg hover:bg-sunken"
+                Try again
+              </button>
+            </div>
+          ) : catalog && catalog.courses.length === 0 ? (
+            <div className="mt-8">
+              <EmptyState
+                title="No courses published yet"
+                body="The course catalogue is empty for now. New offerings will appear here once they are published."
+              />
+            </div>
+          ) : catalog ? (
+            <div
+              ref={courseScrollerRef}
+              className="mt-8 flex snap-x snap-mandatory gap-5 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
-              <span className="inline-flex size-12 items-center justify-center border border-line bg-surface text-fg r-pill transition-ui group-hover:translate-x-1">
-                <ArrowRight size={20} strokeWidth={1.75} />
-              </span>
-              <span className="mt-4 type-base font-medium text-fg">Show All Courses</span>
-              <span className="mt-1 type-xs text-muted">Sign in to view full catalog</span>
-            </Link>
-          </div>
+              {catalog.courses.map((course) => {
+                const detailParts: string[] = [];
+                if (course.credit !== null) {
+                  detailParts.push(`${course.credit} credit${course.credit === 1 ? "" : "s"}`);
+                }
+                if (course.type) {
+                  detailParts.push(course.type);
+                }
+                const termLine =
+                  course.sessionName ?? (detailParts.length > 0 ? detailParts.join(" · ") : "Session to be confirmed");
+                return (
+                  <article
+                    key={course.code}
+                    className="flex w-72 shrink-0 snap-start flex-col justify-between border border-line bg-bg p-5 r-lg transition-ui hover:border-fg/40"
+                  >
+                    <div>
+                      <div className="flex h-36 flex-col justify-between border border-line bg-sunken p-4 r-md">
+                        <span className="w-fit border border-line bg-surface px-2.5 py-1 type-xs font-medium text-fg r-sm">
+                          {course.code}
+                        </span>
+                        <p className="type-xs text-muted">{termLine}</p>
+                      </div>
+
+                      <h3 className="mt-4 type-base font-medium text-fg">{course.title}</h3>
+                      {course.department ? (
+                        <p className="mt-1.5 type-xs text-muted">{course.department}</p>
+                      ) : null}
+                      {detailParts.length > 0 ? (
+                        <p className="mt-1 type-xs text-muted">{detailParts.join(" · ")}</p>
+                      ) : null}
+                    </div>
+
+                    <div className="mt-5 border-t border-line pt-3">
+                      <p className="type-xs text-faint">Faculty</p>
+                      <p className="mt-0.5 type-sm text-fg">
+                        {course.facultyName ?? "Faculty assignment pending"}
+                      </p>
+                      {course.facultyDesignation ? (
+                        <p className="mt-0.5 type-xs text-muted">{course.facultyDesignation}</p>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              })}
+
+              <Link
+                to="/login"
+                className="group flex w-64 shrink-0 snap-start flex-col items-center justify-center border border-dashed border-line bg-sunken/70 p-6 text-center r-lg transition-ui hover:border-fg hover:bg-sunken"
+              >
+                <span className="inline-flex size-12 items-center justify-center border border-line bg-surface text-fg r-pill transition-ui group-hover:translate-x-1">
+                  <ArrowRight size={20} strokeWidth={1.75} />
+                </span>
+                <span className="mt-4 type-base font-medium text-fg">Show All Courses</span>
+                <span className="mt-1 type-xs text-muted">Sign in to view full catalogue</span>
+              </Link>
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -497,65 +492,94 @@ export function LandingPage() {
             </p>
           </div>
 
-          <div className="mx-auto mt-10 flex max-w-3xl flex-col gap-3">
-            {INSTRUCTORS.map((person) => {
-              const isOpen = expandedInstructorId === person.id;
-              const personInitials = person.name
-                .split(" ")
-                .filter((part) => !part.endsWith("."))
-                .slice(0, 2)
-                .map((p) => p[0])
-                .join("");
+          {catalogStatus === "loading" ? (
+            <p className="mx-auto mt-10 max-w-3xl type-sm text-[#A9A69C]" role="status">
+              Loading faculty directory…
+            </p>
+          ) : catalogStatus === "error" ? (
+            <div className="mx-auto mt-10 max-w-3xl">
+              <p className="type-sm text-[#A9A69C]">
+                The faculty directory could not be loaded. Please try again.
+              </p>
+              <button
+                type="button"
+                onClick={loadCatalog}
+                className="mt-4 inline-flex h-10 items-center justify-center border border-white/20 bg-white/10 px-4 type-sm font-medium text-[#F5F4F0] r-md transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
+              >
+                Try again
+              </button>
+            </div>
+          ) : catalog && catalog.faculty.length === 0 ? (
+            <div className="mx-auto mt-10 max-w-3xl border border-dashed border-white/20 px-4 py-8 r-md">
+              <p className="type-sm font-medium text-[#F5F4F0]">No faculty members listed yet</p>
+              <p className="mt-2 max-w-prose type-sm text-[#A9A69C]">
+                Approved faculty members will appear here once they join the platform.
+              </p>
+            </div>
+          ) : catalog ? (
+            <>
+              <div className="mx-auto mt-10 flex max-w-3xl flex-col gap-3">
+                {catalog.faculty.map((person, index) => {
+                  const isOpen = expandedFacultyIndex === index;
+                  const subtitle = [person.designation, person.department]
+                    .filter((part): part is string => part !== null && part !== "")
+                    .join(" · ");
 
-              return (
-                <div key={person.id} className="overflow-hidden border border-line bg-surface text-fg r-md">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedInstructorId(isOpen ? null : person.id)}
-                    aria-expanded={isOpen}
-                    className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-ui hover:bg-sunken/60"
-                  >
-                    <div className="flex items-center gap-4">
-                      <span className="inline-flex size-11 shrink-0 items-center justify-center border border-line bg-sunken type-sm font-medium text-fg r-md">
-                        {personInitials}
-                      </span>
-                      <div>
-                        <p className="type-base font-medium text-fg">{person.name}</p>
-                        <p className="type-xs text-muted">{person.designation}</p>
-                      </div>
+                  return (
+                    <div key={`${person.name}-${index}`} className="overflow-hidden border border-line bg-surface text-fg r-md">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedFacultyIndex(isOpen ? null : index)}
+                        aria-expanded={isOpen}
+                        className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-ui hover:bg-sunken/60"
+                      >
+                        <div className="flex items-center gap-4">
+                          <span className="inline-flex size-11 shrink-0 items-center justify-center border border-line bg-sunken type-sm font-medium text-fg r-md">
+                            {personInitials(person.name)}
+                          </span>
+                          <div>
+                            <p className="type-base font-medium text-fg">{person.name}</p>
+                            {subtitle ? <p className="type-xs text-muted">{subtitle}</p> : null}
+                          </div>
+                        </div>
+                        <ChevronDown
+                          size={18}
+                          className={`shrink-0 text-muted transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`}
+                        />
+                      </button>
+
+                      {isOpen ? (
+                        <div className="border-t border-line bg-bg px-5 py-4">
+                          {person.coursesTaught.length > 0 ? (
+                            <p className="type-xs text-faint">
+                              <strong className="font-medium text-fg">Courses:</strong>{" "}
+                              {person.coursesTaught.join(", ")}
+                            </p>
+                          ) : (
+                            <p className="type-sm text-muted">No courses listed yet.</p>
+                          )}
+                        </div>
+                      ) : null}
                     </div>
-                    <ChevronDown
-                      size={18}
-                      className={`shrink-0 text-muted transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`}
-                    />
-                  </button>
+                  );
+                })}
+              </div>
 
-                  {isOpen ? (
-                    <div className="border-t border-line bg-bg px-5 py-4">
-                      <p className="type-sm text-muted">{person.bio}</p>
-                      <p className="mt-3 type-xs text-faint">
-                        <strong className="font-medium text-fg">Courses:</strong> {person.coursesTaught}
-                      </p>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="mt-12 flex justify-center">
-            <Link
-              to="/login"
-              className="group inline-flex h-11 items-center gap-2 border border-white/20 bg-white/10 px-6 type-sm font-medium text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-            >
-              <span>Show all instructors</span>
-              <ArrowUpRight
-                size={16}
-                strokeWidth={1.75}
-                className="transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-              />
-            </Link>
-          </div>
+              <div className="mt-12 flex justify-center">
+                <Link
+                  to="/login"
+                  className="group inline-flex h-11 items-center gap-2 border border-white/20 bg-white/10 px-6 type-sm font-medium text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
+                >
+                  <span>Show all instructors</span>
+                  <ArrowUpRight
+                    size={16}
+                    strokeWidth={1.75}
+                    className="transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+                  />
+                </Link>
+              </div>
+            </>
+          ) : null}
         </div>
       </section>
 
@@ -584,39 +608,6 @@ export function LandingPage() {
             >
               About Us
             </button>
-
-            <div className="h-4 w-px bg-white/15" aria-hidden />
-
-            <div className="flex items-center gap-2.5" aria-label="Contact options">
-              <a
-                href="mailto:support@uniconnect.edu"
-                aria-label="Email via Gmail"
-                title="Gmail: support@uniconnect.edu"
-                className="inline-flex size-10 items-center justify-center border border-white/15 bg-white/10 text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-              >
-                <GmailIcon className="size-4" />
-              </a>
-
-              <a
-                href="tel:+8801700000000"
-                aria-label="Call support"
-                title="Call: +880 1700-000000"
-                className="inline-flex size-10 items-center justify-center border border-white/15 bg-white/10 text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-              >
-                <Phone size={16} strokeWidth={1.75} />
-              </a>
-
-              <a
-                href="https://wa.me/8801700000000"
-                target="_blank"
-                rel="noreferrer"
-                aria-label="Contact on WhatsApp"
-                title="WhatsApp"
-                className="inline-flex size-10 items-center justify-center border border-white/15 bg-white/10 text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-              >
-                <WhatsAppIcon className="size-4" />
-              </a>
-            </div>
           </div>
         </div>
       </footer>

@@ -40,6 +40,7 @@
  */
 import { createServerFn } from "@tanstack/react-start";
 import { parseRegistrationFormData } from "./registration-inputs";
+import type { AcademicOptions } from "./academic-options.server.ts";
 
 export type ServerFnFailure = {
   ok: false;
@@ -81,6 +82,22 @@ export type RegisterFnResult =
       status: "pending_review";
     }
   | ServerFnFailure;
+
+/**
+ * Read the admin-configured academic structure for the registration
+ * form's Department → Batch → Section dropdowns (Phase 2a, A5).
+ * Public config, no account needed. Returns empty lists when nothing
+ * is configured — the form renders its empty state from that, never
+ * from invented options.
+ */
+export const getAcademicOptions = createServerFn({ method: "GET" }).handler(
+  async (): Promise<AcademicOptions> => {
+    const { getAcademicOptions: readOptions } = await import(
+      "./academic-options.server.ts"
+    );
+    return readOptions();
+  },
+);
 
 /**
  * Submit the registration as ONE multipart FormData (all fields + both

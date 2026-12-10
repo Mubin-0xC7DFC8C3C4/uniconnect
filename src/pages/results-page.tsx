@@ -12,9 +12,10 @@ import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { fetchMyResults, type MyResults } from "@/lib/results/results-client";
+import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
+import { buildTranscriptCsv, TRANSCRIPT_DISCLAIMER } from "@/lib/results/transcript-csv";
 
-export const TRANSCRIPT_DISCLAIMER =
-  "This transcript shows only results published by the Registrar. Grades are shown exactly as published; failed grades remain on record and do not count as completed credit. The CGPA is calculated from the published grading policy.";
+export { TRANSCRIPT_DISCLAIMER };
 
 export function ResultsPage() {
   const [data, setData] = useState<MyResults | null>(null);
@@ -34,34 +35,10 @@ export function ResultsPage() {
 
   function downloadTranscript() {
     if (!data) return;
-    const lines: string[] = [
-      "UniConnect — Official Transcript (published results)",
-      "Metropolitan University",
-      "",
-      `Student: ${data.name ?? "—"}`,
-      `Student ID: ${data.studentId ?? "—"}`,
-      `Department: ${data.department ?? "—"}`,
-      `Batch: ${data.batch ?? "—"}`,
-      `Overall CGPA: ${data.overallCgpa === null ? "Not finalised" : data.overallCgpa.toFixed(2)}`,
-      `Total credits completed: ${data.totalCreditsCompleted}`,
-      "",
-    ];
-    for (const sem of data.semesters) {
-      lines.push(`${sem.semesterName ?? "Semester"}${sem.sessionName ? ` — ${sem.sessionName}` : ""}`);
-      lines.push("Sl No,Student ID,Course Code,Course Title,Letter Grade,Grade Point,Status");
-      sem.records.forEach((r, i) => {
-        const title = (r.courseTitle ?? "").replace(/"/g, '""');
-        lines.push(
-          `${i + 1},${r.studentId},${r.courseCode ?? ""},"${title}",${r.letterGrade ?? ""},${r.gradePoint === null ? "" : r.gradePoint},${r.status}${r.attemptNo > 1 ? ` (attempt ${r.attemptNo})` : ""}`,
-        );
-      });
-      lines.push(
-        `Semester GPA: ${sem.gpa === null ? "Not finalised" : sem.gpa.toFixed(2)}, Credits attempted: ${sem.creditsAttempted}, Credits completed: ${sem.creditsCompleted}`,
-      );
-      lines.push("");
-    }
-    lines.push(TRANSCRIPT_DISCLAIMER);
-    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+    // P-9 (NEW-1): the CSV is built by the shared, formula-neutralized
+    // builder — every untrusted text field is neutralized + quoted,
+    // so the file can never be interpreted as formulas on open.
+    const blob = new Blob([buildTranscriptCsv(data)], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -85,6 +62,11 @@ export function ResultsPage() {
         }
       />
 
+      {/* Phase 2F (D-9): non-blocking prompt for students approved
+          before Batch/Section collection existed — they have no
+          enrolment yet. */}
+      <AcademicCompletionPrompt />
+
       {loading ? (
         <p className="type-sm text-muted">Loading your results…</p>
       ) : error || !data ? (
@@ -101,7 +83,7 @@ export function ResultsPage() {
             <dl className="grid grid-cols-2 gap-4 type-sm sm:grid-cols-4">
               <div><dt className="type-label">Student</dt><dd className="mt-1 font-medium text-fg">{data.name ?? "—"}</dd></div>
               <div><dt className="type-label">Student ID</dt><dd className="mt-1 tabular-nums text-fg">{data.studentId ?? "—"}</dd></div>
-              <div><dt className="type-label">Department / Batch</dt><dd className="mt-1 text-fg">{data.department ?? "—"} · {data.batch ?? "—"}</dd></div>
+              <div><dt className="type-label">Department / Batch / Section</dt><dd className="mt-1 text-fg">{data.department ?? "—"} · {data.batch ?? "—"}{data.section ? ` · Section ${data.section}` : ""}</dd></div>
               <div>
                 <dt className="type-label">Overall CGPA</dt>
                 <dd className="mt-1 type-xl font-semibold tabular-nums text-fg">
@@ -137,6 +119,7 @@ export function ResultsPage() {
                       <th className="px-4 py-3.5 whitespace-nowrap">Student ID</th>
                       <th className="px-4 py-3.5 whitespace-nowrap">Course Code</th>
                       <th className="px-4 py-3.5">Course Title</th>
+                      <th className="px-4 py-3.5">Credit</th>
                       <th className="px-4 py-3.5">Letter Grade</th>
                       <th className="px-4 py-3.5">Grade Point</th>
                       <th className="px-4 py-3.5">Status</th>
@@ -149,6 +132,7 @@ export function ResultsPage() {
                         <td className="px-4 py-3.5 whitespace-nowrap tabular-nums">{r.studentId}</td>
                         <td className="px-4 py-3.5 whitespace-nowrap font-medium text-fg">{r.courseCode ?? "—"}</td>
                         <td className="px-4 py-3.5">{r.courseTitle ?? "—"}</td>
+                        <td className="px-4 py-3.5 tabular-nums">{r.credit === null ? "—" : r.credit.toFixed(2)}</td>
                         <td className="px-4 py-3.5 font-medium text-fg">{r.letterGrade ?? "—"}</td>
                         <td className="px-4 py-3.5 tabular-nums">{r.gradePoint === null ? "—" : r.gradePoint.toFixed(2)}</td>
                         <td className="px-4 py-3.5 capitalize">

@@ -40,6 +40,8 @@ import {
   markNotificationRead,
   notifyResultsPublished,
   notifyRoutinePublished,
+  resolveResultRecipients,
+  resolveRoutineRecipients,
   type DispatchResult,
 } from "./notifications.server.ts";
 import { getOverviewImpl, retryFailedNotificationImpl } from "./admin/control-center.server.ts";
@@ -318,6 +320,59 @@ describe("notifications: result publish", () => {
     await notifyResultsPublished(db, { uploadId, published: 1, sessionId: "as1", semesterId: "sem1" });
     assert.equal(await countNotifications("stu-a", "result_published"), 1);
     assert.equal(await countOutbox("result_published", "a@e2e-test.example"), 1);
+    await t.pg.close();
+  });
+});
+
+describe("notifications: suspended faculty are never notified (H-10)", () => {
+  beforeEach(seed);
+
+  it("routine + result resolvers exclude SUSPENDED faculty from every branch", async () => {
+    await t.pg.exec(`
+      insert into "user"(id, name, email, "emailVerified") values
+        ('fac-sus','Suspended Host','sush@e2e-test.example', true),
+        ('fac-mod-sus','Suspended Module','susm@e2e-test.example', true);
+      insert into faculty_profiles(id, user_id, short_form, approval_status)
+        values ('fp-sus','fac-sus','SUS','SUSPENDED');
+      insert into fac_faculty_profiles(id, user_id, designation, department, approval_status, created_at, updated_at)
+        values ('ff-sus','fac-mod-sus','Lecturer','CSE','SUSPENDED', now(), now());
+      insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id, faculty_profile_id)
+        values ('o-sus','c-ai','as1','b58','s58c','fp-sus');
+      insert into fac_section_courses(id, faculty_profile_id, course_code, course_title, batch_ref, batch_label, section_ref, section_label, max_assignment_marks, max_project_marks, max_others_marks, max_attendance_marks, active, created_by, created_at, updated_at, course_offering_id)
+        values ('sc-sus','ff-sus','CSE-401','Artificial Intelligence','b60','60 Batch','s60a','A',10,15,5,10,true,'${ADMIN}',now(),now(),'o-ai-a');
+    `);
+    const routineUploadId = await makePublishableRoutineUpload();
+    // Extra routine entry pointing at the suspended offering and its
+    // suspended faculty (covers the entry-faculty and offering-faculty
+    // branches); the section-course link above covers the third branch.
+    await t.pg.exec(`
+      insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_code_raw, match_status)
+        values ('re-sus','${routineUploadId}','o-sus',1,'11:00','12:30','504','b58','s58c','fp-sus','AI','matched');
+    `);
+    const routineRecipients = await resolveRoutineRecipients(db, routineUploadId);
+    const routineIds = routineRecipients.map((r) => r.userId);
+    assert.ok(routineIds.includes(FACULTY_USER), "APPROVED faculty is still notified");
+    assert.ok(!routineIds.includes("fac-sus"), "suspended host faculty must not be notified");
+    assert.ok(!routineIds.includes("fac-mod-sus"), "suspended module faculty must not be notified");
+
+    // Result publish: the enrolled student's offering links the
+    // APPROVED faculty (via the offering) and the suspended module
+    // faculty (via the section-course link). NOTE: the seeded offering
+    // carries no semester_id, so the record must not either — the
+    // resolver joins on `semester_id is not distinct from`, and a
+    // NULL offering semester never matches a set record semester
+    // (pre-existing matching quirk, P-2 territory, not changed here).
+    await t.pg.exec(`
+      insert into result_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, semester_id, status)
+        values ('ru-res','${ADMIN}','r.pdf','result-uploads/ru-res/r.pdf','as1','sem1','extracted');
+      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, academic_session_id, semester_id, match_status)
+        values ('rr-1','ru-res','stu-a','232-115-001','c-ai','as1',null,'matched');
+    `);
+    const resultRecipients = await resolveResultRecipients(db, "ru-res");
+    const resultIds = resultRecipients.map((r) => r.userId);
+    assert.ok(resultIds.includes(FACULTY_USER), "APPROVED faculty is still notified");
+    assert.ok(resultIds.includes("stu-a"), "the student is still notified");
+    assert.ok(!resultIds.includes("fac-mod-sus"), "suspended module faculty must not be notified");
     await t.pg.close();
   });
 });

@@ -974,6 +974,14 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
       // and adds the reregistration_tokens table (OTP-gated
       // re-registration, owner decision H1, 2026-12-02); additive only.
       "0021_reregistration_otp.sql",
+      // 0027 adds verification_requests.academic_selection (jsonb,
+      // Faculty Portal Phase 2a, 2026-12-07): registerStudent writes
+      // the submitted Batch/Section onto the application record, so
+      // the harness database needs the column. Additive only; the
+      // academic-core tables (0014) are not needed here — the
+      // registration flow reads them only when a selection is
+      // submitted, and these scenarios submit none.
+      "0027_application_academic_selection.sql",
     ]) {
       await pg.exec(readFileSync(join(root, "migrations", name), "utf8"));
     }

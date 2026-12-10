@@ -1,130 +1,140 @@
 import { useEffect, useMemo, useState } from "react";
-import { courses, DAY_NAMES, sessions } from "@/data/demo";
-import { formatRange } from "@/data/schedule";
+import { fetchMyCourses, type MyCourse, type MyCourses } from "@/lib/catalog/client";
+import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { TextInput } from "@/components/ui/field";
 import { cn } from "@/lib/cn";
 
 export function CoursesPage({ initialCourseId }: { initialCourseId?: string }) {
+  const [data, setData] = useState<MyCourses | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState(initialCourseId ?? courses[0]?.id ?? "");
+  const [selectedCode, setSelectedCode] = useState<string | null>(initialCourseId ?? null);
 
   useEffect(() => {
-    if (initialCourseId && courses.some((course) => course.id === initialCourseId)) {
-      setSelectedId(initialCourseId);
-    }
+    let cancelled = false;
+    fetchMyCourses()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        if (initialCourseId && res.courses.some((course) => course.code === initialCourseId)) {
+          setSelectedCode(initialCourseId);
+        }
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Could not load your courses.");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [initialCourseId]);
 
   const filtered = useMemo(() => {
+    const courses = data?.courses ?? [];
     const needle = query.trim().toLowerCase();
     if (!needle) return courses;
     return courses.filter((course) =>
-      `${course.code} ${course.title} ${course.instructor}`.toLowerCase().includes(needle),
+      `${course.code} ${course.title} ${course.facultyName ?? ""}`.toLowerCase().includes(needle),
     );
-  }, [query]);
+  }, [query, data]);
 
-  const selected = courses.find((course) => course.id === selectedId) ?? filtered[0] ?? null;
-  const meetings = selected ? sessions.filter((session) => session.courseId === selected.id) : [];
+  const selected =
+    filtered.find((course) => course.code === selectedCode) ??
+    data?.courses.find((course) => course.code === selectedCode) ??
+    filtered[0] ??
+    null;
 
   return (
     <div className="flex flex-col gap-8">
       <PageHeader
         kicker="Academic Catalog"
         title="Courses"
-        lede="Review active semester syllabi, faculty assignments, credit weighting, and weekly lecture schedules."
+        lede="The courses you are enrolled in for the current academic session, with faculty assignments and credit weighting."
       />
-      <div className="grid items-start gap-8 lg:grid-cols-[18rem_minmax(0,1fr)]">
-        <div>
-          <label htmlFor="course-search" className="type-label">
-            Filter
-          </label>
-          <TextInput
-            id="course-search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Code, title, or instructor"
-            className="mt-2"
-          />
-          <ul className="mt-4 border-t border-line" role="listbox" aria-label="Courses">
-            {filtered.length === 0 ? (
-              <li className="py-4 type-sm text-muted">No courses match your filter.</li>
-            ) : (
-              filtered.map((course) => {
-                const active = selected?.id === course.id;
-                return (
-                  <li key={course.id}>
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      onClick={() => setSelectedId(course.id)}
-                      className={cn(
-                        "flex min-h-11 w-full flex-col items-start border-b border-line py-3 text-left",
-                        active ? "text-fg" : "text-muted hover:text-fg",
-                      )}
-                    >
-                      <span className="type-sm font-medium">{course.title}</span>
-                      <span className="type-xs">{course.code}</span>
-                    </button>
-                  </li>
-                );
-              })
-            )}
-          </ul>
+      {error ? (
+        <EmptyState
+          title="Your courses could not be loaded."
+          body={`Please try again later. (${error})`}
+        />
+      ) : data === null ? (
+        <p className="type-sm text-muted">Loading your courses…</p>
+      ) : !data.enrolled || data.courses.length === 0 ? (
+        <EmptyState
+          title="You are not enrolled in any courses yet."
+          body="Once the university enrols you in a section for the current session, your courses will appear here."
+        />
+      ) : (
+        <div className="grid items-start gap-8 lg:grid-cols-[18rem_minmax(0,1fr)]">
+          <div>
+            <p className="type-sm text-muted">
+              {data.courses.length} {data.courses.length === 1 ? "course" : "courses"} ·{" "}
+              {data.totalCredits} total credits
+            </p>
+            <label htmlFor="course-search" className="mt-4 block type-label">
+              Filter
+            </label>
+            <TextInput
+              id="course-search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Code, title, or instructor"
+              className="mt-2"
+            />
+            <ul className="mt-4 border-t border-line" role="listbox" aria-label="Courses">
+              {filtered.length === 0 ? (
+                <li className="py-4 type-sm text-muted">No courses match your filter.</li>
+              ) : (
+                filtered.map((course) => {
+                  const active = selected?.code === course.code;
+                  return (
+                    <li key={course.code}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onClick={() => setSelectedCode(course.code)}
+                        className={cn(
+                          "flex min-h-11 w-full flex-col items-start border-b border-line py-3 text-left",
+                          active ? "text-fg" : "text-muted hover:text-fg",
+                        )}
+                      >
+                        <span className="type-sm font-medium">{course.title}</span>
+                        <span className="type-xs">{course.code}</span>
+                      </button>
+                    </li>
+                  );
+                })
+              )}
+            </ul>
+          </div>
+          {selected ? <CourseDetail course={selected} /> : null}
         </div>
-        {selected ? (
-          <article>
-            <p className="type-label">{selected.code}</p>
-            <h2 className="mt-2 type-xl text-fg">{selected.title}</h2>
-            <dl className="mt-6 grid gap-px bg-line sm:grid-cols-2">
-              <Meta label="Credits" value={String(selected.credits)} />
-              <Meta label="Section" value={selected.section} />
-              <Meta label="Instructor" value={selected.instructor} />
-              <Meta label="Format" value={selected.type} />
-            </dl>
-            <h3 className="mt-8 type-lg text-fg">Meetings</h3>
-            <ul className="mt-3 divide-y divide-line border-y border-line">
-              {meetings.map((session) => (
-                <li key={session.id} className="py-3 type-sm">
-                  <p className="font-medium text-fg">
-                    {DAY_NAMES[session.day]} · {formatRange(session.start, session.end)}
-                  </p>
-                  <p className="text-muted">
-                    {session.kind} · {session.room}
-                    {session.status === "cancelled"
-                      ? " · Cancelled for this week"
-                      : session.status === "rescheduled"
-                        ? " · Rescheduled for this week"
-                        : ""}
-                  </p>
-                </li>
-              ))}
-            </ul>
-            <h3 className="mt-8 type-lg text-fg">Outline</h3>
-            <ol className="mt-3 list-decimal space-y-2 pl-5 type-sm text-muted">
-              {selected.outline.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
-            </ol>
-            <h3 className="mt-8 type-lg text-fg">Assessment</h3>
-            <p className="mt-2 type-sm text-muted">Evaluation breakdown and syllabus component weighting.</p>
-            <ul className="mt-4 flex flex-col gap-3">
-              {selected.assessment.map((item) => (
-                <li key={item.label}>
-                  <div className="flex justify-between type-sm">
-                    <span>{item.label}</span>
-                    <span className="tabular-nums text-muted">{item.weight}%</span>
-                  </div>
-                  <div className="mt-2 h-1.5 bg-sunken">
-                    <div className="h-full bg-fg" style={{ width: `${item.weight}%` }} />
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </article>
-        ) : null}
-      </div>
+      )}
     </div>
+  );
+}
+
+function CourseDetail({ course }: { course: MyCourse }) {
+  return (
+    <article>
+      <p className="type-label">{course.code}</p>
+      <h2 className="mt-2 type-xl text-fg">{course.title}</h2>
+      <dl className="mt-6 grid gap-px bg-line sm:grid-cols-2">
+        <Meta label="Credits" value={course.credit === null ? "Not recorded" : String(course.credit)} />
+        <Meta label="Section" value={course.sectionName ?? "Not assigned"} />
+        <Meta label="Instructor" value={course.facultyName ?? "Faculty assignment pending"} />
+        <Meta label="Format" value={course.type} />
+        <Meta label="Department" value={course.department ?? "Not recorded"} />
+        <Meta label="Session" value={course.sessionName ?? "Not recorded"} />
+        <Meta label="Semester" value={course.semesterName ?? "Not recorded"} />
+        <Meta label="Batch" value={course.batchNo === null ? "Not recorded" : String(course.batchNo)} />
+        <Meta label="Room" value={course.room ?? "Not assigned"} />
+      </dl>
+      <p className="mt-6 type-sm text-muted">
+        Weekly meeting times and the syllabus outline are not published for this course yet.
+      </p>
+    </article>
   );
 }
 

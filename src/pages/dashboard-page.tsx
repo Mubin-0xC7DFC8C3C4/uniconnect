@@ -1,3 +1,10 @@
+// Student dashboard — real server data (no demo data, no CGPA).
+//
+// Everything on this page comes from `fetchMyDashboard()`: the real
+// profile, enrolled courses, published routine, published notices /
+// events, attendance, and the notifications inbox. CGPA is never
+// rendered here (Q-001 unresolved). Sections show loading, empty,
+// and error states and never invent data.
 import * as Dialog from "@radix-ui/react-dialog";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { format } from "date-fns";
@@ -20,25 +27,17 @@ import {
   User,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import {
-  CURRENT_SEMESTER,
-  CURRENT_TERM,
-  SAMPLE_CGPA,
-  courseById,
-  courses,
-  events,
-  notices,
-  reminders,
-  termCredits,
-} from "@/data/demo";
-import { formatRange, todayClasses, upcomingClasses } from "@/data/schedule";
-import { formatDateLabel } from "@/lib/format";
+import { formatDateLabel, initials } from "@/lib/format";
 import { useNow } from "@/lib/use-now";
-import { useAppStore } from "@/lib/store";
-import { ClassLine } from "@/components/class-line";
 import { EmptyState } from "@/components/empty-state";
+import { fetchMyDashboard, type MyDashboard } from "@/lib/student/client";
+import {
+  markAllMyNotificationsRead,
+  markMyNotificationRead,
+} from "@/lib/notifications-client";
+import { signOut } from "@/lib/auth/client";
 
 type SettingsSectionId =
   | "account"
@@ -59,7 +58,6 @@ interface WorkspacePrefs {
   show24HourTime: boolean;
   confirmBeforeReset: boolean;
   noticeBadges: boolean;
-  hideCgpaOnDashboard: boolean;
   autoMarkNoticeRead: boolean;
 }
 
@@ -73,7 +71,6 @@ const DEFAULT_PREFS: WorkspacePrefs = {
   show24HourTime: true,
   confirmBeforeReset: true,
   noticeBadges: true,
-  hideCgpaOnDashboard: false,
   autoMarkNoticeRead: true,
 };
 
@@ -97,6 +94,8 @@ const HOVER_BLACK_PILL = `group inline-flex h-8 items-center gap-1.5 rounded-ful
 
 const HOVER_BLACK_ACTION = `group inline-flex h-9 items-center gap-2 rounded-full border border-line bg-surface px-4 type-xs font-medium text-fg transition-ui hover:bg-sunken ${LIGHT_ONLY_BLACK_HOVER}`;
 
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"];
+
 function applyThemeToDocument(mode: ThemeMode) {
   if (typeof window === "undefined") return;
   const root = document.documentElement;
@@ -111,68 +110,51 @@ function applyThemeToDocument(mode: ThemeMode) {
   }
 }
 
-const NOTICE_CARD_COVERS = [
-  {
-    image: "/university-bg.jpg",
-    readTime: "3 min read",
-    tags: ["Academic Notice", "Registrar"],
-  },
-  {
-    image: "/dashboard-hero.jpg",
-    readTime: "2 min read",
-    tags: ["Examination", "Department of CSE"],
-  },
-  {
-    image: "https://images.unsplash.com/photo-1523050854058-8df90110c9f1?auto=format&fit=crop&w=800&q=80",
-    readTime: "4 min read",
-    tags: ["Course Registration", "Semester 7"],
-  },
-  {
-    image: "https://images.unsplash.com/photo-1497633762265-9d179a990aa6?auto=format&fit=crop&w=800&q=80",
-    readTime: "2 min read",
-    tags: ["Library & Archive", "Campus Update"],
-  },
-];
+function minutesOfDay(time: string): number {
+  const [h, m] = time.split(":").map(Number);
+  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
 
-const EVENT_CARD_COVERS = [
-  {
-    image: "https://images.unsplash.com/photo-1540575467063-178a50c2df87?auto=format&fit=crop&w=800&q=80",
-    tags: ["Symposium", "Computer Science"],
-  },
-  {
-    image: "https://images.unsplash.com/photo-1517245386807-bb43f82c33c4?auto=format&fit=crop&w=800&q=80",
-    tags: ["Workshop", "Student Research"],
-  },
-  {
-    image: "https://images.unsplash.com/photo-1523580494863-6f3031224c94?auto=format&fit=crop&w=800&q=80",
-    tags: ["Campus Seminar", "Open Session"],
-  },
-  {
-    image: "https://images.unsplash.com/photo-1505373877841-8d25f7d46678?auto=format&fit=crop&w=800&q=80",
-    tags: ["Tech Showcase", "Annual Event"],
-  },
-];
+function formatTimeRange(start: string, end: string): string {
+  return `${start}–${end}`;
+}
 
 export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettingsOpen?: boolean }) {
   const navigate = useNavigate();
-  const profile = useAppStore((state) => state.profile);
-  const readNoticeIds = useAppStore((state) => state.readNoticeIds);
-  const markNoticeRead = useAppStore((state) => state.markNoticeRead);
 
-  // The profile comes from the store (blank when demo data is off). It
-  // must NEVER fall back to a seed identity: with no real name available
-  // the page shows "Student" and leaves ID / batch / section blank,
-  // rather than inventing one.
-  const displayName = profile.name || "Student";
-  const displayStudentId = profile.studentId || "";
-  const displayBatch = profile.batch || "";
-  const displaySection = profile.section || "";
+  const [data, setData] = useState<MyDashboard | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [signingOut, setSigningOut] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    fetchMyDashboard()
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const message =
+          err instanceof Error ? err.message : "Failed to load your dashboard.";
+        setError(message);
+        toast.error(message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
 
   const [routineModalOpen, setRoutineModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(defaultSettingsOpen);
   const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsSectionId>("account");
   const [settingsSearch, setSettingsSearch] = useState("");
-  const [completedReminderIds, setCompletedReminderIds] = useState<string[]>([]);
 
   const [prefs, setPrefs] = useState<WorkspacePrefs>(() => {
     if (typeof window === "undefined") return DEFAULT_PREFS;
@@ -182,7 +164,10 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
     try {
       const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
       if (saved) {
-        const parsed = JSON.parse(saved);
+        const parsed = JSON.parse(saved) as Record<string, unknown>;
+        // Drop retired keys (e.g. the removed CGPA mask) from older
+        // saved preferences instead of carrying them forward.
+        delete parsed.hideCgpaOnDashboard;
         return {
           ...DEFAULT_PREFS,
           ...parsed,
@@ -224,24 +209,108 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
     toast(`Theme set to ${mode === "system" ? "System default" : mode === "dark" ? "Dark" : "Light"}.`);
   }
 
-  function handleMarkAllNoticesRead() {
-    notices.forEach((notice) => markNoticeRead(notice.id));
-    toast(`Marked all ${notices.length} notices as read.`);
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut("/login");
+    } catch {
+      toast.error("Sign-out failed. Please try again.");
+      setSigningOut(false);
+    }
+  }
+
+  async function handleMarkNotificationRead(id: string) {
+    try {
+      await markMyNotificationRead(id);
+    } catch {
+      // Read state is a nicety, not the notification itself — a
+      // failed mark must not hide the notification.
+    }
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            notifications: {
+              notifications: prev.notifications.notifications.map((n) =>
+                n.id === id ? { ...n, isRead: true } : n,
+              ),
+              unreadCount: Math.max(
+                0,
+                prev.notifications.unreadCount -
+                  (prev.notifications.notifications.find((n) => n.id === id)?.isRead
+                    ? 0
+                    : 1),
+              ),
+            },
+          }
+        : prev,
+    );
+  }
+
+  async function handleMarkAllNotificationsRead() {
+    try {
+      await markAllMyNotificationsRead();
+    } catch {
+      // See handleMarkNotificationRead: never hide notifications over
+      // read state.
+    }
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            notifications: {
+              notifications: prev.notifications.notifications.map((n) => ({
+                ...n,
+                isRead: true,
+              })),
+              unreadCount: 0,
+            },
+          }
+        : prev,
+    );
+    toast("All notifications marked as read.");
   }
 
   function handleExportWorkspaceJson() {
+    if (!data) {
+      toast.error("Dashboard data is not loaded yet.");
+      return;
+    }
     const payload = {
       exportedAt: new Date().toISOString(),
       workspace: "Metropolitan University Student Portal",
-      term: CURRENT_TERM,
       profile: {
-        ...profile,
-        name: displayName,
-        studentId: displayStudentId,
+        name: data.profile.name,
+        email: data.profile.email,
+        studentId: data.profile.studentId,
+        department: data.profile.department,
+        batch: data.profile.batch,
+        section: data.profile.section,
+        sessionName: data.profile.sessionName,
+        status: data.profile.status,
       },
       preferences: prefs,
-      readNoticeIds,
-      enrolledCourses: courses.map((c) => ({ id: c.id, code: c.code, title: c.title })),
+      enrolledCourses: data.courses.courses.map((c) => ({
+        code: c.code,
+        title: c.title,
+        credit: c.credit,
+      })),
+      totalCredits: data.courses.totalCredits,
+      routine: {
+        sessionName: data.routine.sessionName,
+        versionNo: data.routine.versionNo,
+        entries: data.routine.entries.length,
+      },
+      results: data.results.semesters.map((s) => ({
+        semesterName: s.semesterName,
+        records: s.records.length,
+        creditsCompleted: s.creditsCompleted,
+      })),
+      notifications: {
+        total: data.notifications.notifications.length,
+        unreadCount: data.notifications.unreadCount,
+      },
     };
 
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
@@ -265,19 +334,52 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
     toast("Workspace preferences reset to defaults.");
   }
 
-  function toggleReminder(id: string) {
-    setCompletedReminderIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
-  }
-
   const now = useNow();
-  const unread = notices.filter((notice) => !readNoticeIds.includes(notice.id)).length;
-  const today = now ? todayClasses(now) : [];
-  const upcoming = now ? upcomingClasses(now, 3) : [];
-  const next = upcoming[0];
-  const latestNotices = [...notices].sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 4);
-  const soonEvents = [...events].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(0, 4);
+
+  const routineEntries = useMemo(
+    () =>
+      [...(data?.routine.entries ?? [])].sort(
+        (a, b) =>
+          a.dayOfWeek - b.dayOfWeek || a.startTime.localeCompare(b.startTime),
+      ),
+    [data],
+  );
+
+  const todayDow = now ? now.getDay() : null;
+  const todayEntries =
+    todayDow === null
+      ? []
+      : routineEntries.filter((e) => e.dayOfWeek === todayDow);
+  const upcomingEntries = useMemo(() => {
+    if (todayDow === null || !now) return [];
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    return routineEntries
+      .filter((e) => {
+        const offset = (e.dayOfWeek - todayDow + 7) % 7;
+        if (offset === 0) return minutesOfDay(e.startTime) > nowMinutes;
+        return true;
+      })
+      .sort((a, b) => {
+        const offsetA = (a.dayOfWeek - todayDow + 7) % 7;
+        const offsetB = (b.dayOfWeek - todayDow + 7) % 7;
+        return offsetA - offsetB || a.startTime.localeCompare(b.startTime);
+      })
+      .slice(0, 3);
+  }, [routineEntries, todayDow, now]);
+
+  const totalConducted =
+    data?.attendance.courses.reduce((sum, c) => sum + c.totalConducted, 0) ?? 0;
+  const totalAttended =
+    data?.attendance.courses.reduce((sum, c) => sum + c.attended, 0) ?? 0;
+  const overallAttendance =
+    totalConducted > 0
+      ? Math.round((totalAttended / totalConducted) * 1000) / 10
+      : null;
+
+  const unreadCount = data?.notifications.unreadCount ?? 0;
+  const notifications = data?.notifications.notifications ?? [];
+  const notices = data?.notices ?? [];
+  const events = data?.events ?? [];
 
   const normalizedQuery = settingsSearch.trim().toLowerCase();
 
@@ -293,7 +395,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       section: "Account",
       tabId: "account",
       title: "Manage Account & Student Identity",
-      description: `${displayName} · ${profile.email} · ${displayStudentId}`,
+      description: `${data?.profile?.name || "Student"} · ${data?.profile?.email ?? ""} · ${data?.profile?.studentId || ""}`,
     },
     {
       id: "s-lang",
@@ -327,15 +429,9 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       id: "s-notif",
       section: "Notifications",
       tabId: "notifications",
-      title: "Notifications — nothing wired up yet",
-      description: "No class reminders or attendance alerts exist yet; nothing here sends a notification",
-    },
-    {
-      id: "s-privacy",
-      section: "Customize",
-      tabId: "customize",
-      title: "Mask CGPA on Shared Screens",
-      description: "Hide cumulative GPA figure on the home stat grid",
+      title: "Notifications — inbox",
+      description:
+        "Routine and result notifications delivered to your inbox; mark them read here",
     },
     {
       id: "s-apps",
@@ -362,12 +458,52 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       )
     : [];
 
+  if (loading) {
+    return (
+      <div className="flex flex-col gap-12">
+        <p className="type-sm text-muted">Loading your dashboard…</p>
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div className="flex flex-col gap-6">
+        <EmptyState
+          title="Your dashboard could not be loaded."
+          body={error ?? "Try again shortly."}
+        />
+        <div>
+          <button
+            type="button"
+            onClick={() => setReloadKey((k) => k + 1)}
+            className="inline-flex h-9 items-center rounded-full border border-line bg-surface px-4 type-xs font-medium text-fg transition-ui hover:bg-sunken"
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const profile = data.profile;
+  // The profile comes from the server. It must NEVER fall back to a
+  // seed identity: with no real name available the page shows
+  // "Student" and leaves ID / batch / section blank, rather than
+  // inventing one.
+  const displayName = profile.name || "Student";
+  const displayStudentId = profile.studentId || "";
+  const displayBatch = profile.batch || "";
+  const displaySection = profile.section || "";
+
   return (
     <div className="flex flex-col gap-12">
       {/* Formal Academic Header */}
       <header className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
         <div className="measure">
-          <p className="type-label">{CURRENT_TERM} · METROPOLITAN UNIVERSITY</p>
+          <p className="type-label">
+            {profile.sessionName ?? "METROPOLITAN UNIVERSITY"} · METROPOLITAN UNIVERSITY
+          </p>
           <h1 className="mt-2 type-3xl font-semibold tracking-tight text-fg">
             Academic Overview
           </h1>
@@ -375,8 +511,9 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
             {[
               displayName,
               displayStudentId ? `ID: ${displayStudentId}` : null,
-              `${CURRENT_SEMESTER} (${profile.department || "CSE"})`,
-              `${termCredits()} credits enrolled`,
+              profile.department ?? null,
+              profile.sessionName ?? null,
+              `${data.courses.totalCredits} credits enrolled`,
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -396,12 +533,28 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       {/* 3-Column Stat Grid */}
       <dl className="grid grid-cols-1 gap-px border border-line bg-line sm:grid-cols-3">
         <Stat
-          label="Cumulative CGPA"
-          value={prefs.hideCgpaOnDashboard ? "••••" : SAMPLE_CGPA.toFixed(2)}
-          note={prefs.hideCgpaOnDashboard ? "Masked in Settings · Customize" : "Based on completed semester evaluations"}
+          label="Enrolled courses"
+          value={String(data.courses.courses.length)}
+          note={
+            data.courses.courses.length === 0
+              ? "No courses enrolled yet"
+              : `${data.courses.totalCredits} credits enrolled`
+          }
         />
-        <Stat label="This term" value={String(termCredits())} note="Enrolled credit hours" />
-        <Stat label="Unread notices" value={String(unread)} note="Active bulletins" />
+        <Stat
+          label="Unread notifications"
+          value={String(unreadCount)}
+          note={unreadCount === 0 ? "Inbox is clear" : "In your inbox"}
+        />
+        <Stat
+          label="Overall attendance"
+          value={overallAttendance === null ? "—" : `${overallAttendance}%`}
+          note={
+            overallAttendance === null
+              ? "No records yet"
+              : `${totalAttended} of ${totalConducted} classes attended`
+          }
+        />
       </dl>
 
       {/* Today & Coming Up Schedule Row */}
@@ -424,22 +577,51 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
               <div className="h-12 bg-sunken" />
               <div className="h-12 bg-sunken" />
             </div>
-          ) : today.length === 0 ? (
+          ) : !data.routine.enrolled ? (
+            <div className="mt-4">
+              <EmptyState
+                title="No routine connected yet."
+                body="You have no active enrolment, so no timetable can be shown. Once the registrar enrols you, your routine will appear here."
+              />
+            </div>
+          ) : data.routine.versionNo === null ? (
+            <div className="mt-4">
+              <EmptyState
+                title="No routine published yet."
+                body="You are enrolled, but the registrar has not published a routine for this session yet."
+              />
+            </div>
+          ) : todayEntries.length === 0 ? (
             <div className="mt-4">
               <EmptyState
                 title="No classes scheduled for today."
                 body={
-                  next
-                    ? `Next class is ${courseById[next.session.courseId]?.title ?? "a class"} on ${next.start.toLocaleDateString("en-GB", { weekday: "long" })}.`
+                  upcomingEntries.length > 0
+                    ? `Next class is ${upcomingEntries[0].courseTitle ?? upcomingEntries[0].courseCode ?? "a class"} on ${upcomingEntries[0].dayName}.`
                     : "No further lectures scheduled for this week."
                 }
               />
             </div>
           ) : (
-            <ul className="mt-2">
-              {today.map((item) => (
-                <li key={item.session.id}>
-                  <ClassLine item={item} now={now} />
+            <ul className="mt-2 divide-y divide-line border-y border-line">
+              {todayEntries.map((entry, index) => (
+                <li
+                  key={`${entry.dayOfWeek}-${entry.startTime}-${entry.courseCode ?? index}`}
+                  className="grid gap-1 py-4 sm:grid-cols-[9rem_1fr]"
+                >
+                  <p className="type-sm text-muted">
+                    {formatTimeRange(entry.startTime, entry.endTime)}
+                  </p>
+                  <div>
+                    <p className="type-sm font-medium text-fg">
+                      {entry.courseTitle ?? entry.courseCode ?? "Class"}
+                    </p>
+                    <p className="type-sm text-muted">
+                      {entry.courseCode ?? ""}
+                      {entry.room ? ` · Room ${entry.room}` : ""}
+                      {entry.facultyShortForm ? ` · ${entry.facultyShortForm}` : ""}
+                    </p>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -454,32 +636,37 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
               <ChevronRight size={13} className={LIGHT_ONLY_ICON_HOVER} />
             </Link>
           </div>
-          {!now ? null : upcoming.length === 0 ? (
+          {!now ? null : !data.routine.enrolled || data.routine.versionNo === null ? (
+            <p className="mt-3 type-sm text-muted">No upcoming classes scheduled.</p>
+          ) : upcomingEntries.length === 0 ? (
             <p className="mt-3 type-sm text-muted">No upcoming classes scheduled.</p>
           ) : (
             <ul className="mt-2 divide-y divide-line border-y border-line">
-              {upcoming.map((item) => {
-                const course = courseById[item.session.courseId];
-                return (
-                  <li key={`${item.weekOffset}-${item.session.id}`} className="grid gap-1 py-4 sm:grid-cols-[9rem_1fr]">
-                    <p className="type-sm text-muted">
-                      {item.start.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" })}
+              {upcomingEntries.map((entry, index) => (
+                <li
+                  key={`${entry.dayOfWeek}-${entry.startTime}-${entry.courseCode ?? index}`}
+                  className="grid gap-1 py-4 sm:grid-cols-[9rem_1fr]"
+                >
+                  <p className="type-sm text-muted">
+                    {entry.dayName}, {entry.startTime}
+                  </p>
+                  <div>
+                    <p className="type-sm font-medium text-fg">
+                      {entry.courseTitle ?? entry.courseCode ?? "Class"}
                     </p>
-                    <div>
-                      <p className="type-sm font-medium text-fg">{course?.title}</p>
-                      <p className="type-sm text-muted">
-                        {formatRange(item.session.start, item.session.end)} · {item.session.room}
-                      </p>
-                    </div>
-                  </li>
-                );
-              })}
+                    <p className="type-sm text-muted">
+                      {formatTimeRange(entry.startTime, entry.endTime)}
+                      {entry.room ? ` · Room ${entry.room}` : ""}
+                    </p>
+                  </div>
+                </li>
+              ))}
             </ul>
           )}
         </section>
       </div>
 
-      {/* Editorial 4-Column Notices & News Section */}
+      {/* Text-only Notices Section */}
       <section className="border-t border-line pt-10">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h2 className="type-2xl text-fg">Latest notices and news</h2>
@@ -489,64 +676,45 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
           </Link>
         </div>
 
-        <div className="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-          {latestNotices.map((notice, idx) => {
-            const isUnread = !readNoticeIds.includes(notice.id);
-            const cover = NOTICE_CARD_COVERS[idx % NOTICE_CARD_COVERS.length];
-
-            return (
+        {notices.length === 0 ? (
+          <div className="mt-7">
+            <EmptyState
+              title="No notices published yet."
+              body="Notices from the university will appear here once they are published."
+            />
+          </div>
+        ) : (
+          <div className="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            {notices.map((notice) => (
               <Link
                 key={notice.id}
                 to="/notices"
                 search={{ notice: notice.id }}
-                onClick={() => {
-                  if (prefs.autoMarkNoticeRead) markNoticeRead(notice.id);
-                }}
-                className="group flex flex-col"
+                className="group flex flex-col rounded-xl border border-line bg-surface p-5 transition-ui hover:border-fg/40"
               >
-                <div className="relative aspect-[16/10] w-full overflow-hidden border border-line bg-sunken r-md">
-                  <img
-                    src={cover.image}
-                    alt=""
-                    loading="lazy"
-                    className="h-full w-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
-                  />
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/35 via-transparent to-black/15" />
-
-                  <div
-                    className={`absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium shadow-xs r-sm ${
-                      isUnread
-                        ? "bg-fg text-bg"
-                        : "border border-line bg-surface/95 text-fg backdrop-blur-xs"
-                    }`}
-                  >
-                    <span>{formatDateLabel(notice.date)}</span>
-                    <span className="opacity-50">|</span>
-                    <span>{isUnread ? "Unread" : cover.readTime}</span>
-                  </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {notice.category ? (
+                    <span className="border border-line bg-sunken px-2 py-0.5 text-[11px] text-muted r-sm">
+                      {notice.category}
+                    </span>
+                  ) : null}
+                  {notice.publishedAt ? (
+                    <span className="type-xs text-faint">
+                      {formatDateLabel(notice.publishedAt)}
+                    </span>
+                  ) : null}
                 </div>
-
-                <h3 className="mt-3.5 line-clamp-3 type-base font-medium leading-snug text-fg underline-offset-4 group-hover:underline">
+                <h3 className="mt-3 line-clamp-3 type-base font-medium leading-snug text-fg underline-offset-4 group-hover:underline">
                   {notice.title}
                 </h3>
-
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  {cover.tags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="border border-line bg-sunken px-2 py-0.5 text-[11px] text-muted r-sm"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-                </div>
+                <p className="mt-2 line-clamp-3 type-sm text-muted">{notice.body}</p>
               </Link>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* Editorial 4-Column Events Section */}
+      {/* Text-only Events Section */}
       <section className="border-t border-line pt-10">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h2 className="type-2xl text-fg">Upcoming campus events</h2>
@@ -556,133 +724,115 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
           </Link>
         </div>
 
-        <div className="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-          {soonEvents.map((event, idx) => {
-            const cover = EVENT_CARD_COVERS[idx % EVENT_CARD_COVERS.length];
-
-            return (
+        {events.length === 0 ? (
+          <div className="mt-7">
+            <EmptyState
+              title="No events published yet."
+              body="Campus events will appear here once they are published."
+            />
+          </div>
+        ) : (
+          <div className="mt-7 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            {events.map((event) => (
               <Link
                 key={event.id}
                 to="/events"
                 search={{ event: event.id }}
-                className="group flex flex-col"
+                className="group flex flex-col rounded-xl border border-line bg-surface p-5 transition-ui hover:border-fg/40"
               >
-                <div className="relative aspect-[16/10] w-full overflow-hidden border border-line bg-sunken r-md">
-                  <img
-                    src={cover.image}
-                    alt=""
-                    loading="lazy"
-                    className="h-full w-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
-                  />
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/35 via-transparent to-black/15" />
-
-                  <div className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 border border-line bg-surface/95 px-2.5 py-1 text-[11px] font-medium text-fg shadow-xs backdrop-blur-xs r-sm">
-                    <span>{formatDateLabel(event.date)}</span>
-                  </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {event.category ? (
+                    <span className="border border-line bg-sunken px-2 py-0.5 text-[11px] text-muted r-sm">
+                      {event.category}
+                    </span>
+                  ) : null}
+                  {event.startsAt ? (
+                    <span className="type-xs text-faint">
+                      {formatDateLabel(event.startsAt)}
+                    </span>
+                  ) : null}
                 </div>
-
-                <h3 className="mt-3.5 line-clamp-2 type-base font-medium leading-snug text-fg underline-offset-4 group-hover:underline">
+                <h3 className="mt-3 line-clamp-2 type-base font-medium leading-snug text-fg underline-offset-4 group-hover:underline">
                   {event.title}
                 </h3>
-
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  <span className="border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-fg r-sm">
-                    {event.venue}
-                  </span>
-                  {cover.tags.map((tag) => (
-                    <span
-                      key={tag}
-                      className="border border-line bg-sunken px-2 py-0.5 text-[11px] text-muted r-sm"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-                </div>
+                <p className="mt-2 line-clamp-3 type-sm text-muted">{event.body}</p>
+                {event.venue ? (
+                  <p className="mt-3 type-xs text-faint">{event.venue}</p>
+                ) : null}
               </Link>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* Modern Interactive Reminders Grid */}
+      {/* Notifications (replaces the demo Reminders grid) */}
       <section className="border-t border-line pt-10">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <h2 className="type-2xl text-fg">Reminders</h2>
+            <h2 className="type-2xl text-fg">Notifications</h2>
             <span className="border border-line bg-sunken px-2.5 py-0.5 type-xs font-medium text-muted r-pill tabular-nums">
-              {reminders.length - completedReminderIds.length > 0
-                ? `${reminders.length - completedReminderIds.length} pending`
-                : "All caught up"}
+              {unreadCount > 0 ? `${unreadCount} unread` : "All caught up"}
             </span>
           </div>
-          <p className="type-xs text-faint">Click the circle to mark an item complete</p>
+          {notifications.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handleMarkAllNotificationsRead()}
+              disabled={unreadCount === 0}
+              className={HOVER_BLACK_PILL}
+            >
+              <Check size={12} className={LIGHT_ONLY_ICON_HOVER} />
+              <span>Mark all as read</span>
+            </button>
+          ) : null}
         </div>
 
-        <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {reminders.map((item) => {
-            const isDone = completedReminderIds.includes(item.id);
-
-            return (
-              <div
-                key={item.id}
-                className={`flex flex-col justify-between border p-5 r-lg transition-ui ${
-                  isDone
-                    ? "border-line/60 bg-sunken/50 opacity-70"
-                    : "border-line bg-surface hover:border-fg/40"
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span
-                      className={`inline-flex items-center gap-1.5 border px-2.5 py-0.5 text-[11px] font-medium r-pill ${
-                        isDone
-                          ? "border-line bg-bg text-faint"
-                          : "border-line bg-sunken text-fg"
-                      }`}
-                    >
+        {notifications.length === 0 ? (
+          <div className="mt-6">
+            <EmptyState
+              title="No notifications yet."
+              body="Routine and result notifications will appear here once the university publishes something for you."
+            />
+          </div>
+        ) : (
+          <ul className="mt-6 divide-y divide-line border-y border-line">
+            {notifications.map((item) => (
+              <li key={item.id} className="flex items-start justify-between gap-4 py-4">
+                <div className="min-w-0">
+                  <p className="flex items-center gap-2 type-sm font-medium text-fg">
+                    {!item.isRead ? (
                       <span
-                        className={`size-1.5 r-pill ${isDone ? "bg-faint" : "bg-fg"}`}
-                        aria-hidden
+                        className="size-2 shrink-0 rounded-full bg-fg"
+                        aria-label="Unread"
                       />
-                      {isDone ? "Completed" : "Action item"}
-                    </span>
-
-                    <button
-                      type="button"
-                      onClick={() => toggleReminder(item.id)}
-                      aria-pressed={isDone}
-                      aria-label={isDone ? `Mark "${item.title}" as pending` : `Mark "${item.title}" as done`}
-                      className={`inline-flex size-7 items-center justify-center border r-pill transition-ui ${
-                        isDone
-                          ? "border-fg bg-fg text-bg"
-                          : `border-line bg-bg text-transparent hover:bg-sunken ${LIGHT_ONLY_BLACK_HOVER}`
-                      }`}
-                    >
-                      <Check size={14} strokeWidth={2.25} />
-                    </button>
-                  </div>
-
-                  <h3
-                    className={`mt-4 type-base font-medium leading-snug ${
-                      isDone ? "line-through text-muted" : "text-fg"
-                    }`}
+                    ) : null}
+                    <span className="truncate">{item.title}</span>
+                  </p>
+                  <p className="mt-1 type-sm text-muted">{item.body}</p>
+                  {item.createdAt ? (
+                    <p className="mt-1 type-xs text-faint">
+                      {formatDateLabel(item.createdAt)}
+                    </p>
+                  ) : null}
+                </div>
+                {!item.isRead ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleMarkNotificationRead(item.id)}
+                    className={`${HOVER_BLACK_PILL} shrink-0`}
                   >
-                    {item.title}
-                  </h3>
-                  <p className="mt-1.5 type-sm text-muted">{item.detail}</p>
-                </div>
-
-                <div className="mt-5 flex items-center justify-between border-t border-line/70 pt-3.5">
-                  <span className="type-xs text-faint">{isDone ? "Done" : "Workspace shortcut"}</span>
-                  <Link to={item.href} className={HOVER_BLACK_PILL}>
-                    <span>Open</span>
-                    <ArrowUpRight size={12} strokeWidth={1.75} className={LIGHT_ONLY_ICON_HOVER} />
-                  </Link>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+                    <span>Mark read</span>
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="mt-4">
+          <Link to="/notifications" className="type-sm font-medium text-fg underline underline-offset-4">
+            View all notifications
+          </Link>
+        </p>
       </section>
 
       {/* =========================================================
@@ -780,7 +930,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                       <div className="rounded-xl border border-line bg-bg/50 p-6 text-center">
                         <p className="type-sm font-medium text-fg">No matching settings</p>
                         <p className="mt-1 type-xs text-muted">
-                          Try searching for theme, notifications, calendar, CGPA, or backup.
+                          Try searching for theme, notifications, language, or backup.
                         </p>
                       </div>
                     ) : (
@@ -821,20 +971,12 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                       <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-bg/50">
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
                           <div className="flex items-center gap-3">
-                            {profile.photoDataUrl ? (
-                              <img
-                                src={profile.photoDataUrl}
-                                alt={displayName}
-                                className="size-10 rounded-full border border-line object-cover"
-                              />
-                            ) : (
-                              <div className="flex size-10 items-center justify-center rounded-full border border-line bg-sunken type-sm font-medium text-fg">
-                                MU
-                              </div>
-                            )}
+                            <div className="flex size-10 items-center justify-center rounded-full border border-line bg-sunken type-sm font-medium text-fg">
+                              {displayName === "Student" ? "MU" : initials(displayName)}
+                            </div>
                             <div>
                               <p className="type-sm font-medium text-fg">{displayName}</p>
-                              <p className="type-xs text-muted">{profile.email}</p>
+                              <p className="type-xs text-muted">{profile.email ?? "—"}</p>
                             </div>
                           </div>
 
@@ -849,14 +991,12 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                             </Link>
                             <button
                               type="button"
-                              onClick={() => {
-                                handleSettingsOpenChange(false);
-                                toast("Signed out from session.");
-                              }}
+                              onClick={() => void handleSignOut()}
+                              disabled={signingOut}
                               className={HOVER_BLACK_PILL}
                             >
                               <LogOut size={12} strokeWidth={1.75} className={LIGHT_ONLY_ICON_HOVER} />
-                              <span>Sign out</span>
+                              <span>{signingOut ? "Signing out…" : "Sign out"}</span>
                             </button>
                           </div>
                         </div>
@@ -869,15 +1009,14 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                               {displayBatch || "—"} (Sec {displaySection || "—"})
                             </p>
                           </div>
-                          <span className={HOVER_BLACK_PILL}>
-                            <Check size={12} strokeWidth={2} className={LIGHT_ONLY_ICON_HOVER} />
-                            <span>Verified</span>
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3.5 py-1.5 type-xs font-medium text-fg">
+                            {profile.status ?? "—"}
                           </span>
                         </div>
 
                         <div className="flex items-center justify-between gap-4 px-4 py-3.5">
                           <p className="type-sm font-medium text-fg">Department</p>
-                          <p className="type-sm text-muted">{profile.department || "Computer Science & Engineering"}</p>
+                          <p className="type-sm text-muted">{profile.department ?? "—"}</p>
                         </div>
                       </div>
                     </div>
@@ -914,9 +1053,13 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
                           <div>
                             <p className="type-sm font-medium text-fg">
-                              {CURRENT_SEMESTER} · {CURRENT_TERM}
+                              {profile.sessionName ?? "No session yet"}
                             </p>
-                            <p className="type-xs text-muted">{profile.program}</p>
+                            <p className="type-xs text-muted">
+                              {profile.enrolled
+                                ? `${data.courses.courses.length} courses · ${data.courses.totalCredits} credits enrolled`
+                                : "Not enrolled yet"}
+                            </p>
                           </div>
                           <Link
                             to="/academics"
@@ -1029,14 +1172,47 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                 {/* 4. NOTIFICATIONS TAB */}
                 {!normalizedQuery && activeSettingsTab === "notifications" ? (
                   <div className="mt-5 space-y-5">
-                    {/* No reminders are wired up: the class-reminder /
-                        attendance-warning toggles and the browser
-                        notification prompt were removed 2026-11-28 —
-                        they implied alerts this app never sends. */}
-                    <EmptyState
-                      title="No reminders yet."
-                      body="Nothing in this app sends class or attendance alerts yet, so there is nothing to turn on here. Notices on this device are still marked read from the Notices page."
-                    />
+                    <div>
+                      <p className="mb-2 type-xs font-medium text-muted">Inbox</p>
+                      <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-bg/50">
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div>
+                            <p className="type-sm font-medium text-fg">
+                              {unreadCount} unread notification{unreadCount === 1 ? "" : "s"}
+                            </p>
+                            <p className="type-xs text-muted">
+                              {notifications.length} notification{notifications.length === 1 ? "" : "s"} in
+                              your inbox, from routine and result publications.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkAllNotificationsRead()}
+                            disabled={unreadCount === 0}
+                            className={HOVER_BLACK_PILL}
+                          >
+                            <Check size={12} className={LIGHT_ONLY_ICON_HOVER} />
+                            <span>Mark all as read</span>
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div>
+                            <p className="type-sm font-medium text-fg">View inbox</p>
+                            <p className="type-xs text-muted">
+                              Open the full notifications page
+                            </p>
+                          </div>
+                          <Link
+                            to="/notifications"
+                            onClick={() => handleSettingsOpenChange(false)}
+                            className={HOVER_BLACK_PILL}
+                          >
+                            <span>Open inbox</span>
+                            <ArrowUpRight size={12} className={LIGHT_ONLY_ICON_HOVER} />
+                          </Link>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 ) : null}
 
@@ -1046,13 +1222,6 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                     <div>
                       <p className="mb-2 type-xs font-medium text-muted">Home Display</p>
                       <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-bg/50">
-                        <ModalToggleRow
-                          title="Mask CGPA on home"
-                          description="Hide cumulative GPA figure when sharing your screen"
-                          checked={prefs.hideCgpaOnDashboard}
-                          onChange={(checked) => updatePref("hideCgpaOnDashboard", checked)}
-                        />
-
                         <ModalToggleRow
                           title="Confirm before resetting storage"
                           description="Ask before clearing local browser preferences"
@@ -1089,7 +1258,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
                           <div>
                             <p className="type-sm font-medium text-fg">Export workspace JSON</p>
-                            <p className="type-xs text-muted">Save profile edits and preferences</p>
+                            <p className="type-xs text-muted">Save your dashboard data and preferences</p>
                           </div>
                           <button
                             type="button"
@@ -1103,14 +1272,15 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
 
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
                           <div>
-                            <p className="type-sm font-medium text-fg">Mark all notices read</p>
+                            <p className="type-sm font-medium text-fg">Mark all notifications read</p>
                             <p className="type-xs text-muted">
-                              {readNoticeIds.length}/{notices.length} notices read
+                              {unreadCount} unread · {notifications.length} total
                             </p>
                           </div>
                           <button
                             type="button"
-                            onClick={handleMarkAllNoticesRead}
+                            onClick={() => void handleMarkAllNotificationsRead()}
+                            disabled={unreadCount === 0}
                             className={HOVER_BLACK_PILL}
                           >
                             <Check size={12} className={LIGHT_ONLY_ICON_HOVER} />
@@ -1194,14 +1364,69 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
               </div>
             </div>
 
-            {/* The sample weekly timetable and faculty directory were
-                removed 2026-11-28: they were hardcoded demo data, not a
-                real routine. The routine page shows the same empty state. */}
             <div className="mt-6">
-              <EmptyState
-                title="No routine connected yet."
-                body="Your class timetable is not connected yet. Once the registrar publishes a routine, it will appear here and on the Routine page."
-              />
+              {!data.routine.enrolled ? (
+                <EmptyState
+                  title="No routine connected yet."
+                  body="You have no active enrolment, so no timetable can be shown. Once the registrar enrols you in a batch and section and publishes a routine, it will appear here and on the Routine page."
+                />
+              ) : data.routine.versionNo === null ? (
+                <EmptyState
+                  title="No routine published yet."
+                  body="You are enrolled, but the registrar has not published a routine for this session yet."
+                />
+              ) : routineEntries.length === 0 ? (
+                <EmptyState
+                  title="No classes in the published routine."
+                  body={`The current routine (version ${data.routine.versionNo}) has no classes for your batch and section.`}
+                />
+              ) : (
+                <div className="space-y-6">
+                  <p className="type-sm text-muted">
+                    Batch {data.routine.batchNo ?? "—"} · Section {data.routine.section ?? "—"}
+                    {data.routine.sessionName ? ` · ${data.routine.sessionName}` : ""}
+                    {` · Routine version ${data.routine.versionNo}`}
+                    {data.routine.publishedAt
+                      ? ` · published ${formatDateLabel(data.routine.publishedAt)}`
+                      : ""}
+                  </p>
+                  {DAY_NAMES.map((day, dayIndex) => {
+                    const dayEntries = routineEntries.filter(
+                      (e) => e.dayOfWeek === dayIndex,
+                    );
+                    if (dayEntries.length === 0) return null;
+                    return (
+                      <div key={day}>
+                        <h3 className="type-base font-medium text-fg">{day}</h3>
+                        <ul className="mt-2 divide-y divide-line border-y border-line">
+                          {dayEntries.map((entry, index) => (
+                            <li
+                              key={`${entry.startTime}-${entry.courseCode ?? index}`}
+                              className="grid gap-1 py-3 sm:grid-cols-[9rem_1fr]"
+                            >
+                              <p className="type-sm text-muted">
+                                {formatTimeRange(entry.startTime, entry.endTime)}
+                              </p>
+                              <div>
+                                <p className="type-sm font-medium text-fg">
+                                  {entry.courseTitle ?? entry.courseCode ?? "Class"}
+                                </p>
+                                <p className="type-sm text-muted">
+                                  {entry.courseCode ?? ""}
+                                  {entry.room ? ` · Room ${entry.room}` : ""}
+                                  {entry.facultyShortForm
+                                    ? ` · ${entry.facultyShortForm}`
+                                    : ""}
+                                </p>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </Dialog.Content>
         </Dialog.Portal>

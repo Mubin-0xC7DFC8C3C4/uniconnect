@@ -1,0 +1,221 @@
+/**
+ * Phase 2F pending-enrollment resolution tests (D-10).
+ *
+ * `resolvePendingEnrollment` (reads the batch + section from the
+ * student's latest application record and enrols via the standalone
+ * writer) and `resolvePendingEnrollmentImpl` (admin-guarded + audited,
+ * refuses rejected/suspended profiles).
+ *
+ * Real throwaway PGlite; synthetic data only. The approval
+ * transaction's own enrollment CTE is pinned by source in
+ * `review.server.test.ts` and proven end-to-end by harness H-26.
+ */
+import { describe, it, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { createTestPglite } from "../test-pglite.ts";
+import type { PGlite } from "@electric-sql/pglite";
+import type { DbPort } from "../registration/register.server.ts";
+import {
+  EnrollmentError,
+  resolvePendingEnrollment,
+  resolvePendingEnrollmentImpl,
+} from "./enrollments.server.ts";
+
+async function seed(pg: PGlite): Promise<void> {
+  await pg.exec(
+    `insert into "user"(id, name, email, "emailVerified") values
+      ('admin-1','Admin One','admin@e2e-test.example', true),
+      ('stu-1','Student One','one@e2e-test.example', true),
+      ('stu-2','Student Two','two@e2e-test.example', true),
+      ('stu-3','Student Three','three@e2e-test.example', true),
+      ('stu-4','Student Four','four@e2e-test.example', true);
+     insert into admin_roles (user_id, role, university, granted_by)
+       values ('admin-1','platform_admin', null, null);
+     insert into student_profiles(user_id, full_name, phone, personal_email, student_id, status)
+       values ('stu-1','Student One','01000000001','one@e2e-test.example','232-115-001','active'),
+              ('stu-2','Student Two','01000000002','two@e2e-test.example','232-115-002','active'),
+              ('stu-3','Student Three','01000000003','three@e2e-test.example','232-115-003','rejected'),
+              ('stu-4','Student Four','01000000004','four@e2e-test.example','232-115-004','suspended');
+     insert into departments(id, name, code) values ('d1','CSE','CSE');
+     insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
+     insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th'), ('b61','p1',61,'61st');
+     insert into sections(id, batch_id, name) values ('s60a','b60','A'), ('s61a','b61','A');
+     insert into academic_sessions(id, name, term, year, status)
+       values ('as1','Autumn 2026','Autumn',2026,'active');
+     insert into courses(id, code, title, short_form) values
+       ('c-ai','CSE-421','Artificial Intelligence','AI'),
+       ('c-dsp','CSE-134','Data Structures Lab','DSP');
+     insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id)
+       values ('o-ai','c-ai','as1','b60','s60a'),
+              ('o-dsp','c-dsp','as1','b60','s60a');
+     -- stu-1: approved with a selection for 60/A (offerings exist).
+     -- stu-2: approved with a selection for 61/A (no offerings yet).
+     -- stu-3: rejected with a selection for 60/A.
+     -- stu-4: suspended, no selection at all.
+     insert into verification_requests(id, user_id, status, submitted_at, academic_selection) values
+       ('req-1','stu-1','approved', now() - interval '2 days', '{"departmentId":"d1","batchId":"b60","sectionId":"s60a","departmentName":"CSE","batchNo":60,"batchName":"60th","sectionName":"A"}'::jsonb),
+       ('req-2','stu-2','approved', now() - interval '2 days', '{"departmentId":"d1","batchId":"b61","sectionId":"s61a","departmentName":"CSE","batchNo":61,"batchName":"61st","sectionName":"A"}'::jsonb),
+       ('req-3','stu-3','rejected', now() - interval '2 days', '{"departmentId":"d1","batchId":"b60","sectionId":"s60a","departmentName":"CSE","batchNo":60,"batchName":"60th","sectionName":"A"}'::jsonb),
+       ('req-4','stu-4','approved', now() - interval '2 days', '{}'::jsonb)`,
+  );
+}
+
+describe("resolvePendingEnrollment", () => {
+  let pg: PGlite;
+  let db: DbPort;
+  beforeEach(async () => {
+    ({ pg } = await createTestPglite());
+    await seed(pg);
+    db = {
+      query: async (text, params = []) => (await pg.query(text, params)).rows as Record<string, unknown>[],
+    };
+  });
+
+  it("resolves from the stored selection: one enrollment per ACTIVE-session offering", async () => {
+    const result = await resolvePendingEnrollment(db, { studentUserId: "stu-1" });
+    assert.equal(result.batchId, "b60");
+    assert.equal(result.sectionId, "s60a");
+    assert.deepEqual(result.createdOfferingIds.sort(), ["o-ai", "o-dsp"]);
+    assert.deepEqual(result.alreadyEnrolledOfferingIds, []);
+    assert.equal(result.enrollmentPending, false);
+    const rows = await pg.query<{ course_offering_id: string }>(
+      `select course_offering_id from enrollments where student_user_id = 'stu-1' order by course_offering_id`,
+    );
+    assert.deepEqual(
+      rows.rows.map((r) => r.course_offering_id),
+      ["o-ai", "o-dsp"],
+    );
+  });
+
+  it("is idempotent: a second resolution reports already-enrolled, creates nothing", async () => {
+    await resolvePendingEnrollment(db, { studentUserId: "stu-1" });
+    const again = await resolvePendingEnrollment(db, { studentUserId: "stu-1" });
+    assert.deepEqual(again.createdOfferingIds, []);
+    assert.deepEqual(again.alreadyEnrolledOfferingIds.sort(), ["o-ai", "o-dsp"]);
+    assert.equal(again.enrollmentPending, false);
+    const rows = await pg.query<{ n: number }>(
+      `select count(*)::int as n from enrollments where student_user_id = 'stu-1'`,
+    );
+    assert.equal(rows.rows[0].n, 2);
+  });
+
+  it("invents nothing when the batch+section has no offerings: pending stays true", async () => {
+    const result = await resolvePendingEnrollment(db, { studentUserId: "stu-2" });
+    assert.equal(result.batchId, "b61");
+    assert.deepEqual(result.createdOfferingIds, []);
+    assert.equal(result.enrollmentPending, true);
+    const rows = await pg.query<{ n: number }>(`select count(*)::int as n from enrollments`);
+    assert.equal(rows.rows[0].n, 0);
+  });
+
+  it("resolves the same student once the offering is created (pending -> enrolled)", async () => {
+    const before = await resolvePendingEnrollment(db, { studentUserId: "stu-2" });
+    assert.equal(before.enrollmentPending, true);
+    await pg.exec(
+      `insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id)
+       values ('o-61ai','c-ai','as1','b61','s61a')`,
+    );
+    const after = await resolvePendingEnrollment(db, { studentUserId: "stu-2" });
+    assert.deepEqual(after.createdOfferingIds, ["o-61ai"]);
+    assert.equal(after.enrollmentPending, false);
+  });
+
+  it("404 when the student has no batch and section on file", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollment(db, { studentUserId: "stu-4" }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).code, "NO_SELECTION");
+        assert.equal((err as EnrollmentError).status, 404);
+        return true;
+      },
+    );
+  });
+
+  it("404 for an unknown student", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollment(db, { studentUserId: "stu-nope" }),
+      /student not found/i,
+    );
+  });
+});
+
+describe("resolvePendingEnrollmentImpl (admin-guarded + audited)", () => {
+  let pg: PGlite;
+  let db: DbPort;
+  beforeEach(async () => {
+    ({ pg } = await createTestPglite());
+    await seed(pg);
+    db = {
+      query: async (text, params = []) => (await pg.query(text, params)).rows as Record<string, unknown>[],
+    };
+  });
+
+  it("creates the enrollments and writes one enrollment.resolved audit row", async () => {
+    const result = await resolvePendingEnrollmentImpl(
+      { studentUserId: "stu-1" },
+      "admin-1",
+      { db },
+    );
+    assert.deepEqual(result.createdOfferingIds.sort(), ["o-ai", "o-dsp"]);
+    const audit = await pg.query<{ action: string; actor_user_id: string }>(
+      `select action, actor_user_id from audit_logs where target_user_id = 'stu-1' order by created_at desc limit 1`,
+    );
+    assert.equal(audit.rows.length, 1);
+    assert.equal(audit.rows[0].action, "enrollment.resolved");
+    assert.equal(audit.rows[0].actor_user_id, "admin-1");
+  });
+
+  it("audits even a resolution that creates nothing (still pending)", async () => {
+    const result = await resolvePendingEnrollmentImpl(
+      { studentUserId: "stu-2" },
+      "admin-1",
+      { db },
+    );
+    assert.equal(result.enrollmentPending, true);
+    const audit = await pg.query<{ n: number }>(
+      `select count(*)::int as n from audit_logs where action = 'enrollment.resolved' and target_user_id = 'stu-2'`,
+    );
+    assert.equal(audit.rows[0].n, 1);
+  });
+
+  it("403 for a non-admin caller", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollmentImpl({ studentUserId: "stu-1" }, "stu-2", { db }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).status, 403);
+        return true;
+      },
+    );
+    const rows = await pg.query<{ n: number }>(`select count(*)::int as n from enrollments`);
+    assert.equal(rows.rows[0].n, 0);
+  });
+
+  it("409 for a rejected student: the lifecycle is untouched by resolution", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollmentImpl({ studentUserId: "stu-3" }, "admin-1", { db }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).code, "NOT_RESOLVABLE");
+        assert.equal((err as EnrollmentError).status, 409);
+        return true;
+      },
+    );
+    const rows = await pg.query<{ n: number }>(
+      `select count(*)::int as n from enrollments where student_user_id = 'stu-3'`,
+    );
+    assert.equal(rows.rows[0].n, 0);
+  });
+
+  it("409 for a suspended student: enrollments untouched", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollmentImpl({ studentUserId: "stu-4" }, "admin-1", { db }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).code, "NOT_RESOLVABLE");
+        return true;
+      },
+    );
+  });
+});

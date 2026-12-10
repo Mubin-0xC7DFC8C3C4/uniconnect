@@ -638,3 +638,95 @@ describe("session gate — devMode alone never opens the admin area (source pin)
     );
   });
 });
+
+// ── (9) Phase 2a: Batch/Section on the application + enrollment at approval ──
+// Source pins — `review.server.ts` cannot be imported under node:test
+// (the `@/` alias); the behaviour is therefore pinned by source, as in
+// sections 3/3b. The live behaviour is covered by
+// `src/lib/admin/enrollments.test.ts` (the writer module) and
+// `src/lib/registration/academic-selection.test.ts` (storage).
+
+const adminReviewDetailSrc = readFileSync(
+  new URL("../../components/admin/admin-review-detail.tsx", import.meta.url),
+  "utf8",
+);
+
+describe("getApplicationImpl — submitted Batch/Section + live enrollment count (A5/A6)", () => {
+  it("the detail loader selects vr.academic_selection and parses it defensively", () => {
+    const block = functionBlock(reviewServerSrc, "getApplicationImpl");
+    assert.ok(
+      block.includes("vr.academic_selection"),
+      "the detail query must read the selection from the application record",
+    );
+    assert.ok(
+      block.includes("parseStoredAcademicSelection(row.academic_selection)"),
+      "the raw jsonb must be parsed defensively (null for {} / missing fields)",
+    );
+    assert.ok(
+      block.includes("enrollmentPending: academicSelection !== null && enrollmentCount === 0"),
+      "enrollmentPending must be true exactly when a selection exists but no enrollment does",
+    );
+  });
+
+  it("the detail loader counts live enrollments for the student", () => {
+    const block = functionBlock(reviewServerSrc, "getApplicationImpl");
+    assert.ok(
+      block.includes("select count(*)::int as n from enrollments where student_user_id = $1"),
+      "the count must come from the authoritative enrollments table, not a profile cache",
+    );
+  });
+
+  it("the admin detail panel displays Section and the Enrolment state", () => {
+    assert.ok(
+      adminReviewDetailSrc.includes('["Section", application.academicSelection?.sectionName ?? null]'),
+      "the review detail must show the submitted section",
+    );
+    assert.ok(
+      adminReviewDetailSrc.includes("Enrolment pending — no offering yet for this batch and section in the active session"),
+      "a submitted selection with no enrollment must say enrolment is pending (D-10)",
+    );
+  });
+});
+
+describe("decideApplicationImpl — enrollment is created by the approval transaction (A6)", () => {
+  it("the decision statement has an enrollment CTE gated on approval", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    assert.ok(block.includes("enrollment as ("), "the decision must include an enrollment CTE");
+    assert.ok(
+      block.includes("insert into enrollments (student_user_id, course_offering_id, batch_id, section_id)"),
+      "the CTE must insert into the authoritative enrollments table",
+    );
+    assert.ok(
+      block.includes("vr.academic_selection ->> 'batchId'"),
+      "the CTE must read the batch from the application record's selection",
+    );
+    assert.ok(
+      block.includes("vr.academic_selection ->> 'sectionId'"),
+      "the CTE must read the section from the application record's selection",
+    );
+    assert.ok(
+      block.includes("join academic_sessions s") &&
+        block.includes("on s.id = o.academic_session_id and s.status = 'active'"),
+      "enrollment must only use offerings of the ACTIVE session",
+    );
+    assert.ok(
+      block.includes("where $2 = 'approved'"),
+      "the enrollment insert must be gated on approval (rejections enrol nobody)",
+    );
+    assert.ok(
+      block.includes("on conflict (student_user_id, course_offering_id) do nothing"),
+      "the enrollment insert must be idempotent on re-decision",
+    );
+    assert.ok(
+      block.includes("(select count(*)::int from enrollment) as enrollments_created"),
+      "the decision must report how many enrollments it created",
+    );
+  });
+
+  it("the DecideResult carries the enrollment outcome on every return path", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    assert.ok(block.includes("enrollmentsCreated"), "DecideResult must carry enrollmentsCreated");
+    assert.ok(block.includes("enrollmentPending"), "DecideResult must carry enrollmentPending (D-10)");
+  });
+});
+

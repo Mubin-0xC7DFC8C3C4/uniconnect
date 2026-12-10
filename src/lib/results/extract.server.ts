@@ -263,6 +263,42 @@ export function parseGradeCell(text: string): {
       ambiguous: false,
     };
   }
+  // Grade point with the decimal point lost by OCR ("325" -> 3.25,
+  // "25" -> 2.50, "375" -> 3.75, "400" -> 4.00). Only values on the
+  // printed scale are repaired; anything else stays ambiguous.
+  // Every repair is flagged ambiguous so Admin still reviews it.
+  const missingDecimal = /^(\d{2,3})$/.exec(t);
+  if (missingDecimal) {
+    const digits = missingDecimal[1];
+    const value = Number(digits) / (digits.length === 3 ? 100 : 10);
+    const known = [4, 3.75, 3.5, 3.25, 3, 2.75, 2.5, 2.25, 2, 0];
+    if (known.includes(value)) {
+      return { letterGrade: null, status: "regular", gradePoint: value.toFixed(2), ambiguous: true };
+    }
+  }
+  // LG/GP order flip inside one cell ("+ A", "A-3.5", "3.5A-"): the
+  // cell holds both tokens. Return both — the caller merges them
+  // into the record — flagged ambiguous, never silently re-ordered
+  // into a clean grade.
+  const gradeToken = /([A-F][+-]?(?:\*?\([RS]\))?)/.exec(t);
+  const pointToken = /(\d(?:\.\d{1,2})?)/.exec(t);
+  if (gradeToken && pointToken) {
+    const gm = GRADE_RE.exec(gradeToken[1]);
+    const point = Number(pointToken[1]);
+    if (gm && Number.isFinite(point) && point >= 0 && point <= 4) {
+      return {
+        letterGrade: gm[1],
+        status: gm[2] === "R" ? "retake" : gm[2] === "S" ? "supplementary" : "regular",
+        gradePoint: pointToken[1],
+        ambiguous: true,
+      };
+    }
+  }
+  // "+" printed before the letter ("+ A" -> "A+").
+  const plusFirst = /^\+([A-F][+-]?)$/.exec(t);
+  if (plusFirst) {
+    return { letterGrade: `${plusFirst[1]}+`, status: "regular", gradePoint: null, ambiguous: true };
+  }
   // Common OCR confusions: "F*(S)" read as "F*(5)" / "F*(8)", "A-" as "A_",
   // "+" read as "t" ("Bt" -> "B+", "At+" -> "A+"), and the retake /
   // supplementary marker mangled ("FXR)", "FAR)", "FR)" -> "F*(R)").
@@ -397,10 +433,36 @@ async function processPage(
     }
     const rollWords = await ocrWords(rollImg, "7");
     const rollText = wordsToText(rollWords);
-    const rollMatch = ROLL_RE.exec(rollText);
+    // A Roll Number wrapped across text fragments ("232-115- 149")
+    // does not match ROLL_RE with the space in place. Retry on the
+    // whitespace-stripped text; a repair is flagged ambiguous on the
+    // row's records below, never silently accepted.
+    let rollMatch = ROLL_RE.exec(rollText);
+    let rollWrapped = false;
+    if (!rollMatch) {
+      rollMatch = ROLL_RE.exec(rollText.replace(/[\s|]+/g, ""));
+      rollWrapped = Boolean(rollMatch);
+      if (rollWrapped) {
+        warnings.push(`page ${pageNo} row ${r - dataStart + 1}: roll number wrapped across fragments ("${rollText.trim()}") — repaired, needs Admin review`);
+      }
+    }
     if (!rollMatch) {
       warnings.push(`page ${pageNo} row ${r - dataStart + 1}: roll number not readable ("${rollText.trim()}") — row skipped`);
       continue;
+    }
+    // Multi-row cell grouping: several students' values stacked in
+    // one row band. The band's first roll is kept (below) but every
+    // record from the band is flagged ambiguous so the publish gate
+    // blocks until Admin reviews — the extra rolls are never silently
+    // dropped, and never silently assigned to the first roll.
+    const rollsInBand = [
+      ...new Set(
+        [...rollText.matchAll(/\d{3}-\d{3}-\d{3}/g)].map((mm) => mm[1]),
+      ),
+    ];
+    const multiRollBand = rollsInBand.length > 1;
+    if (multiRollBand) {
+      warnings.push(`page ${pageNo} row ${r - dataStart + 1}: ${rollsInBand.length} roll numbers in one row band (${rollsInBand.join(", ")}) — records flagged ambiguous for Admin review`);
     }
     const studentIdRaw = rollMatch[1];
     for (let j = 0; j < courses.length; j += 1) {
@@ -410,7 +472,7 @@ async function processPage(
       let gradePoint: string | null = null;
       let status: "regular" | "retake" | "supplementary" = "regular";
       let confidence: number | null = null;
-      let ambiguous = false;
+      let ambiguous = rollWrapped || multiRollBand;
       let anyInk = false;
       // LG cell — trimmed to its ink (see trimCellToInk).
       const lgInk = darkPixelCount(image, lgX0 + 4, y0 + 3, lgX1 - 4, y1 - 3);
@@ -427,6 +489,10 @@ async function processPage(
           const parsed = parseGradeCell(lgText);
           letterGrade = parsed.letterGrade;
           status = parsed.status;
+          // LG/GP order flip inside the LG cell ("A- 3.5"): the cell
+          // also carried the point — keep it, flagged ambiguous by
+          // the parser.
+          if (parsed.gradePoint !== null) gradePoint = parsed.gradePoint;
           if (parsed.ambiguous) ambiguous = true;
           if (parsed.letterGrade === null && lgText.trim() !== "") {
             ambiguous = true;
@@ -448,6 +514,13 @@ async function processPage(
           if (confs.length > 0) confidence = confidence === null ? Math.min(...confs) : Math.min(confidence, ...confs);
           const parsed = parseGradeCell(gpText);
           gradePoint = parsed.gradePoint;
+          // LG/GP order flip inside the GP cell ("3.5 A-"): the cell
+          // also carried the letter — keep it, flagged ambiguous by
+          // the parser.
+          if (parsed.letterGrade !== null) {
+            letterGrade = parsed.letterGrade;
+            status = parsed.status;
+          }
           if (parsed.ambiguous) ambiguous = true;
           if (parsed.gradePoint === null && gpText.trim() !== "") {
             ambiguous = true;

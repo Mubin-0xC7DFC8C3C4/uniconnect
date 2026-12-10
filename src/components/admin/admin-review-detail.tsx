@@ -19,6 +19,7 @@ import {
   fetchIdImageBytes,
   claimApplication,
   resendActivationLink,
+  resolvePendingEnrollment,
   type ApplicationDetail,
   type AuditLogEntry,
 } from "@/lib/admin-review";
@@ -239,6 +240,7 @@ export function AdminReviewDetail({
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
+  const [resolvingEnrollment, setResolvingEnrollment] = useState(false);
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
 
   // Reset the decision form whenever a different application is opened.
@@ -352,6 +354,38 @@ export function AdminReviewDetail({
     }
   }
 
+  /**
+   * Phase 2F (D-10): resolve a pending enrolment for an APPROVED
+   * application — enrol the student in every offering of the batch +
+   * section on this application, in the ACTIVE session. Offered only
+   * when the approval created no enrolment (no offering existed yet);
+   * the approval itself already creates enrolments when offerings
+   * exist, so this button never appears for a pending application.
+   * A resolution that still creates nothing (no offering yet) reports
+   * honestly and leaves the pending state in place.
+   */
+  async function handleResolveEnrollment() {
+    if (!application) return;
+    setResolvingEnrollment(true);
+    try {
+      const result = await resolvePendingEnrollment(application.userId);
+      if (result.enrollmentPending) {
+        toast.error(
+          "Still no offering for this batch and section in the active session — enrolment stays pending.",
+        );
+      } else {
+        toast.success(
+          `Enrolment resolved — ${result.createdOfferingIds.length} course${result.createdOfferingIds.length === 1 ? "" : "s"} enrolled${result.alreadyEnrolledOfferingIds.length > 0 ? ` (${result.alreadyEnrolledOfferingIds.length} already enrolled)` : ""}.`,
+        );
+      }
+      onDecided();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not resolve the enrolment.");
+    } finally {
+      setResolvingEnrollment(false);
+    }
+  }
+
   const fields: Array<[string, string | null]> = [
     ["Full name", application.name],
     ["Email", application.email],
@@ -359,6 +393,22 @@ export function AdminReviewDetail({
     ["University", application.university],
     ["Department", application.department],
     ["Batch", application.batch],
+    // Phase 2a (A5): the submitted Batch + Section from the
+    // application record — the free-text "Batch" above is the
+    // profile's display column; the selection below is what the
+    // approval enrols from. "—" when the application predates
+    // collection (no selection was collected, none invented).
+    ["Section", application.academicSelection?.sectionName ?? null],
+    [
+      "Enrolment",
+      application.academicSelection
+        ? application.enrollmentCount > 0
+          ? `Enrolled in ${application.enrollmentCount} course${application.enrollmentCount === 1 ? "" : "s"}`
+          : application.enrollmentPending
+            ? "Enrolment pending — no offering yet for this batch and section in the active session"
+            : "Not enrolled yet"
+        : "Batch and section not submitted",
+    ],
     ["Student ID", application.studentId],
     ["Address", application.address],
   ];
@@ -414,6 +464,35 @@ export function AdminReviewDetail({
               ))}
             </dl>
           </section>
+
+          {/* Enrolment resolution (Phase 2F, D-10) — only for an
+              APPROVED application whose approval created no enrolment
+              (no offering existed yet). The approval itself enrols
+              when offerings exist; this button resolves the pending
+              state once the offering is created. */}
+          {application.status === "approved" && application.enrollmentPending ? (
+            <section>
+              <h3 className="type-xs font-semibold uppercase tracking-wider text-muted mb-2">
+                Enrolment Pending
+              </h3>
+              <div className="rounded-lg border border-amber-500/30 bg-amber-50 px-3 py-3 space-y-2 dark:bg-amber-950/40">
+                <p className="type-sm text-fg">
+                  No offering exists yet for batch{" "}
+                  {application.academicSelection?.batchLabel ?? "—"} in the
+                  active session, so no enrolment was created at approval.
+                  Resolve it once the offering is created — the student is
+                  enrolled in every offering of that batch and section.
+                </p>
+                <Button
+                  variant="secondary"
+                  onClick={handleResolveEnrollment}
+                  disabled={resolvingEnrollment}
+                >
+                  {resolvingEnrollment ? "Resolving…" : "Resolve enrolment"}
+                </Button>
+              </div>
+            </section>
+          ) : null}
 
           {/* ID images — authorized endpoint only */}
           <section>

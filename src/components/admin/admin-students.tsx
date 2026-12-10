@@ -12,7 +12,7 @@ import {
   type StudentDetail,
   type StudentListResult,
 } from "@/lib/admin/control-center";
-import { fetchIdImage, fetchIdImageBytes } from "@/lib/admin-review";
+import { fetchIdImage, fetchIdImageBytes, resolvePendingEnrollment } from "@/lib/admin-review";
 
 const STATUS_OPTIONS = [
   { value: "all", label: "All statuses" },
@@ -57,6 +57,7 @@ export function AdminStudents() {
   const [actionOpen, setActionOpen] = useState<null | "suspend" | "reactivate">(null);
   const [reason, setReason] = useState("");
   const [acting, setActing] = useState(false);
+  const [resolvingEnrollment, setResolvingEnrollment] = useState(false);
   const [idImage, setIdImage] = useState<{ side: "front" | "back"; src: string } | null>(null);
   const [idImageLoading, setIdImageLoading] = useState(false);
 
@@ -99,6 +100,38 @@ export function AdminStudents() {
       toast.error(err instanceof Error ? err.message : "Action failed.");
     } finally {
       setActing(false);
+    }
+  }
+
+  /**
+   * Phase 2F (D-10): resolve a pending enrolment from the student
+   * detail — enrol the student in every offering of the batch +
+   * section on their latest application record, in the ACTIVE
+   * session. Offered only while the student is pending enrolment
+   * (and active — rejected/suspended students keep their lifecycle
+   * untouched). A resolution that still creates nothing (no offering
+   * yet) reports honestly and leaves the pending state in place.
+   */
+  async function handleResolveEnrollment() {
+    if (!selected) return;
+    setResolvingEnrollment(true);
+    try {
+      const result = await resolvePendingEnrollment(selected.userId);
+      if (result.enrollmentPending) {
+        toast.error(
+          "Still no offering for this batch and section in the active session — enrolment stays pending.",
+        );
+      } else {
+        toast.success(
+          `Enrolment resolved — ${result.createdOfferingIds.length} course${result.createdOfferingIds.length === 1 ? "" : "s"} enrolled${result.alreadyEnrolledOfferingIds.length > 0 ? ` (${result.alreadyEnrolledOfferingIds.length} already enrolled)` : ""}.`,
+        );
+      }
+      openDetail(selected.userId);
+      void load(page, status, query, department, batch);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not resolve the enrolment.");
+    } finally {
+      setResolvingEnrollment(false);
     }
   }
 
@@ -198,6 +231,9 @@ export function AdminStudents() {
                       <td className="px-4 py-3.5 whitespace-nowrap"><span className="block text-fg">{s.department ?? "—"}</span><span className="mt-0.5 block type-xs text-muted">{s.batch ?? "—"}</span></td>
                       <td className="px-4 py-3.5 text-center whitespace-nowrap">
                         <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium capitalize ${statusBadge(s.status)}`}>{s.status.replace("_", " ")}</span>
+                        {s.enrollmentPending ? (
+                          <span className="mt-1 block text-[11px] font-medium text-amber-700 dark:text-amber-400">Enrolment pending</span>
+                        ) : null}
                       </td>
                       <td className="px-4 py-3.5 text-xs text-muted whitespace-nowrap tabular-nums">{s.createdAt ? formatDateLabel(s.createdAt) : "—"}</td>
                       <td className="px-4 py-3.5 text-right whitespace-nowrap">
@@ -276,7 +312,21 @@ export function AdminStudents() {
 
             <section>
               <h3 className="type-sm font-medium text-fg">Enrolments</h3>
-              {selected.enrollments.length === 0 ? <p className="mt-1 type-sm text-muted">No enrolments recorded.</p> : (
+              {selected.enrollmentPending ? (
+                <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-50 px-3 py-3 space-y-2 dark:bg-amber-950/40">
+                  <p className="type-sm text-fg">
+                    Enrolment pending — {selected.academicSelection ? `batch ${selected.academicSelection.batchLabel}` : "a batch and section is on file"} has no offering in the active session yet.
+                  </p>
+                  {selected.status === "active" ? (
+                    <Button variant="secondary" className="h-9 px-3 text-xs" disabled={resolvingEnrollment} onClick={() => void handleResolveEnrollment()}>
+                      {resolvingEnrollment ? "Resolving…" : "Resolve enrolment"}
+                    </Button>
+                  ) : (
+                    <p className="type-xs text-muted">Resolve it once the student is active and the offering exists.</p>
+                  )}
+                </div>
+              ) : null}
+              {selected.enrollments.length === 0 && !selected.enrollmentPending ? <p className="mt-1 type-sm text-muted">No enrolments recorded.</p> : (
                 <ul className="mt-2 space-y-2">
                   {selected.enrollments.map((e) => (
                     <li key={e.id} className="type-sm text-muted">

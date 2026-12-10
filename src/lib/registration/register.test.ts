@@ -159,7 +159,7 @@ describe("registerStudent (fake transactional db)", () => {
     );
     assert.ok(request, "verification request insert must exist");
     assert.ok(!request.text.includes("gemini_consent"), "no gemini_consent column is written");
-    assert.equal(request.params.length, 3, "insert carries only id, user_id, submitted_at");
+    assert.equal(request.params.length, 4, "insert carries only id, user_id, submitted_at, academic_selection");
   });
 
   it("duplicate email -> 409 DUPLICATE_REGISTRATION (generic, SEC-29)", async () => {

@@ -86,6 +86,21 @@ export function createFacultyMount(
           headers: {
             "content-type": "text/csv; charset=utf-8",
             "content-disposition": `attachment; filename="${res.csv.filename}"`,
+            // NEW-2 (P-9 final review): CSV downloads must not be cached
+            // — the XLSX branch already sets no-store below; the CSV
+            // branch was missing it.
+            "cache-control": "no-store",
+          },
+        });
+      }
+      if (res.xlsx) {
+        return new Response(res.xlsx.buffer as unknown as BodyInit, {
+          status: res.status,
+          headers: {
+            "content-type":
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "content-disposition": `attachment; filename="${res.xlsx.filename}"`,
+            "cache-control": "no-store",
           },
         });
       }

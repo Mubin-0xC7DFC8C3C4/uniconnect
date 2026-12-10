@@ -43,6 +43,8 @@ export async function requireApprovedFaculty(deps: Deps, p: Principal | null) {
 export interface SectionCourse {
   id: string; facultyProfileId: string; courseCode: string; courseTitle: string; batchRef: string; batchLabel: string; sectionRef: string; sectionLabel: string;
   maxAssignment: number; maxProject: number; maxOthers: number; maxAttendance: number; active: boolean;
+  /** Linked host offering (0022, Phase 2a) — null while the assignment is unlinked. */
+  courseOfferingId: string | null;
 }
 import { fromDb } from '../domain/decimal.ts';
 export const mapSectionCourse = (r: any): SectionCourse => ({
@@ -50,6 +52,7 @@ export const mapSectionCourse = (r: any): SectionCourse => ({
   batchRef: r.batch_ref, batchLabel: r.batch_label, sectionRef: r.section_ref, sectionLabel: r.section_label,
   maxAssignment: fromDb(r.max_assignment_marks)!, maxProject: fromDb(r.max_project_marks)!, maxOthers: fromDb(r.max_others_marks)!, maxAttendance: fromDb(r.max_attendance_marks)!,
   active: r.active === true || r.active === 1,
+  courseOfferingId: (r.course_offering_id as string | null) ?? null,
 });
 
 /** Ownership check. 404 if the course does not exist, 403 if it belongs to another faculty member. */

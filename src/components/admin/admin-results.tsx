@@ -64,6 +64,14 @@ export function AdminResultsPage() {
   const [preview, setPreview] = useState<ResultPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState("all");
+  // CB-3: the records table used to render only the first 100 rows of
+  // the filter, so ambiguous records past row 100 could never be
+  // corrected (and the upload could never be published). The server
+  // already returns every record; this paginates the render so every
+  // filtered record is reachable. (Server-side pagination + bulk
+  // correction remain P-2 work.)
+  const [recordsPage, setRecordsPage] = useState(0);
+  const RECORDS_PER_PAGE = 50;
   const [correcting, setCorrecting] = useState<string | null>(null);
   const [correctForm, setCorrectForm] = useState({ studentId: "", courseCode: "", letterGrade: "", gradePoint: "", reason: "", confirmRetake: false });
   const [publishing, setPublishing] = useState(false);
@@ -148,6 +156,11 @@ export function AdminResultsPage() {
     }
   }, [selectedId, loadPreview]);
 
+  // CB-3: back to page 1 whenever the record set changes.
+  useEffect(() => {
+    setRecordsPage(0);
+  }, [statusFilter, selectedId]);
+
   async function handleUpload() {
     if (!file) {
       toast.error("Choose a Result PDF first.");
@@ -231,6 +244,12 @@ export function AdminResultsPage() {
 
   const shownRecords = (preview?.records ?? []).filter(
     (r) => statusFilter === "all" || r.matchStatus === statusFilter,
+  );
+  const recordPages = Math.max(1, Math.ceil(shownRecords.length / RECORDS_PER_PAGE));
+  const safeRecordsPage = Math.min(recordsPage, recordPages - 1);
+  const pageRecords = shownRecords.slice(
+    safeRecordsPage * RECORDS_PER_PAGE,
+    (safeRecordsPage + 1) * RECORDS_PER_PAGE,
   );
   const summary = preview?.upload.summary;
   const progress =
@@ -372,6 +391,46 @@ export function AdminResultsPage() {
                     CGPA finalisation is blocked — grading policies not configured: {preview.policiesMissing.join(", ")}. Configure them in Academic management → Policies.
                   </p>
                 ) : null}
+                <div className="mt-4 rounded-lg border border-line bg-sunken/40 p-4">
+                  <h3 className="type-sm font-medium text-fg">Publication readiness</h3>
+                  <p className="mt-1 type-sm text-muted">
+                    {preview.publication.totalRecords} source rows · {preview.publication.distinctStudents} students ·{" "}
+                    {preview.publication.studentsAllMatched} fully matched · {preview.publication.studentsWithIssues} with issues ·{" "}
+                    {preview.publication.duplicateIdentities} duplicate identities · {preview.publication.invalidGrades} invalid grades ·{" "}
+                    {preview.publication.ambiguousValues} ambiguous values
+                    {preview.publication.missingCourseCells !== null
+                      ? ` · ${preview.publication.missingCourseCells} blank course cells`
+                      : ""}
+                  </p>
+                  {preview.pairing ? (
+                    <div className="mt-3 space-y-2">
+                      <p className="type-sm text-muted">
+                        Page pairing: {preview.pairing.pairs.length} odd/even pair(s) ·{" "}
+                        {preview.pairing.misalignedPairs} misaligned · {preview.pairing.totalStudents} students ·{" "}
+                        {preview.pairing.singleSideStudents.length} on one side only
+                        {preview.pairing.schemaApplied ? " · 10-course schema checked" : " · no reference schema for this examination"}
+                      </p>
+                      <ul className="space-y-1 type-sm text-muted">
+                        {preview.pairing.pairs.map((pair) => (
+                          <li key={pair.oddPage}>
+                            Pages {pair.oddPage}{pair.evenPage !== null ? `–${pair.evenPage}` : " (no even partner)"}:{" "}
+                            {pair.oddRolls.length} + {pair.evenRolls.length} rolls, {pair.commonRolls.length} on both sides —{" "}
+                            {pair.aligned ? "aligned" : "MISALIGNED — review before publishing"}
+                            {pair.unknownCourses.length > 0 ? ` · unknown course(s): ${pair.unknownCourses.join(", ")}` : ""}
+                            {pair.missingSchemaCourses.length > 0 ? ` · missing course(s): ${pair.missingSchemaCourses.join(", ")}` : ""}
+                            {pair.oddOnly.length > 0 ? ` · only on odd page: ${pair.oddOnly.join(", ")}` : ""}
+                            {pair.evenOnly.length > 0 ? ` · only on even page: ${pair.evenOnly.join(", ")}` : ""}
+                            {pair.duplicateKeys.length > 0 ? ` · duplicates: ${pair.duplicateKeys.join("; ")}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : (
+                    <p className="mt-2 type-sm text-muted">
+                      No page-pairing report — this upload was extracted before pairing was added. Re-run extraction to generate one.
+                    </p>
+                  )}
+                </div>
               </div>
               <div className="flex flex-wrap gap-2">
                 {isStalled || isFailed ? (
@@ -439,7 +498,7 @@ export function AdminResultsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
-                  {shownRecords.slice(0, 100).map((r) => (
+                  {pageRecords.map((r) => (
                     <tr key={r.id} className="transition-ui hover:bg-sunken/40">
                       <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{r.studentIdRaw}</td>
                       <td className="px-3 py-2.5">{r.courseCodeRaw ?? "—"}{r.courseTitleRaw ? <span className="block type-xs text-muted">{r.courseTitleRaw}</span> : null}</td>
@@ -469,7 +528,37 @@ export function AdminResultsPage() {
                 </tbody>
               </table>
             </div>
-            <p className="mt-3 type-xs text-muted">Showing {Math.min(shownRecords.length, 100)} of {shownRecords.length} records in this filter. Every ambiguous or unknown record must be corrected before publishing.</p>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+              <p className="type-xs text-muted">
+                {shownRecords.length === 0
+                  ? "No records in this filter."
+                  : `Showing ${safeRecordsPage * RECORDS_PER_PAGE + 1}–${Math.min((safeRecordsPage + 1) * RECORDS_PER_PAGE, shownRecords.length)} of ${shownRecords.length} records in this filter.`}{" "}
+                Every ambiguous or unknown record must be corrected before publishing.
+              </p>
+              {recordPages > 1 ? (
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    className="h-8 px-3 text-xs"
+                    disabled={safeRecordsPage === 0}
+                    onClick={() => setRecordsPage((p) => Math.max(0, p - 1))}
+                  >
+                    Previous
+                  </Button>
+                  <span className="type-xs text-muted">
+                    Page {safeRecordsPage + 1} of {recordPages}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    className="h-8 px-3 text-xs"
+                    disabled={safeRecordsPage >= recordPages - 1}
+                    onClick={() => setRecordsPage((p) => Math.min(recordPages - 1, p + 1))}
+                  >
+                    Next
+                  </Button>
+                </div>
+              ) : null}
+            </div>
           </div>
         </section>
       ) : null}

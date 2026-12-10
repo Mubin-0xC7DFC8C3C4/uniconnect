@@ -56,6 +56,38 @@ export class AdminForbiddenError extends Error {
   }
 }
 
+/** 409 — a second academic session was activated while one is already active. */
+export class AcademicSessionConflictError extends Error {
+  readonly status = 409;
+  readonly code = "ACTIVE_SESSION_EXISTS";
+  constructor() {
+    super(
+      "Conflict: another academic session is already active. Deactivate it before activating a new session.",
+    );
+    this.name = "AcademicSessionConflictError";
+  }
+}
+
+/**
+ * True ONLY for the P-1 partial unique index violation: a second
+ * academic session being activated while one is already active.
+ * Matched by index name — Postgres reports the violated index as
+ * `constraint` and always names it in the message — so any other
+ * 23505 (e.g. the `academic_sessions` (term, year) unique) is NOT
+ * translated and still surfaces as a raw error.
+ */
+function isActiveSessionConflict(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const code = (err as { code?: unknown }).code;
+  const constraint = (err as { constraint?: unknown }).constraint;
+  const message = err instanceof Error ? err.message : "";
+  const namesIndex =
+    constraint === "uq_academic_sessions_one_active" ||
+    message.includes("uq_academic_sessions_one_active");
+  if (!namesIndex) return false;
+  return code === undefined || code === "23505";
+}
+
 async function resolveDb(deps: { db?: DbPort }): Promise<DbPort> {
   if (deps.db) return deps.db;
   const { getSql } = await import("../db.ts");
@@ -413,6 +445,16 @@ export interface StudentListItem {
   studentId: string | null;
   status: string;
   createdAt: string | null;
+  /**
+   * Phase 2F (D-10): true when the student's latest application
+   * record carries a batch + section but no enrollment exists yet
+   * (no offering for the batch + section in the active session, or
+   * no active session). The Students list shows this as an
+   * "Enrolment pending" badge so the state is actionable, not
+   * silent — the admin resolves it from the student detail (or the
+   * review detail) once the offering exists.
+   */
+  enrollmentPending: boolean;
 }
 
 export interface StudentListResult {
@@ -470,8 +512,24 @@ export async function listStudentsImpl(
   const where = conditions.length ? `where ${conditions.join(" and ")}` : "";
   const rows = await db.query(
     `select sp.user_id, sp.full_name, sp.personal_email, sp.phone, sp.department,
-            sp.batch, sp.student_id, sp.status, sp.created_at
-     from student_profiles sp ${where}
+            sp.batch, sp.student_id, sp.status, sp.created_at,
+            coalesce(lr.has_selection, false) as has_selection,
+            coalesce(ec.n, 0) as enrollment_count
+     from student_profiles sp
+     left join lateral (
+       select (vr.academic_selection is not null
+               and vr.academic_selection ? 'departmentId'
+               and vr.academic_selection ? 'batchId'
+               and vr.academic_selection ? 'sectionId') as has_selection
+         from verification_requests vr
+        where vr.user_id = sp.user_id
+        order by vr.submitted_at desc limit 1
+     ) lr on true
+     left join lateral (
+       select count(*)::int as n from enrollments e
+        where e.student_user_id = sp.user_id
+     ) ec on true
+     ${where}
      order by sp.created_at desc limit $${params.length + 1} offset $${params.length + 2}`,
     [...params, STUDENT_PAGE_SIZE, (page - 1) * STUDENT_PAGE_SIZE],
   );
@@ -490,6 +548,8 @@ export async function listStudentsImpl(
       studentId: (r.student_id as string | null) ?? null,
       status: String(r.status),
       createdAt: toIso(r.created_at),
+      enrollmentPending:
+        r.has_selection === true && Number(r.enrollment_count ?? 0) === 0,
     })),
     total: toNum(totalRows[0]?.count),
     page,
@@ -516,6 +576,21 @@ export interface StudentDetail {
   enrollments: { id: string; courseCode: string | null; courseTitle: string | null; batchNo: number | null; section: string | null; session: string | null; status: string }[];
   activity: ActivityEntry[];
   publishedResultCount: number;
+  /**
+   * Phase 2F (D-10): the batch + section on the student's latest
+   * application record (null when none was collected — none is
+   * invented), and whether the student is pending enrolment (a
+   * selection exists but no enrollment does). The detail offers the
+   * "Resolve enrolment" action when this is true.
+   */
+  academicSelection: {
+    departmentName: string;
+    batchNo: number | null;
+    batchName: string;
+    sectionName: string;
+    batchLabel: string;
+  } | null;
+  enrollmentPending: boolean;
 }
 
 export async function getStudentDetailImpl(
@@ -541,7 +616,7 @@ export async function getStudentDetailImpl(
     throw new AdminForbiddenError();
   }
   const requests = await db.query(
-    `select id, status, submitted_at, decided_at, decision_reason
+    `select id, status, submitted_at, decided_at, decision_reason, academic_selection
      from verification_requests where user_id = $1 order by submitted_at desc`,
     [studentUserId],
   );
@@ -574,6 +649,20 @@ export async function getStudentDetailImpl(
     `select count(*)::int as count from result_records where student_user_id = $1 and is_published`,
     [studentUserId],
   );
+  // Phase 2F (D-10): the stored selection on the latest application
+  // record + the live pending flag (selection exists, no enrollment).
+  // Parsed with the same defensive parser the review detail uses —
+  // a row predating migration 0027, or an empty `{}`, reads as none.
+  // Relative import (not `@/`): this module is imported directly by
+  // node:test files, where the `@/` alias does not resolve.
+  const { parseStoredAcademicSelection } = await import(
+    "../registration/academic-options.server.ts"
+  );
+  const academicSelection = parseStoredAcademicSelection(
+    requests[0]?.academic_selection ?? null,
+  );
+  const enrollmentPending =
+    academicSelection !== null && enrollments.length === 0;
   return {
     userId: String(row.user_id),
     name: (row.full_name as string | null) ?? null,
@@ -620,6 +709,16 @@ export async function getStudentDetailImpl(
       createdAt: toIso(r.created_at),
     })),
     publishedResultCount: published,
+    academicSelection: academicSelection
+      ? {
+          departmentName: academicSelection.departmentName,
+          batchNo: academicSelection.batchNo,
+          batchName: academicSelection.batchName,
+          sectionName: academicSelection.sectionName,
+          batchLabel: academicSelection.batchLabel,
+        }
+      : null,
+    enrollmentPending,
   };
 }
 
@@ -807,6 +906,18 @@ export async function listAcademicImpl(
   };
 }
 
+/**
+ * Create or update one Admin Control Center academic record.
+ *
+ * Sessions (P-1): at most one session may be `active` — the partial
+ * unique index `uq_academic_sessions_one_active` enforces it, and a
+ * second activation is refused with 409 `ACTIVE_SESSION_EXISTS`.
+ * Switching the active session is two separate saves (deactivate the
+ * current one, then activate the next); between them no session is
+ * active, and enrolment / approval reads report "no active session"
+ * until the new one is activated. There is no transactional switch
+ * operation (owner decision, P-1).
+ */
 export async function saveAcademicImpl(
   adminUserId: string,
   input: { kind: AcademicKind; id?: string | null; fields: Record<string, unknown> },
@@ -838,25 +949,36 @@ export async function saveAcademicImpl(
       ],
     );
   };
-  if (input.id) {
-    const sets = entries.map(([k], i) => `${k} = $${i + 2}`).join(", ");
-    const updated = await db.query(
-      `update ${table} set ${sets}, updated_at = now() where id = $1 returning id`,
-      [input.id, ...values],
+  // A second active session is refused by the P-1 partial unique index;
+  // translate ONLY that violation into a clean 409. The predicate is
+  // index-name-specific, so every other error (including the audit
+  // insert and unrelated unique violations) passes through untouched.
+  try {
+    if (input.id) {
+      const sets = entries.map(([k], i) => `${k} = $${i + 2}`).join(", ");
+      const updated = await db.query(
+        `update ${table} set ${sets}, updated_at = now() where id = $1 returning id`,
+        [input.id, ...values],
+      );
+      if (!updated[0]) throw new Error("NOT_FOUND: no such record.");
+      await audit(String(updated[0].id), `academic.${input.kind}.updated`);
+      return { id: String(updated[0].id) };
+    }
+    const cols = entries.map(([k]) => k).join(", ");
+    const placeholders = entries.map((_, i) => `$${i + 1}`).join(", ");
+    const inserted = await db.query(
+      `insert into ${table} (${cols}) values (${placeholders}) returning id`,
+      values,
     );
-    if (!updated[0]) throw new Error("NOT_FOUND: no such record.");
-    await audit(String(updated[0].id), `academic.${input.kind}.updated`);
-    return { id: String(updated[0].id) };
+    const id = String(inserted[0].id);
+    await audit(id, `academic.${input.kind}.created`);
+    return { id };
+  } catch (err) {
+    if (input.kind === "session" && isActiveSessionConflict(err)) {
+      throw new AcademicSessionConflictError();
+    }
+    throw err;
   }
-  const cols = entries.map(([k]) => k).join(", ");
-  const placeholders = entries.map((_, i) => `$${i + 1}`).join(", ");
-  const inserted = await db.query(
-    `insert into ${table} (${cols}) values (${placeholders}) returning id`,
-    values,
-  );
-  const id = String(inserted[0].id);
-  await audit(id, `academic.${input.kind}.created`);
-  return { id };
 }
 
 export async function deleteAcademicImpl(

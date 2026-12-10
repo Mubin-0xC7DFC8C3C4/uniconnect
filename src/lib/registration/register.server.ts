@@ -110,6 +110,17 @@ export const step1Schema = z.object({
   /** Optional: stored when the frontend collects it (see header note). */
   department: z.string().trim().max(120).optional(),
   batch: z.string().trim().max(32).optional(),
+  /**
+   * Phase 2a (A5): the applicant's Department + Batch + Section,
+   * picked from the admin-configured academic rows (dependent
+   * dropdowns). All three together or none — a partial selection is
+   * refused server-side (see `academic-options.server.ts`). Stored on
+   * the APPLICATION record (`verification_requests.academic_selection`,
+   * migration 0027), never as profile cache columns.
+   */
+  departmentId: z.string().trim().min(1).max(128).optional(),
+  batchId: z.string().trim().min(1).max(128).optional(),
+  sectionId: z.string().trim().min(1).max(128).optional(),
 });
 
 export const step2Schema = z
@@ -155,6 +166,9 @@ export function normalizeRegistrationInput(input: RegistrationInput): Registrati
     phone: input.phone.trim(),
     department: input.department?.trim() || undefined,
     batch: input.batch?.trim() || undefined,
+    departmentId: input.departmentId?.trim() || undefined,
+    batchId: input.batchId?.trim() || undefined,
+    sectionId: input.sectionId?.trim() || undefined,
     reregistrationToken: input.reregistrationToken?.trim() || undefined,
   };
 }
@@ -380,6 +394,30 @@ export async function registerStudent(
   const passwordHash = await hashPassword(input.password);
   const run = deps.db ?? withTransaction;
   return run(async (db) => {
+    // Phase 2a (A5): when the applicant submitted a Department +
+    // Batch + Section, validate it against the configured academic
+    // rows NOW, inside this transaction, before any account exists —
+    // a forged id, a section from another batch, or a batch from
+    // another department is a 400 and creates no account. No
+    // selection was submitted -> null (the admin completes it at
+    // review); a partial selection throws here too.
+    // (Dynamic import: `./academic-options.server.ts` imports
+    // `RegistrationError` from this file, so a static import here
+    // would be a cycle.)
+    const academic = await import("./academic-options.server.ts");
+    const selection = academic.parseAcademicSelection(input);
+    const resolvedSelection = selection
+      ? await academic.validateAcademicSelection(db, selection)
+      : null;
+    const academicSelectionJson = resolvedSelection
+      ? JSON.stringify(academic.academicSelectionJson(resolvedSelection))
+      : JSON.stringify({});
+    // Display text for the profile's existing free-text columns
+    // (display-only, retained per A5): the resolved department name
+    // and batch number when a selection was validated, else whatever
+    // free text the frontend sent (or null).
+    const profileDepartment = resolvedSelection?.departmentName ?? input.department ?? null;
+    const profileBatch = resolvedSelection ? String(resolvedSelection.batchNo) : (input.batch ?? null);
     const emailTaken = await db.query(
       `select id from "user" where lower(email) = $1 limit 1 for update`,
       [input.personalEmail],
@@ -450,6 +488,9 @@ export async function registerStudent(
         previousRequestId: latestRequestId,
         input,
         passwordHash,
+        profileDepartment,
+        profileBatch,
+        academicSelectionJson,
       });
     }
     const idTaken = await db.query(
@@ -492,8 +533,8 @@ export async function registerStudent(
           input.fullName,
           input.phone,
           input.personalEmail,
-          input.department ?? null,
-          input.batch ?? null,
+          profileDepartment,
+          profileBatch,
           input.studentId,
           now,
         ],
@@ -520,16 +561,22 @@ export async function registerStudent(
     // and no consent is recorded. The legacy `gemini_consent*` /
     // `ocr_json` / `confidence` columns are no longer written.
     await db.query(
-      `insert into verification_requests (id, user_id, status, submitted_at)
-       values ($1, $2, 'pending_review', $3)`,
-      [verificationRequestId, userId, now],
+      `insert into verification_requests (id, user_id, status, submitted_at, academic_selection)
+       values ($1, $2, 'pending_review', $3, $4::jsonb)`,
+      [verificationRequestId, userId, now, academicSelectionJson],
     );
     await db.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, metadata, created_at)
        values ($1, 'registration.submitted', $1, 'verification_request', $2::jsonb, $3)`,
       [
         userId,
-        JSON.stringify({ verificationRequestId, studentId: input.studentId }),
+        JSON.stringify({
+          verificationRequestId,
+          studentId: input.studentId,
+          ...(resolvedSelection
+            ? { batchId: resolvedSelection.batchId, sectionId: resolvedSelection.sectionId }
+            : {}),
+        }),
         now,
       ],
     );
@@ -590,9 +637,14 @@ async function reRegisterRejectedStudent(
     previousRequestId: string;
     input: RegistrationInput;
     passwordHash: string;
+    /** Resolved display text (department name / batch number) when a selection was validated, else the free-text input. */
+    profileDepartment: string | null;
+    profileBatch: string | null;
+    /** JSON for `verification_requests.academic_selection` ('{}' when none was collected). */
+    academicSelectionJson: string;
   },
 ): Promise<RegisterStudentResult> {
-  const { userId, previousRequestId, input, passwordHash } = args;
+  const { userId, previousRequestId, input, passwordHash, profileDepartment, profileBatch, academicSelectionJson } = args;
   const verificationRequestId = randomUUID();
   const now = new Date().toISOString();
   try {
@@ -625,8 +677,8 @@ async function reRegisterRejectedStudent(
         input.fullName,
         input.phone,
         input.personalEmail,
-        input.department ?? null,
-        input.batch ?? null,
+        profileDepartment,
+        profileBatch,
         input.studentId,
         now,
       ],
@@ -649,9 +701,9 @@ async function reRegisterRejectedStudent(
       [userId, input.personalEmail],
     );
     await db.query(
-      `insert into verification_requests (id, user_id, status, submitted_at)
-       values ($1, $2, 'pending_review', $3)`,
-      [verificationRequestId, userId, now],
+      `insert into verification_requests (id, user_id, status, submitted_at, academic_selection)
+       values ($1, $2, 'pending_review', $3, $4::jsonb)`,
+      [verificationRequestId, userId, now, academicSelectionJson],
     );
     await db.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, metadata, created_at)

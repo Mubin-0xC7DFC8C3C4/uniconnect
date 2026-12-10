@@ -226,6 +226,15 @@ async function seed() {
        values ('otp-old', $1, $2, 'email', 'activation', 'aa', 'bb', now() + interval '10 minutes')`,
     [REJECTED_USER, REJECTED_EMAIL],
   );
+  // Academic core (Phase 2F): re-registration must re-collect
+  // Batch/Section onto the NEW request row, validated server-side.
+  // exec (not query): multiple statements in one call.
+  await t.pg.exec(
+    `insert into departments(id, name, code) values ('d1','CSE','CSE');
+     insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
+     insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th');
+     insert into sections(id, batch_id, name) values ('s60a','b60','A')`,
+  );
 }
 
 async function row(
@@ -336,6 +345,39 @@ describe("re-registration after rejection (0020 + OTP gate 0021)", () => {
     assert.equal(meta.verificationRequestId, result.verificationRequestId);
     assert.equal(meta.studentId, "232115310");
 
+    await t.pg.close();
+  });
+
+  it("re-registration re-collects Batch/Section onto the NEW request row (Phase 2F)", async () => {
+    const reregToken = await obtainReregistrationToken(REJECTED_EMAIL);
+    const result = await runRegister(
+      baseInput({
+        reregistrationToken: reregToken,
+        departmentId: "d1",
+        batchId: "b60",
+        sectionId: "s60a",
+      }),
+    );
+    assert.equal(result.reRegistered, true);
+    const req = await row(
+      `select academic_selection from verification_requests where id = $1`,
+      [result.verificationRequestId],
+    );
+    const sel = req?.academic_selection as Record<string, unknown>;
+    assert.equal(sel?.departmentId, "d1");
+    assert.equal(sel?.batchId, "b60");
+    assert.equal(sel?.sectionId, "s60a");
+    assert.equal(sel?.departmentName, "CSE");
+    assert.equal(sel?.batchNo, 60);
+    assert.equal(sel?.batchName, "60th");
+    assert.equal(sel?.sectionName, "A");
+    // The OLD rejected request keeps its (empty) selection — history
+    // is never rewritten by a re-registration.
+    const old = await row(
+      `select academic_selection from verification_requests where id = $1`,
+      [REJECTED_REQUEST],
+    );
+    assert.deepEqual(old?.academic_selection, {});
     await t.pg.close();
   });
 

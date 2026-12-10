@@ -36,6 +36,18 @@ import {
   type ReviewQueueResult,
   type ReviewStatus,
 } from "@/lib/admin/review.functions";
+import {
+  resolvePendingEnrollment as resolvePendingEnrollmentFn,
+  type ResolvePendingEnrollmentResult,
+} from "@/lib/admin/enrollments.functions";
+import {
+  decideDeletionRequest as decideDeletionRequestFn,
+  getDeletionRequest as getDeletionRequestFn,
+  listDeletionRequests as listDeletionRequestsFn,
+  type DecideDeletionRequestResult,
+  type DeletionRequestDetail,
+  type DeletionRequestListItem,
+} from "@/lib/admin/deletion-requests.functions";
 import type { ReviewDecision } from "@/lib/admin/review-decisions";
 
 export type {
@@ -52,6 +64,12 @@ export type {
   ReviewStatus,
 };
 export type { ReviewDecision };
+export type { ResolvePendingEnrollmentResult };
+export type {
+  DecideDeletionRequestResult,
+  DeletionRequestDetail,
+  DeletionRequestListItem,
+};
 
 export async function fetchReviewQueue(
   input: GetReviewQueueInput,
@@ -131,4 +149,46 @@ export async function fetchAuditLog(
 
 export async function fetchAdminAccess(): Promise<AdminAccess> {
   return checkAdminAccess();
+}
+
+/**
+ * Resolve a pending enrolment for one student (admin-only, audited as
+ * `enrollment.resolved`). Enrols the student in every offering of the
+ * batch + section on their latest application record, in the ACTIVE
+ * session. Returns the created / already-enrolled offering ids and
+ * whether the student is still pending (no offering yet).
+ */
+export async function resolvePendingEnrollment(
+  studentUserId: string,
+): Promise<ResolvePendingEnrollmentResult> {
+  return resolvePendingEnrollmentFn({ data: { studentUserId } });
+}
+
+// ── Faculty account-deletion requests (Phase 2g, A8) ────────────────────────
+
+/** List deletion requests, pending first (platform admin only). */
+export async function fetchDeletionRequests(
+  status: "all" | "pending" | "approved" | "rejected" = "all",
+): Promise<DeletionRequestListItem[]> {
+  const result = await listDeletionRequestsFn({ data: { status } });
+  return result.items;
+}
+
+/** One deletion request with its preservation counts (platform admin only). */
+export async function fetchDeletionRequest(id: string): Promise<DeletionRequestDetail> {
+  return getDeletionRequestFn({ data: { id } });
+}
+
+/**
+ * Decide a PENDING deletion request (platform admin only). `approve`
+ * anonymizes the account and preserves all academic history; `reject`
+ * reactivates it. A reason is required to reject.
+ */
+export async function decideDeletionRequest(
+  id: string,
+  input: { decision: "approve" | "reject"; reason?: string },
+): Promise<DecideDeletionRequestResult> {
+  return decideDeletionRequestFn({
+    data: { id, decision: input.decision, reason: input.reason ?? "" },
+  });
 }

@@ -51,7 +51,8 @@
  * applied.
  */
 
-import { submitRegistration as submitRegistrationFn } from "@/lib/registration/registration.functions";
+import { getAcademicOptions as getAcademicOptionsFn, submitRegistration as submitRegistrationFn } from "@/lib/registration/registration.functions";
+import type { AcademicOptions } from "@/lib/registration/academic-options.server";
 import {
   openActivationLinkFn,
   resendActivationOtpFn,
@@ -102,6 +103,22 @@ function toApiError(err: unknown): ApiError {
     "NETWORK_ERROR",
     "Could not reach the server. Check your connection and try again.",
   );
+}
+
+export type { AcademicOptions };
+
+/**
+ * Read the admin-configured academic structure for the registration
+ * form's Department → Batch → Section dropdowns (Phase 2a, A5).
+ * Empty lists mean nothing is configured yet — the form shows its
+ * empty state and the applicant registers without a selection.
+ */
+export async function getAcademicOptions(): Promise<AcademicOptions> {
+  try {
+    return await getAcademicOptionsFn();
+  } catch (err) {
+    throw toApiError(err);
+  }
 }
 
 /**

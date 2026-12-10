@@ -17,7 +17,7 @@
  * UNPROVEN — no credentials have been supplied.
  */
 import { randomUUID } from "node:crypto";
-import { hashPassword } from "better-auth/crypto";
+import { hashPassword, verifyPassword } from "better-auth/crypto";
 import type {
   AuditEvent,
   AuditSink,
@@ -397,6 +397,28 @@ export class UniConnectIdentityAdapter implements IdentityAdapter {
     const row = rows[0];
     if (!row) return null;
     return { userId: row.id, fullName: row.name, email: row.email };
+  }
+
+  /**
+   * Password re-authentication (Phase 2g): verify `password` against
+   * the scrypt hash Better Auth stored on the user's `credential`
+   * account row (`better-auth/crypto` `verifyPassword` — the same
+   * primitive the sign-in route uses). A user with no credential
+   * account, or a wrong password, is `false` — never an error, so the
+   * caller learns nothing about which case applied. No session is
+   * created and no password (or hash) leaves this method.
+   */
+  async verifyPassword(userId: string, password: string): Promise<boolean> {
+    const sql = await this.sql();
+    const rows = await sql.query<{ password: string | null }>(
+      `select password from "account"
+        where "userId" = $1 and "providerId" = 'credential'
+        order by "createdAt" desc limit 1`,
+      [userId],
+    );
+    const hash = rows[0]?.password ?? null;
+    if (!hash) return false;
+    return verifyPassword({ hash, password });
   }
 
   async deleteUser(userId: string): Promise<void> {

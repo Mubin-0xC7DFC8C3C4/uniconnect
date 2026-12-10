@@ -1,11 +1,15 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Bell, Menu, Moon, Phone, Search, Sun, X } from "lucide-react";
+import { Bell, Menu, Moon, Search, Sun, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { notices } from "@/data/demo";
 import { formatDateLabel } from "@/lib/format";
 import { signOut as serverSignOut } from "@/lib/auth/client";
+import {
+  fetchMyNotifications,
+  markMyNotificationRead,
+  type NotificationRow,
+} from "@/lib/notifications-client";
 import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
@@ -24,24 +28,6 @@ function useResolved(theme: ThemeChoice) {
   return value;
 }
 
-function GmailIcon({ className = "size-4" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className={className} aria-hidden>
-      <rect x="2" y="4" width="20" height="16" rx="3" />
-      <path d="M2 7l10 7 10-7" />
-    </svg>
-  );
-}
-
-function WhatsAppIcon({ className = "size-4" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" className={className} aria-hidden>
-      <path d="M3 21l1.65-3.8a9 9 0 1 1 3.4 2.9L3 21" />
-      <path d="M9 10a.5.5 0 0 0 1 0V9a.5.5 0 0 0-1 0v1a5 5 0 0 0 5 5h1a.5.5 0 0 0 0-1h-1a.5.5 0 0 0 0 1" />
-    </svg>
-  );
-}
-
 // Keep ONLY Home (/dashboard), Results, and Routine in the top horizontal navbar
 const TOP_BAR_ROUTES = new Set(["/dashboard", "/results", "/routine"]);
 
@@ -57,8 +43,35 @@ export function AppShell({ children }: { children: ReactNode }) {
   // cache is cleared only if that succeeds, so a failed server sign-out
   // leaves the visitor visibly still signed in instead of lying about it.
   const clearLocalSession = useAppStore((state) => state.signOut);
-  const readNoticeIds = useAppStore((state) => state.readNoticeIds);
-  const markNoticeRead = useAppStore((state) => state.markNoticeRead);
+  // The bell reads the real notifications inbox (same source as the
+  // Notifications page). It used to show demo notices with
+  // browser-local read tracking; those are gone. Refetched on every
+  // navigation, so marking items read elsewhere is reflected here. A
+  // failed fetch shows no badge and an honest error in the menu,
+  // never demo content.
+  const [inbox, setInbox] = useState<{
+    notifications: NotificationRow[];
+    unreadCount: number;
+  } | null>(null);
+  const [inboxFailed, setInboxFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetchMyNotifications()
+      .then((r) => {
+        if (!cancelled) {
+          setInbox(r);
+          setInboxFailed(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setInboxFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname]);
+
+  const unreadNotificationsList = (inbox?.notifications ?? []).filter((n) => !n.isRead);
   const resolved = useResolved(theme);
 
   // The profile comes from the store (blank when demo data is off, and
@@ -68,7 +81,6 @@ export function AppShell({ children }: { children: ReactNode }) {
   const displayName = profile.name || "Student";
   const displayStudentId = profile.studentId || "";
 
-  const unreadNoticesList = notices.filter((notice) => !readNoticeIds.includes(notice.id));
   const topNavItems = NAV.filter((item) => TOP_BAR_ROUTES.has(item.to as string));
 
   useEffect(() => {
@@ -172,18 +184,20 @@ export function AppShell({ children }: { children: ReactNode }) {
                   {resolved === "dark" ? <Sun size={18} strokeWidth={1.75} /> : <Moon size={18} strokeWidth={1.75} />}
                 </button>
 
-                {/* Notice Notification Bell Icon */}
+                {/* Notifications bell — real inbox */}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger
                     className="relative inline-flex size-10 items-center justify-center r-md hover:bg-sunken/80"
                     aria-label={
-                      unreadNoticesList.length ? `Notices, ${unreadNoticesList.length} unread` : "Notices"
+                      unreadNotificationsList.length
+                        ? `Notifications, ${unreadNotificationsList.length} unread`
+                        : "Notifications"
                     }
                   >
                     <Bell size={18} strokeWidth={1.75} />
-                    {unreadNoticesList.length > 0 ? (
+                    {unreadNotificationsList.length > 0 ? (
                       <span className="absolute top-1 right-1 min-w-4 bg-fg px-1 text-center type-xs text-bg r-pill tabular-nums">
-                        {unreadNoticesList.length > 9 ? "9+" : unreadNoticesList.length}
+                        {unreadNotificationsList.length > 9 ? "9+" : unreadNotificationsList.length}
                       </span>
                     ) : null}
                   </DropdownMenu.Trigger>
@@ -193,28 +207,38 @@ export function AppShell({ children }: { children: ReactNode }) {
                       className="z-50 w-80 border border-line bg-surface p-2 text-fg shadow-float r-md"
                     >
                       <p className="px-2 py-2 type-xs text-faint">
-                        Unread notices ({unreadNoticesList.length})
+                        Unread notifications ({unreadNotificationsList.length})
                       </p>
-                      {unreadNoticesList.length === 0 ? (
-                        <p className="px-2 py-3 type-sm text-muted">All notices have been read.</p>
+                      {inboxFailed ? (
+                        <p className="px-2 py-3 type-sm text-muted">Notifications could not be loaded.</p>
+                      ) : unreadNotificationsList.length === 0 ? (
+                        <p className="px-2 py-3 type-sm text-muted">All notifications have been read.</p>
                       ) : (
-                        unreadNoticesList.slice(0, 5).map((notice) => (
-                          <DropdownMenu.Item key={notice.id} asChild>
+                        unreadNotificationsList.slice(0, 5).map((notification) => (
+                          <DropdownMenu.Item key={notification.id} asChild>
                             <Link
-                              to="/notices"
-                              search={{ notice: notice.id }}
+                              to="/notifications"
                               className="block px-2 py-2 type-sm text-fg r-sm outline-none data-[highlighted]:bg-sunken"
-                              onClick={() => markNoticeRead(notice.id)}
+                              onClick={() => {
+                                void markMyNotificationRead(notification.id)
+                                  .then(() => fetchMyNotifications())
+                                  .then((r) => setInbox(r))
+                                  .catch(() => undefined);
+                              }}
                             >
-                              <span className="block font-medium text-fg">{notice.title}</span>
-                              <span className="mt-1 block type-xs text-muted">{formatDateLabel(notice.date)}</span>
+                              <span className="block font-medium text-fg">{notification.title}</span>
+                              {notification.createdAt ? (
+                                <span className="mt-1 block type-xs text-muted">
+                                  {formatDateLabel(notification.createdAt)}
+                                </span>
+                              ) : null}
                             </Link>
                           </DropdownMenu.Item>
                         ))
                       )}
                       <DropdownMenu.Item asChild>
                         <Link
-                          to="/settings"
+                          to="/notifications"
                           className="mt-1 block border-t border-line px-2 pt-2.5 pb-1.5 type-sm font-medium text-fg r-sm outline-none data-[highlighted]:bg-sunken"
                         >
                           All notifications
@@ -340,39 +364,13 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 About Us
               </Link>
-
-              <div className="h-4 w-px bg-white/15" aria-hidden />
-
-              <div className="flex items-center gap-2.5" aria-label="Contact options">
-                <a
-                  href="mailto:support@uniconnect.edu"
-                  aria-label="Email via Gmail"
-                  title="Gmail: support@uniconnect.edu"
-                  className="inline-flex size-10 items-center justify-center border border-white/15 bg-white/10 text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-                >
-                  <GmailIcon className="size-4" />
-                </a>
-
-                <a
-                  href="tel:+8801700000000"
-                  aria-label="Call support"
-                  title="Call: +880 1700-000000"
-                  className="inline-flex size-10 items-center justify-center border border-white/15 bg-white/10 text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-                >
-                  <Phone size={16} strokeWidth={1.75} />
-                </a>
-
-                <a
-                  href="https://wa.me/8801700000000"
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label="Contact on WhatsApp"
-                  title="WhatsApp"
-                  className="inline-flex size-10 items-center justify-center border border-white/15 bg-white/10 text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
-                >
-                  <WhatsAppIcon className="size-4" />
-                </a>
-              </div>
+              {/*
+                No contact links here: the previous mailto/tel/WhatsApp
+                links used placeholder addresses (support@uniconnect.edu,
+                +8801700000000) with no real destination. They were
+                removed rather than shown as if real; add real contact
+                details only once the owner confirms them.
+              */}
             </div>
           </div>
         </footer>

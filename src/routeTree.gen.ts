@@ -18,6 +18,7 @@ import { Route as RegisterRouteImport } from './routes/register'
 import { Route as RegistrationSubmittedRouteImport } from './routes/registration-submitted'
 import { Route as VerificationSuccessRouteImport } from './routes/verification-success'
 import { Route as AppAcademicsRouteImport } from './routes/_app/academics'
+import { Route as AppAttendanceRouteImport } from './routes/_app/attendance'
 import { Route as AppCoursesRouteImport } from './routes/_app/courses'
 import { Route as AppDashboardRouteImport } from './routes/_app/dashboard'
 import { Route as AppEventsRouteImport } from './routes/_app/events'
@@ -29,14 +30,20 @@ import { Route as AppRoutineRouteImport } from './routes/_app/routine'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AdminIndexRouteImport } from './routes/admin/index'
 import { Route as AdminAssignmentsRouteImport } from './routes/admin/assignments'
+import { Route as AdminDeletionRequestsRouteImport } from './routes/admin/deletion-requests'
+import { Route as AdminEventsRouteImport } from './routes/admin/events'
 import { Route as AdminFacultyRouteImport } from './routes/admin/faculty'
 import { Route as AdminLoginRouteImport } from './routes/admin/login'
 import { Route as AdminMarksSheetsRouteImport } from './routes/admin/marks-sheets'
 import { Route as AdminResultsRouteImport } from './routes/admin/results'
 import { Route as AdminRoutineRouteImport } from './routes/admin/routine'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
+import { Route as FacultyAttendanceRouteImport } from './routes/faculty/attendance'
 import { Route as FacultyDashboardRouteImport } from './routes/faculty/dashboard'
 import { Route as FacultyRegisterRouteImport } from './routes/faculty/register'
+import { Route as FacultyResultsRouteImport } from './routes/faculty/results'
+import { Route as FacultyRoutineRouteImport } from './routes/faculty/routine'
+import { Route as FacultySettingsRouteImport } from './routes/faculty/settings'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiFacultySplatRouteImport } from './routes/api/faculty/$'
 import { Route as FacultySectionsIdRouteImport } from './routes/faculty/sections/$id'
@@ -83,6 +90,11 @@ const VerificationSuccessRoute = VerificationSuccessRouteImport.update({
 const AppAcademicsRoute = AppAcademicsRouteImport.update({
   id: '/academics',
   path: '/academics',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppAttendanceRoute = AppAttendanceRouteImport.update({
+  id: '/attendance',
+  path: '/attendance',
   getParentRoute: () => AppRoute,
 } as any)
 const AppCoursesRoute = AppCoursesRouteImport.update({
@@ -140,6 +152,16 @@ const AdminAssignmentsRoute = AdminAssignmentsRouteImport.update({
   path: '/admin/assignments',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AdminDeletionRequestsRoute = AdminDeletionRequestsRouteImport.update({
+  id: '/admin/deletion-requests',
+  path: '/admin/deletion-requests',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AdminEventsRoute = AdminEventsRouteImport.update({
+  id: '/admin/events',
+  path: '/admin/events',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AdminFacultyRoute = AdminFacultyRouteImport.update({
   id: '/admin/faculty',
   path: '/admin/faculty',
@@ -170,6 +192,11 @@ const ApiHealthRoute = ApiHealthRouteImport.update({
   path: '/api/health',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FacultyAttendanceRoute = FacultyAttendanceRouteImport.update({
+  id: '/faculty/attendance',
+  path: '/faculty/attendance',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const FacultyDashboardRoute = FacultyDashboardRouteImport.update({
   id: '/faculty/dashboard',
   path: '/faculty/dashboard',
@@ -178,6 +205,21 @@ const FacultyDashboardRoute = FacultyDashboardRouteImport.update({
 const FacultyRegisterRoute = FacultyRegisterRouteImport.update({
   id: '/faculty/register',
   path: '/faculty/register',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FacultyResultsRoute = FacultyResultsRouteImport.update({
+  id: '/faculty/results',
+  path: '/faculty/results',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FacultyRoutineRoute = FacultyRoutineRouteImport.update({
+  id: '/faculty/routine',
+  path: '/faculty/routine',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FacultySettingsRoute = FacultySettingsRouteImport.update({
+  id: '/faculty/settings',
+  path: '/faculty/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
@@ -205,6 +247,7 @@ export interface FileRoutesByFullPath {
   '/registration-submitted': typeof RegistrationSubmittedRoute
   '/verification-success': typeof VerificationSuccessRoute
   '/academics': typeof AppAcademicsRoute
+  '/attendance': typeof AppAttendanceRoute
   '/courses': typeof AppCoursesRoute
   '/dashboard': typeof AppDashboardRoute
   '/events': typeof AppEventsRoute
@@ -215,14 +258,20 @@ export interface FileRoutesByFullPath {
   '/routine': typeof AppRoutineRoute
   '/settings': typeof AppSettingsRoute
   '/admin/assignments': typeof AdminAssignmentsRoute
+  '/admin/deletion-requests': typeof AdminDeletionRequestsRoute
+  '/admin/events': typeof AdminEventsRoute
   '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
   '/admin/marks-sheets': typeof AdminMarksSheetsRoute
   '/admin/results': typeof AdminResultsRoute
   '/admin/routine': typeof AdminRoutineRoute
   '/api/health': typeof ApiHealthRoute
+  '/faculty/attendance': typeof FacultyAttendanceRoute
   '/faculty/dashboard': typeof FacultyDashboardRoute
   '/faculty/register': typeof FacultyRegisterRoute
+  '/faculty/results': typeof FacultyResultsRoute
+  '/faculty/routine': typeof FacultyRoutineRoute
+  '/faculty/settings': typeof FacultySettingsRoute
   '/admin/': typeof AdminIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/faculty/$': typeof ApiFacultySplatRoute
@@ -237,6 +286,7 @@ export interface FileRoutesByTo {
   '/registration-submitted': typeof RegistrationSubmittedRoute
   '/verification-success': typeof VerificationSuccessRoute
   '/academics': typeof AppAcademicsRoute
+  '/attendance': typeof AppAttendanceRoute
   '/courses': typeof AppCoursesRoute
   '/dashboard': typeof AppDashboardRoute
   '/events': typeof AppEventsRoute
@@ -247,14 +297,20 @@ export interface FileRoutesByTo {
   '/routine': typeof AppRoutineRoute
   '/settings': typeof AppSettingsRoute
   '/admin/assignments': typeof AdminAssignmentsRoute
+  '/admin/deletion-requests': typeof AdminDeletionRequestsRoute
+  '/admin/events': typeof AdminEventsRoute
   '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
   '/admin/marks-sheets': typeof AdminMarksSheetsRoute
   '/admin/results': typeof AdminResultsRoute
   '/admin/routine': typeof AdminRoutineRoute
   '/api/health': typeof ApiHealthRoute
+  '/faculty/attendance': typeof FacultyAttendanceRoute
   '/faculty/dashboard': typeof FacultyDashboardRoute
   '/faculty/register': typeof FacultyRegisterRoute
+  '/faculty/results': typeof FacultyResultsRoute
+  '/faculty/routine': typeof FacultyRoutineRoute
+  '/faculty/settings': typeof FacultySettingsRoute
   '/admin': typeof AdminIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/faculty/$': typeof ApiFacultySplatRoute
@@ -271,6 +327,7 @@ export interface FileRoutesById {
   '/registration-submitted': typeof RegistrationSubmittedRoute
   '/verification-success': typeof VerificationSuccessRoute
   '/_app/academics': typeof AppAcademicsRoute
+  '/_app/attendance': typeof AppAttendanceRoute
   '/_app/courses': typeof AppCoursesRoute
   '/_app/dashboard': typeof AppDashboardRoute
   '/_app/events': typeof AppEventsRoute
@@ -281,14 +338,20 @@ export interface FileRoutesById {
   '/_app/routine': typeof AppRoutineRoute
   '/_app/settings': typeof AppSettingsRoute
   '/admin/assignments': typeof AdminAssignmentsRoute
+  '/admin/deletion-requests': typeof AdminDeletionRequestsRoute
+  '/admin/events': typeof AdminEventsRoute
   '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
   '/admin/marks-sheets': typeof AdminMarksSheetsRoute
   '/admin/results': typeof AdminResultsRoute
   '/admin/routine': typeof AdminRoutineRoute
   '/api/health': typeof ApiHealthRoute
+  '/faculty/attendance': typeof FacultyAttendanceRoute
   '/faculty/dashboard': typeof FacultyDashboardRoute
   '/faculty/register': typeof FacultyRegisterRoute
+  '/faculty/results': typeof FacultyResultsRoute
+  '/faculty/routine': typeof FacultyRoutineRoute
+  '/faculty/settings': typeof FacultySettingsRoute
   '/admin/': typeof AdminIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/faculty/$': typeof ApiFacultySplatRoute
@@ -305,6 +368,7 @@ export interface FileRouteTypes {
     | '/registration-submitted'
     | '/verification-success'
     | '/academics'
+    | '/attendance'
     | '/courses'
     | '/dashboard'
     | '/events'
@@ -315,14 +379,20 @@ export interface FileRouteTypes {
     | '/routine'
     | '/settings'
     | '/admin/assignments'
+    | '/admin/deletion-requests'
+    | '/admin/events'
     | '/admin/faculty'
     | '/admin/login'
     | '/admin/marks-sheets'
     | '/admin/results'
     | '/admin/routine'
     | '/api/health'
+    | '/faculty/attendance'
     | '/faculty/dashboard'
     | '/faculty/register'
+    | '/faculty/results'
+    | '/faculty/routine'
+    | '/faculty/settings'
     | '/admin/'
     | '/api/auth/$'
     | '/api/faculty/$'
@@ -337,6 +407,7 @@ export interface FileRouteTypes {
     | '/registration-submitted'
     | '/verification-success'
     | '/academics'
+    | '/attendance'
     | '/courses'
     | '/dashboard'
     | '/events'
@@ -347,14 +418,20 @@ export interface FileRouteTypes {
     | '/routine'
     | '/settings'
     | '/admin/assignments'
+    | '/admin/deletion-requests'
+    | '/admin/events'
     | '/admin/faculty'
     | '/admin/login'
     | '/admin/marks-sheets'
     | '/admin/results'
     | '/admin/routine'
     | '/api/health'
+    | '/faculty/attendance'
     | '/faculty/dashboard'
     | '/faculty/register'
+    | '/faculty/results'
+    | '/faculty/routine'
+    | '/faculty/settings'
     | '/admin'
     | '/api/auth/$'
     | '/api/faculty/$'
@@ -370,6 +447,7 @@ export interface FileRouteTypes {
     | '/registration-submitted'
     | '/verification-success'
     | '/_app/academics'
+    | '/_app/attendance'
     | '/_app/courses'
     | '/_app/dashboard'
     | '/_app/events'
@@ -380,14 +458,20 @@ export interface FileRouteTypes {
     | '/_app/routine'
     | '/_app/settings'
     | '/admin/assignments'
+    | '/admin/deletion-requests'
+    | '/admin/events'
     | '/admin/faculty'
     | '/admin/login'
     | '/admin/marks-sheets'
     | '/admin/results'
     | '/admin/routine'
     | '/api/health'
+    | '/faculty/attendance'
     | '/faculty/dashboard'
     | '/faculty/register'
+    | '/faculty/results'
+    | '/faculty/routine'
+    | '/faculty/settings'
     | '/admin/'
     | '/api/auth/$'
     | '/api/faculty/$'
@@ -404,14 +488,20 @@ export interface RootRouteChildren {
   RegistrationSubmittedRoute: typeof RegistrationSubmittedRoute
   VerificationSuccessRoute: typeof VerificationSuccessRoute
   AdminAssignmentsRoute: typeof AdminAssignmentsRoute
+  AdminDeletionRequestsRoute: typeof AdminDeletionRequestsRoute
+  AdminEventsRoute: typeof AdminEventsRoute
   AdminFacultyRoute: typeof AdminFacultyRoute
   AdminLoginRoute: typeof AdminLoginRoute
   AdminMarksSheetsRoute: typeof AdminMarksSheetsRoute
   AdminResultsRoute: typeof AdminResultsRoute
   AdminRoutineRoute: typeof AdminRoutineRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  FacultyAttendanceRoute: typeof FacultyAttendanceRoute
   FacultyDashboardRoute: typeof FacultyDashboardRoute
   FacultyRegisterRoute: typeof FacultyRegisterRoute
+  FacultyResultsRoute: typeof FacultyResultsRoute
+  FacultyRoutineRoute: typeof FacultyRoutineRoute
+  FacultySettingsRoute: typeof FacultySettingsRoute
   AdminIndexRoute: typeof AdminIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiFacultySplatRoute: typeof ApiFacultySplatRoute
@@ -481,6 +571,13 @@ declare module '@tanstack/react-router' {
       path: '/academics'
       fullPath: '/academics'
       preLoaderRoute: typeof AppAcademicsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/attendance': {
+      id: '/_app/attendance'
+      path: '/attendance'
+      fullPath: '/attendance'
+      preLoaderRoute: typeof AppAttendanceRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/courses': {
@@ -560,6 +657,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminAssignmentsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/admin/deletion-requests': {
+      id: '/admin/deletion-requests'
+      path: '/admin/deletion-requests'
+      fullPath: '/admin/deletion-requests'
+      preLoaderRoute: typeof AdminDeletionRequestsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/admin/events': {
+      id: '/admin/events'
+      path: '/admin/events'
+      fullPath: '/admin/events'
+      preLoaderRoute: typeof AdminEventsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/admin/faculty': {
       id: '/admin/faculty'
       path: '/admin/faculty'
@@ -602,6 +713,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiHealthRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/faculty/attendance': {
+      id: '/faculty/attendance'
+      path: '/faculty/attendance'
+      fullPath: '/faculty/attendance'
+      preLoaderRoute: typeof FacultyAttendanceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/faculty/dashboard': {
       id: '/faculty/dashboard'
       path: '/faculty/dashboard'
@@ -614,6 +732,27 @@ declare module '@tanstack/react-router' {
       path: '/faculty/register'
       fullPath: '/faculty/register'
       preLoaderRoute: typeof FacultyRegisterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/faculty/results': {
+      id: '/faculty/results'
+      path: '/faculty/results'
+      fullPath: '/faculty/results'
+      preLoaderRoute: typeof FacultyResultsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/faculty/routine': {
+      id: '/faculty/routine'
+      path: '/faculty/routine'
+      fullPath: '/faculty/routine'
+      preLoaderRoute: typeof FacultyRoutineRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/faculty/settings': {
+      id: '/faculty/settings'
+      path: '/faculty/settings'
+      fullPath: '/faculty/settings'
+      preLoaderRoute: typeof FacultySettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/auth/$': {
@@ -642,6 +781,7 @@ declare module '@tanstack/react-router' {
 
 interface AppRouteChildren {
   AppAcademicsRoute: typeof AppAcademicsRoute
+  AppAttendanceRoute: typeof AppAttendanceRoute
   AppCoursesRoute: typeof AppCoursesRoute
   AppDashboardRoute: typeof AppDashboardRoute
   AppEventsRoute: typeof AppEventsRoute
@@ -655,6 +795,7 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppAcademicsRoute: AppAcademicsRoute,
+  AppAttendanceRoute: AppAttendanceRoute,
   AppCoursesRoute: AppCoursesRoute,
   AppDashboardRoute: AppDashboardRoute,
   AppEventsRoute: AppEventsRoute,
@@ -678,14 +819,20 @@ const rootRouteChildren: RootRouteChildren = {
   RegistrationSubmittedRoute: RegistrationSubmittedRoute,
   VerificationSuccessRoute: VerificationSuccessRoute,
   AdminAssignmentsRoute: AdminAssignmentsRoute,
+  AdminDeletionRequestsRoute: AdminDeletionRequestsRoute,
+  AdminEventsRoute: AdminEventsRoute,
   AdminFacultyRoute: AdminFacultyRoute,
   AdminLoginRoute: AdminLoginRoute,
   AdminMarksSheetsRoute: AdminMarksSheetsRoute,
   AdminResultsRoute: AdminResultsRoute,
   AdminRoutineRoute: AdminRoutineRoute,
   ApiHealthRoute: ApiHealthRoute,
+  FacultyAttendanceRoute: FacultyAttendanceRoute,
   FacultyDashboardRoute: FacultyDashboardRoute,
   FacultyRegisterRoute: FacultyRegisterRoute,
+  FacultyResultsRoute: FacultyResultsRoute,
+  FacultyRoutineRoute: FacultyRoutineRoute,
+  FacultySettingsRoute: FacultySettingsRoute,
   AdminIndexRoute: AdminIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiFacultySplatRoute: ApiFacultySplatRoute,

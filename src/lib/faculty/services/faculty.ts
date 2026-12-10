@@ -5,6 +5,7 @@ import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
 import { mapProfile, requireAdmin } from './guards.ts';
 import { sendFacultyActivationEmail, sendFacultyRejectionEmail } from '../activation.server.ts';
+import { upsertHostFacultyProfile } from './linking.ts';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -76,16 +77,53 @@ export async function facultyHistory(deps: Deps, p: Principal | null, profileId:
   const prof = await deps.db.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
   if (!prof) throw notFound('Faculty profile not found');
   const history = await deps.db.all('SELECT from_status,to_status,actor_user_id,reason,created_at FROM fac_approval_history WHERE faculty_profile_id = ? ORDER BY created_at', [profileId]);
-  return { profile: (await withUsers(deps, [prof]))[0], history: history.map((h: any) => ({ fromStatus: h.from_status, toStatus: h.to_status, actorUserId: h.actor_user_id, reason: h.reason, at: h.created_at })) };
+  // Host linkage (A3): the host row the approval created, if any —
+  // the admin detail shows the assigned short form and whether the
+  // department mapped, so an unmapped department is visible for
+  // review instead of silently NULL.
+  const host: any = await deps.db.get('SELECT id, short_form, department_id, approval_status FROM faculty_profiles WHERE user_id = ?', [(prof as any).user_id]);
+  return {
+    profile: (await withUsers(deps, [prof]))[0],
+    hostProfile: host
+      ? { id: String(host.id), shortForm: (host.short_form as string | null) ?? null, departmentId: (host.department_id as string | null) ?? null, approvalStatus: String(host.approval_status) }
+      : null,
+    history: history.map((h: any) => ({ fromStatus: h.from_status, toStatus: h.to_status, actorUserId: h.actor_user_id, reason: h.reason, at: h.created_at })),
+  };
 }
 
 const TRANSITIONS: Record<string, string[]> = { PENDING: ['APPROVED', 'REJECTED'], APPROVED: ['SUSPENDED'], SUSPENDED: ['APPROVED'], REJECTED: [] };
 
-export async function decideFaculty(deps: Deps, p: Principal | null, profileId: string, decision: 'APPROVED' | 'REJECTED' | 'SUSPENDED', reasonIn: unknown) {
+export interface DecideFacultyOptions {
+  /**
+   * Admin-assigned faculty short form (D-1, Phase 1 final update §6.4):
+   * 2–4 letters + optional trailing digit, e.g. SAS. Only used on
+   * APPROVE, for the host `faculty_profiles` row. Blank/absent means
+   * NULL — NEVER auto-derived from a name. A colliding short form
+   * fails the whole decision (the approval rolls back, no email).
+   */
+  shortForm?: unknown;
+}
+
+export interface DecideFacultyResult {
+  profileId: string;
+  approvalStatus: 'APPROVED' | 'REJECTED' | 'SUSPENDED';
+  emailSent: boolean;
+  /** Host `faculty_profiles` row id created/updated on APPROVE (null otherwise). */
+  hostProfileId: string | null;
+  /**
+   * True when the host row was created with `department_id = NULL`
+   * because the free-text department could not be mapped to a
+   * `departments` row — the application is listed for admin review
+   * of the department mapping (§6.4). False on non-APPROVE decisions.
+   */
+  departmentUnmapped: boolean;
+}
+
+export async function decideFaculty(deps: Deps, p: Principal | null, profileId: string, decision: 'APPROVED' | 'REJECTED' | 'SUSPENDED', reasonIn: unknown, opts: DecideFacultyOptions = {}): Promise<DecideFacultyResult> {
   const admin = requireAdmin(deps, p);
   const reason = str(reasonIn, 'Reason', { optional: decision === 'APPROVED', max: 500 }) || null;
   const now = deps.clock.now().toISOString();
-  const { from } = await deps.db.transaction(async (tx) => {
+  const { from, hostProfileId, departmentUnmapped } = await deps.db.transaction(async (tx) => {
     const row: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
     if (!row) throw notFound('Faculty profile not found');
     if (!TRANSITIONS[row.approval_status]?.includes(decision)) throw conflict(`Cannot change status from ${row.approval_status} to ${decision}`);
@@ -95,9 +133,46 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     if (r.changes !== 1) throw conflict('This application was already updated by someone else');
     await tx.run('INSERT INTO fac_approval_history(id,faculty_profile_id,from_status,to_status,actor_user_id,reason,created_at) VALUES (?,?,?,?,?,?,?)',
       [newId(), profileId, row.approval_status, decision, admin.userId, reason, now]);
-    return { from: row.approval_status as string, userId: row.user_id as string };
+    // ── Host linkage (A3/A4, Phase 2a) — SAME transaction as the
+    // approval above, through the same `tx` (see linking.ts header:
+    // the host layer's own connection would NOT share this
+    // transaction). Any failure here rolls the whole decision back,
+    // so an approved faculty member can never exist without a host
+    // row, and no activation email is sent for a rolled-back approval.
+    let hostProfileId: string | null = null;
+    let departmentUnmapped = false;
+    if (decision === 'APPROVED') {
+      const host = await upsertHostFacultyProfile(tx, {
+        facProfile: row,
+        adminUserId: admin.userId,
+        approvalStatus: 'APPROVED',
+        reviewReason: reason,
+        shortForm: opts.shortForm,
+        now,
+      });
+      hostProfileId = host.id;
+      departmentUnmapped = host.departmentUnmapped;
+      // Reinstatement restores the preserved rows (no-op on a first
+      // approval, when no assignments exist yet).
+      await tx.run('UPDATE faculty_assignments SET active = true, updated_at = ? WHERE faculty_profile_id = ?', [now, host.id]);
+      await tx.run('UPDATE fac_section_courses SET active = true, updated_at = ? WHERE faculty_profile_id = ?', [now, profileId]);
+    } else if (decision === 'SUSPENDED') {
+      // Mirror the suspension to the host row (kept, never deleted —
+      // routine entries may reference it) and deactivate the
+      // preserved assignment rows.
+      const host: any = await tx.get('SELECT id FROM faculty_profiles WHERE user_id = ?', [row.user_id]);
+      if (host) {
+        await tx.run("UPDATE faculty_profiles SET approval_status = 'SUSPENDED', reviewed_by = ?, reviewed_at = ?, review_reason = ?, updated_at = ? WHERE id = ?",
+          [admin.userId, now, reason, now, host.id]);
+        await tx.run('UPDATE faculty_assignments SET active = false, updated_at = ? WHERE faculty_profile_id = ?', [now, host.id]);
+      }
+      await tx.run('UPDATE fac_section_courses SET active = false, updated_at = ? WHERE faculty_profile_id = ?', [now, profileId]);
+    }
+    // REJECTED creates no host row (§6.2): a rejected applicant never
+    // reaches the host table, so there is nothing to clean up.
+    return { from: row.approval_status as string, userId: row.user_id as string, hostProfileId, departmentUnmapped };
   });
-  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason } });
+  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason, hostProfileId, departmentUnmapped } });
 
   // First approval only (A9: the welcome email goes out only on the
   // first approval — a reinstatement sends nothing): the approved
@@ -138,7 +213,7 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
       emailSent = sent.emailSent;
     }
   }
-  return { profileId, approvalStatus: decision, emailSent };
+  return { profileId, approvalStatus: decision, emailSent, hostProfileId, departmentUnmapped };
 }
 
 /**

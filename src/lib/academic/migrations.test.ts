@@ -1,10 +1,10 @@
 /**
  * Academic core + Phase 2 migration tests (Stage A).
  *
- * Applies migrations 0001–0017 to a FRESH PGLite DB (via
- * src/lib/test-pglite.ts) and asserts the tables and the constraints
- * that carry business rules exist and hold. Mirrors the Phase 2
- * checks in scripts/validate-migrations.mjs as a test so
+ * Applies every `migrations/*.sql` file in filename order to a FRESH
+ * PGLite DB (via src/lib/test-pglite.ts) and asserts the tables and
+ * the constraints that carry business rules exist and hold. Mirrors
+ * the Phase 2 checks in scripts/validate-migrations.mjs as a test so
  * `npm run test:src` covers the schema.
  *
  * No production data is touched. The real application c25b3803 is never
@@ -143,6 +143,93 @@ describe("Phase 2 migrations (0014–0017)", () => {
       await pg.exec(
         `insert into result_records(id,result_upload_id,student_user_id,course_id,student_id_raw,attempt_no)
            values('rr3','ru1','u1','c1','222-115-068',2)`,
+      );
+    } finally {
+      await pg.close();
+    }
+  });
+});
+
+describe("0030: at most one active academic session (P-1)", () => {
+  it("admits the first active session and refuses a second", async () => {
+    const { pg } = await createTestPglite();
+    try {
+      await pg.exec(
+        `insert into academic_sessions(id,name,term,year,status) values('as1','Autumn 2026','Autumn',2026,'active');`,
+      );
+      // Different (term, year) so only the active-session index can refuse this.
+      await assert.rejects(
+        pg.exec(
+          `insert into academic_sessions(id,name,term,year,status) values('as2','Spring 2027','Spring',2027,'active')`,
+        ),
+        /uq_academic_sessions_one_active/,
+      );
+      const active = await pg.query<{ count: string }>(
+        `select count(*)::text as count from academic_sessions where status = 'active'`,
+      );
+      assert.equal(active.rows[0].count, "1");
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("allows multiple inactive / upcoming sessions", async () => {
+    const { pg } = await createTestPglite();
+    try {
+      await pg.exec(
+        `insert into academic_sessions(id,name,term,year,status) values
+           ('as1','Autumn 2026','Autumn',2026,'upcoming'),
+           ('as2','Spring 2027','Spring',2027,'closed'),
+           ('as3','Summer 2027','Summer',2027,'upcoming');`,
+      );
+      const total = await pg.query<{ count: string }>(
+        `select count(*)::text as count from academic_sessions`,
+      );
+      assert.equal(total.rows[0].count, "3");
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("deactivate-then-activate succeeds, with no active session between the two saves", async () => {
+    const { pg } = await createTestPglite();
+    try {
+      await pg.exec(
+        `insert into academic_sessions(id,name,term,year,status) values
+           ('as1','Autumn 2026','Autumn',2026,'active'),
+           ('as2','Spring 2027','Spring',2027,'upcoming');`,
+      );
+      await pg.exec(`update academic_sessions set status = 'closed' where id = 'as1'`);
+      // Documented P-1 behaviour (Decision 3): switching is two
+      // separate saves, so between them no session is active.
+      const between = await pg.query<{ count: string }>(
+        `select count(*)::text as count from academic_sessions where status = 'active'`,
+      );
+      assert.equal(between.rows[0].count, "0");
+      await pg.exec(`update academic_sessions set status = 'active' where id = 'as2'`);
+      const active = await pg.query<{ id: string }>(
+        `select id from academic_sessions where status = 'active'`,
+      );
+      assert.deepEqual(active.rows.map((r) => r.id), ["as2"]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("the index is a partial unique index on status = 'active'", async () => {
+    const { pg } = await createTestPglite();
+    try {
+      const res = await pg.query<{ def: string }>(
+        `select pg_get_indexdef(i.indexrelid) as def
+           from pg_index i join pg_class c on c.oid = i.indexrelid
+          where c.relname = 'uq_academic_sessions_one_active'`,
+      );
+      assert.equal(res.rows.length, 1);
+      const def = res.rows[0].def;
+      assert.ok(def.includes("UNIQUE"), `expected UNIQUE in ${def}`);
+      assert.ok(
+        def.includes("status = 'active'"),
+        `expected predicate status = 'active' in ${def}`,
       );
     } finally {
       await pg.close();

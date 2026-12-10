@@ -1,15 +1,17 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, ArrowRight } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   ApiError,
+  getAcademicOptions,
   requestReregistrationOtp,
   submitRegistration,
   verifyReregistrationOtp,
+  type AcademicOptions,
 } from "@/lib/registration-api";
 import { isBangladeshiMobileNumber, isEmail } from "@/lib/format";
 import { Button } from "@/components/ui/button";
-import { Field, TextInput } from "@/components/ui/field";
+import { Field, SelectInput, TextInput } from "@/components/ui/field";
 import { FileUpload } from "@/components/ui/file-upload";
 import { FacultySignupTab } from "./faculty-signup-tab";
 
@@ -65,6 +67,40 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
   const [studentId, setStudentId] = useState("");
   const [idFront, setIdFront] = useState<File | null>(null);
   const [idBack, setIdBack] = useState<File | null>(null);
+
+  // Phase 2a (A5): Department → Batch → Section, from the
+  // admin-configured academic rows (never invented, no free-text
+  // fallback). Loaded once on mount; `null` while loading, empty
+  // departments when nothing is configured yet (empty state below).
+  const [academicOptions, setAcademicOptions] = useState<AcademicOptions | null>(null);
+  const [academicOptionsFailed, setAcademicOptionsFailed] = useState(false);
+  const [departmentId, setDepartmentId] = useState("");
+  const [batchId, setBatchId] = useState("");
+  const [sectionId, setSectionId] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    getAcademicOptions()
+      .then((options) => {
+        if (!cancelled) setAcademicOptions(options);
+      })
+      .catch(() => {
+        if (!cancelled) setAcademicOptionsFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const academicConfigured = (academicOptions?.departments.length ?? 0) > 0;
+  const batchOptions = academicConfigured
+    ? academicOptions!.batches.filter((b) =>
+        academicOptions!.programs.some((p) => p.id === b.programId && p.departmentId === departmentId),
+      )
+    : [];
+  const sectionOptions = batchId
+    ? (academicOptions?.sections.filter((s) => s.batchId === batchId) ?? [])
+    : [];
 
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
@@ -166,6 +202,16 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
     const next: Errors = {};
     if (!fullName.trim()) next.fullName = "Enter your full name.";
     if (!studentId.trim()) next.studentId = "Enter your student ID number.";
+    // Phase 2a (A5): when the university has configured departments,
+    // batches and sections, all three are required (the server
+    // refuses a partial selection with a 400). When nothing is
+    // configured the fields are not shown and registration proceeds
+    // without them — the admin completes them at review.
+    if (academicConfigured) {
+      if (!departmentId) next.departmentId = "Select your department.";
+      if (!batchId) next.batchId = "Select your batch.";
+      if (!sectionId) next.sectionId = "Select your section.";
+    }
     if (!idFront) next.idFront = "Upload the front of your student ID card.";
     if (!idBack) next.idBack = "Upload the back of your student ID card.";
     const trimmedPhone = phone.trim();
@@ -203,6 +249,15 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
       const form = new FormData();
       form.append("fullName", fullName.trim());
       form.append("studentId", studentId.trim());
+      // Phase 2a (A5): the selected academic ids, when configured.
+      // The server validates them against the configured rows (a
+      // forged id, or a section from another batch, is a 400 and
+      // creates no account).
+      if (academicConfigured) {
+        form.append("departmentId", departmentId);
+        form.append("batchId", batchId);
+        form.append("sectionId", sectionId);
+      }
       form.append("phone", phone.trim());
       // Field names match the backend registration schema
       // (`src/lib/registration/register.server.ts`): `personalEmail` (not
@@ -251,7 +306,9 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                 ? "The front and back images look identical. Upload both sides of your ID card."
                 : err.code === "ID_CARD_BACK_REQUIRED"
                   ? "Upload the back of your student ID card."
-                  : "Registration failed. Please check your details and try again.",
+                  : err.code === "INVALID_ACADEMIC_SELECTION"
+                    ? "That department, batch or section does not match our records. Please pick them again from the lists."
+                    : "Registration failed. Please check your details and try again.",
           });
         }
       } else {
@@ -438,6 +495,93 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                 aria-invalid={Boolean(errors.studentId)}
               />
             </Field>
+
+            {/* Phase 2a (A5): Department → Batch → Section, dependent
+                dropdowns from the admin-configured academic rows. A
+                section belongs to its batch, a batch to its
+                department's programme — the server re-checks all of
+                it. When nothing is configured yet, this block is an
+                honest empty state: no invented options, no free-text
+                fallback, and registration still works (the admin
+                completes the batch and section at review). */}
+            {academicOptions === null && !academicOptionsFailed ? (
+              <p role="status" className="type-sm text-muted">
+                Loading departments, batches and sections…
+              </p>
+            ) : academicConfigured ? (
+              <>
+                <Field label="Department" htmlFor="departmentId" error={errors.departmentId}>
+                  <SelectInput
+                    id="departmentId"
+                    name="departmentId"
+                    value={departmentId}
+                    onChange={(event) => {
+                      setDepartmentId(event.target.value);
+                      setBatchId("");
+                      setSectionId("");
+                    }}
+                    aria-invalid={Boolean(errors.departmentId)}
+                  >
+                    <option value="">Select your department</option>
+                    {academicOptions!.departments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </SelectInput>
+                </Field>
+
+                <Field label="Batch" htmlFor="batchId" error={errors.batchId}>
+                  <SelectInput
+                    id="batchId"
+                    name="batchId"
+                    value={batchId}
+                    disabled={!departmentId}
+                    onChange={(event) => {
+                      setBatchId(event.target.value);
+                      setSectionId("");
+                    }}
+                    aria-invalid={Boolean(errors.batchId)}
+                  >
+                    <option value="">
+                      {departmentId ? "Select your batch" : "Select a department first"}
+                    </option>
+                    {batchOptions.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </SelectInput>
+                </Field>
+
+                <Field label="Section" htmlFor="sectionId" error={errors.sectionId}>
+                  <SelectInput
+                    id="sectionId"
+                    name="sectionId"
+                    value={sectionId}
+                    disabled={!batchId}
+                    onChange={(event) => setSectionId(event.target.value)}
+                    aria-invalid={Boolean(errors.sectionId)}
+                  >
+                    <option value="">
+                      {batchId ? "Select your section" : "Select a batch first"}
+                    </option>
+                    {sectionOptions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </SelectInput>
+                </Field>
+              </>
+            ) : (
+              <p role="status" className="type-sm text-muted">
+                Batch and section selection is not available yet — the
+                university has not set up departments, batches or
+                sections. You can still register; an administrator will
+                assign your batch and section during review.
+              </p>
+            )}
 
             <FileUpload
               label="ID Card — Front"

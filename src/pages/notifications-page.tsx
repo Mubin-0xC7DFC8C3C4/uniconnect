@@ -1,9 +1,6 @@
-import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
-import { notifications, type NotificationKind } from "@/data/demo";
 import { formatDateLabel } from "@/lib/format";
 import { cn } from "@/lib/cn";
-import { useAppStore, type NotifPrefs } from "@/lib/store";
 import {
   fetchMyNotifications,
   markAllMyNotificationsRead,
@@ -12,198 +9,167 @@ import {
 } from "@/lib/notifications-client";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
-import { PrefsFields } from "@/components/prefs-fields";
 import { Button } from "@/components/ui/button";
 
-const FILTERS: { id: "all" | NotificationKind; label: string }[] = [
+type FilterId = "all" | "academic" | "routine" | "results";
+
+const FILTERS: { id: FilterId; label: string }[] = [
   { id: "all", label: "All" },
   { id: "academic", label: "Academic" },
   { id: "routine", label: "Routine" },
-  { id: "announcements", label: "Announcements" },
-  { id: "events", label: "Events" },
   { id: "results", label: "Results" },
 ];
 
-export function NotificationsPage() {
-  const prefs = useAppStore((state) => state.prefs);
-  const setPrefs = useAppStore((state) => state.setPrefs);
-  const readIds = useAppStore((state) => state.readNotificationIds);
-  const markNotificationRead = useAppStore((state) => state.markNotificationRead);
-  const markNotificationsRead = useAppStore((state) => state.markNotificationsRead);
-  const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("all");
-  const [showPrefs, setShowPrefs] = useState(false);
+const ACADEMIC_TYPES = ["marks_submitted", "marks_approved", "marks_returned", "marks_reopened"];
 
-  // Server-side inbox (Notification Gap Fix, migration 0018): real
-  // routine / result / marks notifications for the signed-in user.
-  // Loaded best-effort — the sample list below is untouched and the
-  // page still renders if the inbox cannot be reached.
-  const [serverNotes, setServerNotes] = useState<NotificationRow[] | null>(null);
-  const [serverUnread, setServerUnread] = useState(0);
-  const [serverError, setServerError] = useState<string | null>(null);
+function matchesFilter(item: NotificationRow, filter: FilterId): boolean {
+  if (filter === "all") return true;
+  if (filter === "routine") return item.type === "routine_published";
+  if (filter === "results") return item.type === "result_published";
+  return ACADEMIC_TYPES.includes(item.type);
+}
+
+export function NotificationsPage() {
+  const [filter, setFilter] = useState<FilterId>("all");
+  const [notes, setNotes] = useState<NotificationRow[] | null>(null);
+  const [unread, setUnread] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     fetchMyNotifications()
       .then((res) => {
         if (cancelled) return;
-        setServerNotes(res.notifications);
-        setServerUnread(res.unreadCount);
+        setNotes(res.notifications);
+        setUnread(res.unreadCount);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        setServerError(err instanceof Error ? err.message : "Could not load your notifications.");
+        setError(err instanceof Error ? err.message : "Could not load your notifications.");
       });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  async function markServerRead(id: string) {
+  async function markRead(id: string) {
     try {
       await markMyNotificationRead(id);
     } catch {
       // Read state is a nicety, not the notification itself — a
       // failed mark must not hide the notification.
     }
-    setServerNotes((notes) =>
-      (notes ?? []).map((n) => (n.id === id ? { ...n, isRead: true } : n)),
-    );
-    setServerUnread((n) => Math.max(0, n - 1));
+    setNotes((current) => (current ?? []).map((n) => (n.id === id ? { ...n, isRead: true } : n)));
+    setUnread((n) => Math.max(0, n - 1));
   }
 
-  async function markServerAllRead() {
+  async function markAllRead() {
     try {
       await markAllMyNotificationsRead();
     } catch {
-      // See markServerRead: never hide notifications over read state.
+      // See markRead: never hide notifications over read state.
     }
-    setServerNotes((notes) => (notes ?? []).map((n) => ({ ...n, isRead: true })));
-    setServerUnread(0);
+    setNotes((current) => (current ?? []).map((n) => ({ ...n, isRead: true })));
+    setUnread(0);
   }
 
-  const visible = useMemo(() => {
-    return notifications.filter((item) => {
-      if (!prefs[item.kind]) return false;
-      if (filter !== "all" && item.kind !== filter) return false;
-      return true;
-    });
-  }, [filter, prefs]);
+  const visible = useMemo(() => (notes ?? []).filter((item) => matchesFilter(item, filter)), [notes, filter]);
 
   return (
     <div className="flex flex-col gap-8">
       <PageHeader
-        kicker="This browser"
+        kicker={unread > 0 ? `${unread} unread` : undefined}
         title="Notifications"
-        lede="Routine changes, notices, events, and result notes from the sample set. Preferences hide a category. They do not subscribe you to anything."
+        lede="Routine publications, result publications, and marks decisions sent to you by the university."
         actions={
-          <Button
-            variant="secondary"
-            onClick={() => markNotificationsRead(visible.map((item) => item.id))}
-            disabled={visible.every((item) => readIds.includes(item.id))}
-          >
-            Mark visible as read
-          </Button>
-        }
-      />
-      {/* Server-side inbox: real routine / result / marks notifications
-          for the signed-in user (Notification Gap Fix). The sample list
-          below is unchanged; this section is the live inbox. */}
-      <section aria-label="Your notifications">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="type-lg font-medium text-fg">
-            Your notifications{serverUnread > 0 ? ` (${serverUnread} unread)` : ""}
-          </h2>
-          {serverNotes && serverNotes.length > 0 ? (
-            <Button variant="secondary" onClick={() => void markServerAllRead()} disabled={serverUnread === 0}>
+          notes && notes.length > 0 ? (
+            <Button variant="secondary" onClick={() => void markAllRead()} disabled={unread === 0}>
               Mark all as read
             </Button>
-          ) : null}
-        </div>
-        {serverError ? (
-          <p className="mt-2 type-sm text-muted">Your notifications could not be loaded ({serverError}). The sample list below is still available.</p>
-        ) : serverNotes === null ? (
-          <p className="mt-2 type-sm text-muted">Loading your notifications…</p>
-        ) : serverNotes.length === 0 ? (
-          <p className="mt-2 type-sm text-muted">No notifications yet — routine publications, results, and marks decisions will appear here.</p>
-        ) : (
-          <ul className="mt-2 border-t border-line">
-            {serverNotes.map((item) => (
-              <li key={item.id} className="border-b border-line">
-                <button
-                  type="button"
-                  onClick={() => void markServerRead(item.id)}
-                  className="block w-full py-4 text-left"
-                >
-                  <p className="type-xs text-faint">
-                    {item.isRead ? "Read · " : "Unread · "}
-                    {item.type.replaceAll("_", " ")}
-                    {item.createdAt ? ` · ${formatDateLabel(item.createdAt)}` : ""}
-                  </p>
-                  <p className="mt-1 type-sm font-medium text-fg">{item.title}</p>
-                  <p className="mt-1 type-sm text-muted">{item.body}</p>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <div className="flex gap-2 overflow-x-auto" role="tablist" aria-label="Notification type">
-        {FILTERS.map((item) => {
-          const selected = filter === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              onClick={() => setFilter(item.id)}
-              className={cn(
-                "min-h-11 shrink-0 border px-3 type-sm r-pill",
-                selected ? "border-fg bg-fg text-bg" : "border-line text-muted",
-              )}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-      </div>
-      {visible.length === 0 ? (
+          ) : undefined
+        }
+      />
+      {error ? (
         <EmptyState
-          title="Nothing in this view."
-          body="A category may be turned off in preferences, or the sample list has no items of this type."
+          title="Your notifications could not be loaded."
+          body={`Please try again later. (${error})`}
+        />
+      ) : notes === null ? (
+        <p className="type-sm text-muted">Loading your notifications…</p>
+      ) : notes.length === 0 ? (
+        <EmptyState
+          title="No notifications yet."
+          body="Routine publications, results, and marks decisions will appear here when the university sends them to you."
         />
       ) : (
-        <ul className="border-t border-line">
-          {visible.map((item) => {
-            const unread = !readIds.includes(item.id);
-            return (
-              <li key={item.id} className="border-b border-line">
-                <Link
-                  to={item.href as "/"}
-                  onClick={() => markNotificationRead(item.id)}
-                  className="block py-4"
+        <>
+          <div className="flex gap-2 overflow-x-auto" role="tablist" aria-label="Notification type">
+            {FILTERS.map((item) => {
+              const selected = filter === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setFilter(item.id)}
+                  className={cn(
+                    "min-h-11 shrink-0 border px-3 type-sm r-pill",
+                    selected ? "border-fg bg-fg text-bg" : "border-line text-muted hover:bg-sunken",
+                  )}
                 >
-                  <p className="type-xs text-faint">
-                    {unread ? "Unread · " : "Read · "}
-                    {item.kind} · {formatDateLabel(item.date)}
-                  </p>
-                  <p className="mt-1 type-sm font-medium text-fg">{item.title}</p>
-                  <p className="mt-1 type-sm text-muted">{item.body}</p>
-                </Link>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <section>
-        <button type="button" className="type-sm font-medium underline-offset-4 hover:underline" onClick={() => setShowPrefs((value) => !value)} aria-expanded={showPrefs}>
-          {showPrefs ? "Hide preferences" : "Notification preferences"}
-        </button>
-        {showPrefs ? (
-          <div className="mt-4">
-            <PrefsFields prefs={prefs} onChange={(key: keyof NotifPrefs, value) => setPrefs({ [key]: value })} />
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
-        ) : null}
-      </section>
+          {visible.length === 0 ? (
+            <EmptyState
+              title="Nothing in this view."
+              body="There are no notifications of this type yet. Switch back to All to see everything."
+            />
+          ) : (
+            <ul className="border-t border-line">
+              {visible.map((item) => (
+                <li key={item.id} className="border-b border-line">
+                  <button
+                    type="button"
+                    onClick={() => void markRead(item.id)}
+                    className="block w-full py-4 text-left"
+                  >
+                    <p className="type-xs text-faint">
+                      {item.isRead ? "Read · " : "Unread · "}
+                      {labelForType(item.type)}
+                      {item.createdAt ? ` · ${formatDateLabel(item.createdAt)}` : ""}
+                    </p>
+                    <p className="mt-1 type-sm font-medium text-fg">{item.title}</p>
+                    <p className="mt-1 type-sm text-muted">{item.body}</p>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
     </div>
   );
+}
+
+function labelForType(type: string): string {
+  switch (type) {
+    case "routine_published":
+      return "Routine";
+    case "result_published":
+      return "Result";
+    case "marks_submitted":
+      return "Marks submitted";
+    case "marks_approved":
+      return "Marks approved";
+    case "marks_returned":
+      return "Marks returned";
+    case "marks_reopened":
+      return "Marks reopened";
+    default:
+      return type.replaceAll("_", " ");
+  }
 }

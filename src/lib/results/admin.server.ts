@@ -44,6 +44,11 @@ import {
   type ResultDb,
 } from "./match.server.ts";
 import { computeCgpa, parsePolicies } from "./cgpa.server.ts";
+import { pairResultPages, type PairingReport } from "./pairing.ts";
+import {
+  REFERENCE_COURSE_CODES,
+  isReferenceExamination,
+} from "./result-schema.ts";
 import {
   notifyResultsPublished,
   runNotificationBestEffort,
@@ -351,7 +356,17 @@ export async function runResultExtraction(
       let courses = first.courses;
       let recordsSoFar = 0;
       const warnings = [...first.warnings];
+      // Phase 2D pairing: keep every page's extracted records and
+      // per-page course lists in memory so the odd/even pairing +
+      // course-schema report can be computed once all pages are in.
+      // Nothing here is published — the report lands in
+      // `extraction_summary` for the Admin preview, and publication
+      // still requires every stored record to be `matched`.
+      const allExtracted: ExtractedResultRecord[] = [];
+      const coursesByPage: Record<number, string[]> = {};
+      coursesByPage[1] = first.courses.map((c) => c.code);
       const matchAndStore = async (recs: ExtractedResultRecord[], pageNo: number) => {
+        allExtracted.push(...recs);
         const { records } = await matchResultRecords(recs, resultDb, {
           semesterId,
           academicSessionId: sessionId,
@@ -382,6 +397,7 @@ export async function runResultExtraction(
       for (let page = 2; page <= totalPages; page += 1) {
         const pageRes = await extract(pdfPath, { pages: [page] });
         warnings.push(...pageRes.warnings);
+        coursesByPage[page] = pageRes.courses.map((c) => c.code);
         if (!header.programme && pageRes.header.programme) header = pageRes.header;
         if (courses.length === 0) courses = pageRes.courses;
         await matchAndStore(pageRes.records, page);
@@ -408,6 +424,27 @@ export async function runResultExtraction(
       );
       const byStatus: Record<string, number> = {};
       for (const c of counts) byStatus[String(c.match_status)] = toNum(c.n) ?? 0;
+      // Odd/even pairing + course-schema report (Phase 2D). The
+      // reference 10-course schema is applied ONLY when the header
+      // identifies the Spring 2026 3rd-year-1st-term sheet; any other
+      // examination gets structural checks only (roll-set alignment,
+      // duplicates), so a different semester is never false-blocked
+      // by this sheet's course list.
+      const pairing = pairResultPages(
+        allExtracted,
+        coursesByPage,
+        isReferenceExamination(header.examination, header.yearTerm)
+          ? REFERENCE_COURSE_CODES
+          : null,
+      );
+      if (!pairing.clean) {
+        warnings.push(
+          `page pairing: ${pairing.misalignedPairs} misaligned pair(s), ` +
+            `${pairing.singleSideStudents.length} single-side student(s), ` +
+            `${pairing.duplicateKeys.length} duplicate identit(ies), ` +
+            `${pairing.unknownCourses.length} unknown course code(s) — see the pairing report before publishing`,
+        );
+      }
       await db.query(
         `update result_uploads set status = 'extracted',
            extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
@@ -423,6 +460,7 @@ export async function runResultExtraction(
             courses,
             warnings,
             byStatus,
+            pairing,
             publishable: recordsSoFar > 0 && (byStatus.matched ?? 0) === recordsSoFar,
           }),
         ],
@@ -499,10 +537,32 @@ export interface ResultValidation {
   publishable: boolean;
 }
 
+export interface PublicationSummary {
+  /** Stored records in this upload. */
+  totalRecords: number;
+  /** Distinct Roll Numbers in this upload. */
+  distinctStudents: number;
+  /** Distinct students whose every record is `matched`. */
+  studentsAllMatched: number;
+  /** Distinct students with at least one non-`matched` record. */
+  studentsWithIssues: number;
+  /** (student, course) identities appearing more than once in this upload. */
+  duplicateIdentities: number;
+  /** Records whose letter grade / grade point do not agree. */
+  invalidGrades: number;
+  /** Records flagged ambiguous (low OCR confidence or repaired glyphs). */
+  ambiguousValues: number;
+  /** Blank course cells from the pairing report (null when the upload predates pairing). */
+  missingCourseCells: number | null;
+}
+
 export interface ResultPreview {
   upload: ResultUploadRow;
   records: ResultRecordRow[];
   validation: ResultValidation;
+  /** Odd/even page-pairing report from extraction (null for uploads extracted before Phase 2D). */
+  pairing: PairingReport | null;
+  publication: PublicationSummary;
   publications: {
     id: string;
     publishedAt: string | null;
@@ -565,6 +625,43 @@ export async function getResultUploadImpl(
     else if (r.matchStatus === "inconsistent") validation.inconsistent += 1;
   }
   validation.publishable = records.length > 0 && validation.matched === records.length;
+  // Publication readiness (Phase 2D): student-level counts the
+  // record table alone does not show, plus the pairing report the
+  // extraction stored in `extraction_summary` (null for uploads
+  // extracted before Phase 2D — those keep working, they simply
+  // have no pairing report to show).
+  const summaryRaw = (upload.summary?.pairing ?? null) as unknown;
+  const pairing =
+    summaryRaw && typeof summaryRaw === "object"
+      ? (summaryRaw as PairingReport)
+      : null;
+  const byStudent = new Map<string, ResultRecordRow[]>();
+  for (const r of records) {
+    const list = byStudent.get(r.studentIdRaw) ?? [];
+    list.push(r);
+    byStudent.set(r.studentIdRaw, list);
+  }
+  let studentsAllMatched = 0;
+  for (const list of byStudent.values()) {
+    if (list.every((r) => r.matchStatus === "matched")) studentsAllMatched += 1;
+  }
+  const identityGroups = new Map<string, number>();
+  for (const r of records) {
+    const key = `${r.studentIdRaw} :: ${r.courseCodeRaw ?? ""}`;
+    identityGroups.set(key, (identityGroups.get(key) ?? 0) + 1);
+  }
+  let duplicateIdentities = 0;
+  for (const n of identityGroups.values()) if (n > 1) duplicateIdentities += 1;
+  const publication: PublicationSummary = {
+    totalRecords: records.length,
+    distinctStudents: byStudent.size,
+    studentsAllMatched,
+    studentsWithIssues: byStudent.size - studentsAllMatched,
+    duplicateIdentities,
+    invalidGrades: validation.inconsistent,
+    ambiguousValues: validation.ambiguous,
+    missingCourseCells: pairing ? pairing.missingCourseCells : null,
+  };
   const pubRows = await db.query(
     `select id, published_at, published_by, is_current
      from result_publications where result_upload_id = $1 order by published_at desc`,
@@ -578,6 +675,8 @@ export async function getResultUploadImpl(
     upload,
     records,
     validation,
+    pairing,
+    publication,
     publications: pubRows.map((p) => ({
       id: String(p.id),
       publishedAt: toIso(p.published_at),

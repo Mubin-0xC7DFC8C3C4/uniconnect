@@ -63,6 +63,12 @@ export function AdminRoutinePage() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [batchFilter, setBatchFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  // CB-3 (same as admin-results): the entries table used to render only
+  // the first 100 rows, so entries past row 100 could never be
+  // corrected. The server already returns every entry; this paginates
+  // the render so every filtered entry is reachable.
+  const [entriesPage, setEntriesPage] = useState(0);
+  const ENTRIES_PER_PAGE = 50;
   const [correcting, setCorrecting] = useState<string | null>(null);
   const [correctForm, setCorrectForm] = useState({ course: "", room: "", faculty: "", reason: "" });
   const [conflictEntry, setConflictEntry] = useState<{ id: string; label: string } | null>(null);
@@ -146,6 +152,11 @@ export function AdminRoutinePage() {
       void loadPreview(selectedId);
     }
   }, [selectedId, loadPreview]);
+
+  // CB-3: back to page 1 whenever the entry set changes.
+  useEffect(() => {
+    setEntriesPage(0);
+  }, [batchFilter, statusFilter, selectedId]);
 
   async function handleUpload() {
     if (!file) {
@@ -237,6 +248,12 @@ export function AdminRoutinePage() {
     (e) =>
       (batchFilter === "all" || (e.batchLabel ?? "—") === batchFilter) &&
       (statusFilter === "all" || e.matchStatus === statusFilter),
+  );
+  const entryPages = Math.max(1, Math.ceil(shownEntries.length / ENTRIES_PER_PAGE));
+  const safeEntriesPage = Math.min(entriesPage, entryPages - 1);
+  const pageEntries = shownEntries.slice(
+    safeEntriesPage * ENTRIES_PER_PAGE,
+    (safeEntriesPage + 1) * ENTRIES_PER_PAGE,
   );
   const progress =
     job !== null
@@ -511,7 +528,7 @@ export function AdminRoutinePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
-                  {shownEntries.slice(0, 100).map((e) => (
+                  {pageEntries.map((e) => (
                     <tr key={e.id} className="transition-ui hover:bg-sunken/40">
                       <td className="px-4 py-3.5 whitespace-nowrap">{DAYS[e.dayOfWeek]} · {e.startTime}–{e.endTime}</td>
                       <td className="px-4 py-3.5 whitespace-nowrap">{e.batchLabel ?? "—"}</td>
@@ -539,7 +556,36 @@ export function AdminRoutinePage() {
                 </tbody>
               </table>
             </div>
-            {shownEntries.length > 100 ? <p className="border-t border-line px-4 py-3 text-xs text-muted">Showing the first 100 entries — refine the filters to see more.</p> : null}
+            {entryPages > 1 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
+                <p className="text-xs text-muted">
+                  {shownEntries.length === 0
+                    ? "No entries in this filter."
+                    : `Showing ${safeEntriesPage * ENTRIES_PER_PAGE + 1}–${Math.min((safeEntriesPage + 1) * ENTRIES_PER_PAGE, shownEntries.length)} of ${shownEntries.length} entries in this filter.`}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    className="h-8 px-3 text-xs"
+                    disabled={safeEntriesPage === 0}
+                    onClick={() => setEntriesPage((p) => Math.max(0, p - 1))}
+                  >
+                    Previous
+                  </Button>
+                  <span className="text-xs text-muted">
+                    Page {safeEntriesPage + 1} of {entryPages}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    className="h-8 px-3 text-xs"
+                    disabled={safeEntriesPage >= entryPages - 1}
+                    onClick={() => setEntriesPage((p) => Math.min(entryPages - 1, p + 1))}
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            ) : null}
           </div>
         </section>
       ) : null}

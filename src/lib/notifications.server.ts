@@ -437,17 +437,32 @@ export async function resolveRoutineRecipients(
     db,
     `select distinct fp.user_id as user_id, u.email, u."name" as name
      from routine_entries re
-     join faculty_profiles fp on fp.id = re.faculty_profile_id
+     join faculty_profiles fp on fp.id = re.faculty_profile_id and fp.approval_status = 'APPROVED'
      join "user" u on u.id = fp.user_id
      where re.routine_upload_id = $1 and re.faculty_profile_id is not null
      union
      select distinct fp.user_id as user_id, u.email, u."name" as name
      from routine_entries re
      join course_offerings co on co.id = re.course_offering_id
-     join faculty_profiles fp on fp.id = co.faculty_profile_id
+     join faculty_profiles fp on fp.id = co.faculty_profile_id and fp.approval_status = 'APPROVED'
      join "user" u on u.id = fp.user_id
      where re.routine_upload_id = $1 and re.course_offering_id is not null
-       and co.faculty_profile_id is not null`,
+       and co.faculty_profile_id is not null
+     union
+     -- Phase 2C (A12): faculty linked to an affected offering through
+     -- the 0022 fac_section_courses link — notified even when neither
+     -- the entry nor the offering carries a faculty pointer (e.g. the
+     -- offering pointer was never set). Inactive links do not notify.
+     -- Suspended faculty are never notified (owner decision 2026-12-08,
+     -- reconciliation C1/#3): only APPROVED profiles receive publication
+     -- notifications.
+     select distinct ffp.user_id as user_id, u.email, u."name" as name
+     from routine_entries re
+     join fac_section_courses sc on sc.course_offering_id = re.course_offering_id
+     join fac_faculty_profiles ffp on ffp.id = sc.faculty_profile_id and ffp.approval_status = 'APPROVED'
+     join "user" u on u.id = ffp.user_id
+     where re.routine_upload_id = $1 and re.course_offering_id is not null
+       and sc.active = true`,
     [uploadId],
   );
   const merged = new Map<string, NotificationRecipient>();
@@ -457,12 +472,34 @@ export async function resolveRoutineRecipients(
   return [...merged.values()];
 }
 
-/** Result publish recipients: the students whose records are in the upload. */
+/**
+ * Result publish recipients: the students whose records are in the
+ * upload, PLUS the faculty linked to the affected offerings (Phase
+ * 2D, A12 — mirroring what Phase 2C did for routine publish).
+ *
+ * Faculty paths (deduped by user id — a faculty member reachable by
+ * two paths is notified exactly once). BOTH paths are gated on the
+ * recorded student's ENROLLMENT, and that gate is load-bearing: a
+ * result record carries no offering or section, so a section-blind
+ * join (course + session + semester only) would notify every
+ * section's faculty for a shared course. The enrollment join is
+ * what makes the recipient the faculty member who actually teaches
+ * that student:
+ * 1. via enrollment → offering's `faculty_profile_id` pointer;
+ * 2. via enrollment → offering → the 0022 `fac_section_courses`
+ *    link — notified even when the offering carries no faculty
+ *    pointer (e.g. the pointer was never set). Inactive links do
+ *    not notify.
+ * A faculty member linked to a DIFFERENT offering (no recorded
+ * student enrolled there) is never notified. Students with no
+ * enrollment are still notified themselves (path: the record) —
+ * enrollment gates only the faculty paths.
+ */
 export async function resolveResultRecipients(
   db: NotifyDb,
   uploadId: string,
 ): Promise<NotificationRecipient[]> {
-  return loadRecipients(
+  const students = await loadRecipients(
     db,
     `select distinct rr.student_user_id as user_id, u.email, u."name" as name
      from result_records rr
@@ -470,6 +507,45 @@ export async function resolveResultRecipients(
      where rr.result_upload_id = $1 and rr.student_user_id is not null`,
     [uploadId],
   );
+  const faculty = await loadRecipients(
+    db,
+    `select distinct fp.user_id as user_id, u.email, u."name" as name
+     from result_records rr
+     join enrollments e on e.student_user_id = rr.student_user_id and e.status = 'enrolled'
+     join course_offerings co on co.id = e.course_offering_id
+       and co.course_id = rr.course_id
+       and co.academic_session_id is not distinct from rr.academic_session_id
+       and co.semester_id is not distinct from rr.semester_id
+     join faculty_profiles fp on fp.id = co.faculty_profile_id and fp.approval_status = 'APPROVED'
+     join "user" u on u.id = fp.user_id
+     where rr.result_upload_id = $1 and rr.student_user_id is not null
+       and co.faculty_profile_id is not null
+     union
+     -- Phase 2D (A12): faculty linked to the enrolled student's
+     -- offering through the 0022 fac_section_courses link —
+     -- notified even when the offering carries no faculty pointer.
+     -- Inactive links do not notify. Suspended faculty are never
+     -- notified (owner decision 2026-12-08, reconciliation C1/#3):
+     -- only APPROVED profiles receive publication notifications.
+     select distinct ffp.user_id as user_id, u.email, u."name" as name
+     from result_records rr
+     join enrollments e on e.student_user_id = rr.student_user_id and e.status = 'enrolled'
+     join course_offerings co on co.id = e.course_offering_id
+       and co.course_id = rr.course_id
+       and co.academic_session_id is not distinct from rr.academic_session_id
+       and co.semester_id is not distinct from rr.semester_id
+     join fac_section_courses sc on sc.course_offering_id = co.id
+     join fac_faculty_profiles ffp on ffp.id = sc.faculty_profile_id and ffp.approval_status = 'APPROVED'
+     join "user" u on u.id = ffp.user_id
+     where rr.result_upload_id = $1 and rr.student_user_id is not null
+       and sc.active = true`,
+    [uploadId],
+  );
+  const merged = new Map<string, NotificationRecipient>();
+  for (const r of [...students, ...faculty]) {
+    merged.set(r.userId, r);
+  }
+  return [...merged.values()];
 }
 
 /** Marks-submission recipients: every platform_admin (the reviewers). */

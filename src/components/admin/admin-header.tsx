@@ -6,9 +6,11 @@ import {
   LayoutDashboard,
   ListChecks,
   LogOut,
+  Megaphone,
   ScrollText,
   ShieldCheck,
   UserCheck,
+  UserX,
   Users,
 } from "lucide-react";
 import { signOut } from "@/lib/auth/client";
@@ -52,6 +54,8 @@ const ROUTE_LINKS: { href: string; label: string; icon: typeof LayoutDashboard }
   { href: "/admin/marks-sheets", label: "Marks Sheets", icon: ClipboardCheck },
   { href: "/admin/routine", label: "Routine", icon: CalendarDays },
   { href: "/admin/results", label: "Results", icon: ListChecks },
+  { href: "/admin/events", label: "Events & notices", icon: Megaphone },
+  { href: "/admin/deletion-requests", label: "Deletion requests", icon: UserX },
 ];
 
 export function AdminHeader({ currentTab, onTabChange, pendingReviewCount, activeRoute }: AdminHeaderProps) {

@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { createTestPglite, type TestPglite } from "../test-pglite.ts";
 import type { DbPort } from "../registration/register.server.ts";
 import {
+  AcademicSessionConflictError,
   deleteAcademicImpl,
   getOverviewImpl,
   getPoliciesImpl,
@@ -206,6 +207,74 @@ describe("academic management + policies", () => {
     assert.equal(log.items[0].action, "APPLICATION_APPROVED");
     const filtered = await listActivityImpl(ADMIN, { action: "NOPE" }, { db });
     assert.equal(filtered.total, 0);
+    await t.pg.close();
+  });
+});
+
+describe("academic sessions: at most one active (P-1, 0030)", () => {
+  beforeEach(seed);
+
+  it("refuses a second active session with 409 ACTIVE_SESSION_EXISTS, on create and on update", async () => {
+    // The seed already has one active session ('as1').
+    await assert.rejects(
+      saveAcademicImpl(
+        ADMIN,
+        { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "active" } },
+        { db },
+      ),
+      (err: unknown) =>
+        err instanceof AcademicSessionConflictError &&
+        err.status === 409 &&
+        err.code === "ACTIVE_SESSION_EXISTS",
+    );
+    const upcoming = await saveAcademicImpl(
+      ADMIN,
+      { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "upcoming" } },
+      { db },
+    );
+    await assert.rejects(
+      saveAcademicImpl(
+        ADMIN,
+        { kind: "session", id: upcoming.id, fields: { status: "active" } },
+        { db },
+      ),
+      (err: unknown) => err instanceof AcademicSessionConflictError && err.status === 409,
+    );
+    await t.pg.close();
+  });
+
+  it("does NOT translate an unrelated unique violation into 409", async () => {
+    // Same (term, year) as the seeded session: the (term, year)
+    // unique refuses it, and that 23505 must surface raw.
+    await assert.rejects(
+      saveAcademicImpl(
+        ADMIN,
+        { kind: "session", fields: { name: "Autumn 2026 dup", term: "Autumn", year: 2026, status: "upcoming" } },
+        { db },
+      ),
+      (err: unknown) =>
+        !(err instanceof AcademicSessionConflictError) &&
+        /duplicate key/.test((err as Error).message),
+    );
+    await t.pg.close();
+  });
+
+  it("deactivate-then-activate succeeds, with no active session between the two saves", async () => {
+    await saveAcademicImpl(ADMIN, { kind: "session", id: "as1", fields: { status: "closed" } }, { db });
+    // Documented P-1 behaviour (Decision 3): switching is two
+    // separate saves, so between them no session is active.
+    const between = await db.query(
+      `select count(*)::int as count from academic_sessions where status = 'active'`,
+    );
+    assert.equal(between[0].count, 0);
+    const next = await saveAcademicImpl(
+      ADMIN,
+      { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "active" } },
+      { db },
+    );
+    assert.ok(next.id);
+    const active = await db.query(`select id from academic_sessions where status = 'active'`);
+    assert.deepEqual(active.map((r) => String(r.id)), [next.id]);
     await t.pg.close();
   });
 });

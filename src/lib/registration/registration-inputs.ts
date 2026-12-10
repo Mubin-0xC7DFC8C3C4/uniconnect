@@ -105,6 +105,15 @@ export function parseRegistrationFormData(data: unknown): ParsedRegistrationForm
     const value = data.get(name);
     if (typeof value === "string" && value.trim() !== "") fields[name] = value;
   }
+  // Phase 2a (A5): the applicant's Department + Batch + Section ids,
+  // picked from the admin-configured academic rows (dependent
+  // dropdowns). All three together or none — the server-side schema +
+  // validation in `register.server.ts` / `academic-options.server.ts`
+  // refuse a partial or forged selection with a 400.
+  for (const name of ["departmentId", "batchId", "sectionId"] as const) {
+    const value = data.get(name);
+    if (typeof value === "string" && value.trim() !== "") fields[name] = value;
+  }
   // OTP-gated re-registration (0021, H1): the single-use token issued by
   // `verifyReregistrationOtp`, passed through when the applicant verified
   // their email first. Absent for a fresh registration; the server-side

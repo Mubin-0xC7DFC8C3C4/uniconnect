@@ -353,6 +353,8 @@ export interface RoutineEntryRow {
   facultyShortForm: string | null;
   courseOfferingId: string | null;
   facultyProfileId: string | null;
+  /** Linked routine version (0026, A14) — null until the upload is published. */
+  routineVersionId: string | null;
   matchStatus: string;
   matchNotes: string | null;
 }
@@ -403,6 +405,7 @@ export async function getRoutineUploadImpl(
     facultyShortForm: (r.faculty_short_form_raw as string | null) ?? null,
     courseOfferingId: (r.course_offering_id as string | null) ?? null,
     facultyProfileId: (r.faculty_profile_id as string | null) ?? null,
+    routineVersionId: (r.routine_version_id as string | null) ?? null,
     matchStatus: String(r.match_status),
     matchNotes: (r.match_notes as string | null) ?? null,
   }));
@@ -670,6 +673,17 @@ export async function publishRoutineImpl(
   await db.query(
     `update routine_versions set is_current = (id = $2) where academic_session_id = $1`,
     [upload.academicSessionId, newVersionId],
+  );
+  // A14 (0026): link this upload's entries to the new version. Entries
+  // are created at extraction, before any version row exists, so they
+  // start NULL; publish is the moment the link becomes knowable.
+  // Rows left NULL (e.g. an older published upload's entries, or a
+  // future re-extraction) keep working: readers derive the version via
+  // the shared routine_upload_id as before.
+  await db.query(
+    `update routine_entries set routine_version_id = $2
+      where routine_upload_id = $1 and routine_version_id is null`,
+    [uploadId, newVersionId],
   );
   await db.query(
     `update routine_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,

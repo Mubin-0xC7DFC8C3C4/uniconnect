@@ -7,11 +7,13 @@ import type { Deps } from './context.ts';
 import { mapSectionCourse, requireAdmin, requireApprovedFaculty, requireOwnedSectionCourse } from './guards.ts';
 import type { SectionCourse } from './guards.ts';;
 import { toCsv } from './csv.ts';
+import { resolveOfferingForNewAssignment, syncFacultyAssignment, upsertHostFacultyProfile } from './linking.ts';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'];
 const present = (c: SectionCourse) => ({
   id: c.id, courseCode: c.courseCode, courseTitle: c.courseTitle, batch: c.batchLabel, section: c.sectionLabel,
   label: `${c.batchLabel} — Section ${c.sectionLabel} — ${c.courseCode} — ${c.courseTitle}`,
+  courseOfferingId: c.courseOfferingId,
   maximums: { assignment: fmt(c.maxAssignment), project: fmt(c.maxProject), others: fmt(c.maxOthers), attendance: fmt(c.maxAttendance) },
 });
 
@@ -41,19 +43,62 @@ export async function adminCreateAssignment(deps: Deps, p: Principal | null, bod
     if (end <= start) throw validation(`schedules[${i}]: end time must be after start time`);
     return { day: dayOfWeek(s.dayOfWeek), start, end, room: str(s.room, `schedules[${i}].room`, { max: 40 }) };
   });
+  // Offering link (A2, Phase 2a): resolve the matching
+  // `course_offerings` row BEFORE inserting. A missing offering fails
+  // with a clear error naming it — the admin must create the offering
+  // in Academic management first; offerings are never auto-created
+  // and never invented. `courseOfferingId` (explicit) wins, otherwise
+  // `academicSessionId` scopes the match, otherwise the match must be
+  // unique across all sessions.
+  const academicSessionId = typeof b.academicSessionId === 'string' && b.academicSessionId.trim() ? b.academicSessionId.trim() : null;
+  const explicitOfferingId = typeof b.courseOfferingId === 'string' && b.courseOfferingId.trim() ? b.courseOfferingId.trim() : null;
+  const offering = await resolveOfferingForNewAssignment(deps.db, {
+    courseCode, batchRef, sectionRef, batchLabel, sectionLabel,
+    academicSessionId, courseOfferingId: explicitOfferingId,
+  });
   const now = deps.clock.now().toISOString(); const id = newId();
   try {
     await deps.db.transaction(async (tx) => {
-      await tx.run(`INSERT INTO fac_section_courses(id,faculty_profile_id,course_code,course_title,batch_ref,batch_label,section_ref,section_label,max_assignment_marks,max_project_marks,max_others_marks,max_attendance_marks,active,created_by,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,true,?,?,?)`, [id, facultyProfileId, courseCode, courseTitle, batchRef, batchLabel, sectionRef, sectionLabel, fmt(mA), fmt(mP), fmt(mO), fmt(mAt), admin.userId, now, now]);
+      await tx.run(`INSERT INTO fac_section_courses(id,faculty_profile_id,course_code,course_title,batch_ref,batch_label,section_ref,section_label,course_offering_id,max_assignment_marks,max_project_marks,max_others_marks,max_attendance_marks,active,created_by,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,true,?,?,?)`, [id, facultyProfileId, courseCode, courseTitle, batchRef, batchLabel, sectionRef, sectionLabel, offering.id, fmt(mA), fmt(mP), fmt(mO), fmt(mAt), admin.userId, now, now]);
       for (const s of slots) await tx.run('INSERT INTO fac_section_schedules(id,section_course_id,day_of_week,start_time,end_time,room) VALUES (?,?,?,?,?,?)', [newId(), id, s.day, s.start, s.end, s.room]);
+      // One section course per offering: a second assignment (e.g. the
+      // same course spelled "CSE 421" vs "CSE-421") must not silently
+      // steal the offering's faculty pointer + assignment row.
+      const claimed = await tx.get('SELECT id FROM fac_section_courses WHERE course_offering_id = ? AND id <> ? LIMIT 1', [offering.id, id]);
+      if (claimed) throw conflict('That course offering is already linked to another assignment — unlink it there first');
+      // A4, same transaction: the offering points at the host faculty
+      // profile and the `faculty_assignments` row is populated from
+      // this assignment's maxima. The host profile is ensured from
+      // the module profile when missing (approved before Phase 2a).
+      const fac: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [facultyProfileId]);
+      if (!fac) throw notFound('Faculty profile not found');
+      const host = await upsertHostFacultyProfile(tx, {
+        facProfile: fac,
+        adminUserId: admin.userId,
+        approvalStatus: 'APPROVED',
+        reviewReason: null,
+        now,
+      });
+      const offeringRow: any = await tx.get('SELECT faculty_profile_id FROM course_offerings WHERE id = ?', [offering.id]);
+      if (offeringRow?.faculty_profile_id && String(offeringRow.faculty_profile_id) !== host.id) {
+        throw conflict('That course offering is already assigned to another faculty member');
+      }
+      await tx.run('UPDATE course_offerings SET faculty_profile_id = ?, updated_at = now() WHERE id = ?', [host.id, offering.id]);
+      await syncFacultyAssignment(tx, {
+        hostFacultyProfileId: host.id,
+        offeringId: offering.id,
+        maxAssignment: mA, maxProject: mP, maxOthers: mO, maxAttendance: mAt,
+        adminUserId: admin.userId,
+        now,
+      });
     });
   } catch (e: any) {
     if (/UNIQUE|unique|duplicate/i.test(String(e?.message))) throw conflict('This course is already assigned for that batch and section (or two slots start at the same time)');
     throw e;
   }
-  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: 'COURSE_ASSIGNED', entityType: 'section_course', entityId: id, metadata: { facultyProfileId, courseCode, batchRef, sectionRef } });
-  return { id };
+  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: 'COURSE_ASSIGNED', entityType: 'section_course', entityId: id, metadata: { facultyProfileId, courseCode, batchRef, sectionRef, courseOfferingId: offering.id } });
+  return { id, courseOfferingId: offering.id };
 }
 
 export async function adminListAssignments(deps: Deps, p: Principal | null) {

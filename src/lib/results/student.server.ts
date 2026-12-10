@@ -57,6 +57,14 @@ export interface MyResults {
   name: string | null;
   department: string | null;
   batch: string | null;
+  /**
+   * Phase 2F (final update §8.3): the student's section, read from
+   * their latest enrollment — never from free text. Null when the
+   * student has no enrollment yet (pre-0027 approval, completion
+   * pending); the page then shows no section rather than inventing
+   * one.
+   */
+  section: string | null;
   semesters: MyResultSemester[];
   overallCgpa: number | null;
   cgpaBlockedReason: string | null;
@@ -77,6 +85,23 @@ export async function getMyResultsImpl(
     [userId],
   );
   const profile = profileRows[0];
+  // Phase 2F (final update §8.3): batch + section come from the
+  // student's latest ENROLLMENT (the authoritative academic
+  // identity, A5) — never from the profile's free-text batch. The
+  // batch/section is uniform across a student's enrollments by
+  // construction, so the latest row by enrolment time is the
+  // identity; a student with no enrollment falls back to the
+  // profile's free-text batch and no section.
+  const enrollmentRows = await db.query(
+    `select b.name as batch_name, s.name as section_name
+     from enrollments e
+     join batches b on b.id = e.batch_id
+     join sections s on s.id = e.section_id
+     where e.student_user_id = $1
+     order by e.created_at desc limit 1`,
+    [userId],
+  );
+  const enrollment = enrollmentRows[0];
   const rows = await db.query(
     `select rr.student_id_raw, rr.course_code_raw, rr.course_title_raw,
             c.credit, rr.letter_grade, rr.grade_point, rr.status, rr.attempt_no,
@@ -171,7 +196,12 @@ export async function getMyResultsImpl(
     studentId: profile ? String(profile.student_id) : null,
     name: profile ? String(profile.full_name) : null,
     department: profile ? ((profile.department as string | null) ?? null) : null,
-    batch: profile ? ((profile.batch as string | null) ?? null) : null,
+    batch: enrollment
+      ? ((enrollment.batch_name as string | null) ?? null)
+      : profile
+        ? ((profile.batch as string | null) ?? null)
+        : null,
+    section: enrollment ? ((enrollment.section_name as string | null) ?? null) : null,
     semesters,
     overallCgpa,
     cgpaBlockedReason,

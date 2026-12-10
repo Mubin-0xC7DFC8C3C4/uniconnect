@@ -467,6 +467,20 @@ describe("faculty API mount (route glue)", () => {
     assert.match(JSON.stringify(await res.json()), /VALIDATION_FAILED/);
   });
 
+  it("CSV downloads carry cache-control: no-store (NEW-2)", async () => {
+    const f = await h.makeFaculty("Mount Person");
+    const mount = createFacultyMount({ ...h.deps, auth: h.auth });
+    const res = await mount.handle(
+      new Request(`${BASE}/api/faculty/faculty/routine.csv`, {
+        headers: { "x-test-user": f.userId },
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/csv/);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.match(await res.text(), /^Day,Start,End/);
+  });
+
   it("the module router's Origin check rejects a foreign Origin on non-GET", async () => {
     const mount = createFacultyMount({ ...h.deps, auth: h.auth });
     const res = await mount.handle(
@@ -684,6 +698,129 @@ describe("attendance + marks sheet", () => {
       expectedVersion: liveVersion,
     });
     assert.equal(again.status, 200, JSON.stringify(again.json));
+  });
+});
+
+describe("attendance history + authorization (Phase 2B)", () => {
+  let h: Harness;
+  let faculty: { profileId: string; userId: string };
+  let courseId: string;
+  beforeEach(async () => {
+    h = await makeHarness();
+    faculty = await h.makeFaculty("History Faculty");
+    courseId = await h.assign(faculty.profileId);
+    // Enrolled-only roster: a dropped enrollment and a student with no
+    // enrollment at all must never appear on any roster.
+    await h.pg.exec(
+      `insert into "user"(id,name,email,"emailVerified") values
+         ('stu-3','Student Three','student3@e2e-test.example',true),
+         ('stu-4','Student Four','student4@e2e-test.example',true);
+       insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
+         values('stu-3','Student Three','01000000003','student3@e2e-test.example','222-115-200'),
+               ('stu-4','Student Four','01000000004','student4@e2e-test.example','222-115-201');
+       insert into enrollments(id,student_user_id,course_offering_id,batch_id,section_id,status)
+         values('e3','stu-3','o1','b60','s60a','dropped')`,
+    );
+  });
+
+  const fullRoster = (statuses: Array<"PRESENT" | "ABSENT">) =>
+    h.studentIds.map((studentRef, i) => ({ studentRef, status: statuses[i] }));
+  const save = (date: string, statuses: Array<"PRESENT" | "ABSENT">) =>
+    h.call("PUT", `/faculty/sections/${courseId}/attendance`, faculty.userId, { date, records: fullRoster(statuses) });
+  const history = async () => {
+    const r = await h.call("GET", `/faculty/sections/${courseId}/attendance/history`, faculty.userId);
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    return r.json as {
+      sessions: { date: string; status: string; total: number; attended: number; notAttended: number; percentage: string }[];
+    };
+  };
+
+  it("history lists per-session totals; a re-save overwrites without a duplicate session and is audited", async () => {
+    assert.equal((await save("2026-03-02", ["PRESENT", "ABSENT"])).status, 200);
+    assert.equal((await save("2026-03-03", ["PRESENT", "PRESENT"])).status, 200);
+    let hs = await history();
+    assert.equal(hs.sessions.length, 2);
+    assert.equal(hs.sessions[0].date, "2026-03-03"); // newest first
+    assert.deepEqual(
+      [hs.sessions[0].total, hs.sessions[0].attended, hs.sessions[0].notAttended, hs.sessions[0].percentage],
+      [2, 2, 0, "100.00"],
+    );
+    assert.deepEqual(
+      [hs.sessions[1].total, hs.sessions[1].attended, hs.sessions[1].notAttended, hs.sessions[1].percentage],
+      [2, 1, 1, "50.00"],
+    );
+    // Correction: re-saving the same date overwrites the records.
+    assert.equal((await save("2026-03-02", ["PRESENT", "PRESENT"])).status, 200);
+    hs = await history();
+    assert.equal(hs.sessions.length, 2, "re-save must not create a second session row");
+    assert.equal(hs.sessions.find((s) => s.date === "2026-03-02")?.attended, 2);
+    assert.equal(hs.sessions.find((s) => s.date === "2026-03-02")?.percentage, "100.00");
+    const sessionRows = await h.pg.query<{ n: string }>(
+      `select count(*) as n from fac_attendance_sessions where section_course_id = $1`, [courseId],
+    );
+    assert.equal(Number(sessionRows.rows[0].n), 2);
+    const audits = await h.pg.query<{ n: string }>(
+      `select count(*) as n from audit_logs where action = 'ATTENDANCE_SAVED'
+        and target_id in (select id from fac_attendance_sessions where section_course_id = $1)`,
+      [courseId],
+    );
+    assert.equal(Number(audits.rows[0].n), 3, "each save (incl. the correction) is audited");
+  });
+
+  it("another faculty member gets 403, a forged section-course id gets 404, a pending faculty member gets 403", async () => {
+    const other = await h.makeFaculty("Other Faculty");
+    assert.equal((await h.call("GET", `/faculty/sections/${courseId}/attendance/history`, other.userId)).status, 403);
+    assert.equal((await h.call("GET", `/faculty/sections/${courseId}/attendance?date=2026-03-02`, other.userId)).status, 403);
+    assert.equal((await h.call("PUT", `/faculty/sections/${courseId}/attendance`, other.userId, { date: "2026-03-02", records: fullRoster(["PRESENT", "PRESENT"]) })).status, 403);
+    assert.equal((await h.call("GET", `/faculty/sections/no-such-course/attendance/history`, faculty.userId)).status, 404);
+    assert.equal((await h.call("GET", `/faculty/sections/no-such-course/attendance?date=2026-03-02`, faculty.userId)).status, 404);
+    const pending = await h.makeFaculty("Pending Faculty", "PENDING");
+    assert.equal((await h.call("GET", `/faculty/sections/${courseId}/attendance/history`, pending.userId)).status, 403);
+    assert.equal((await h.call("PUT", `/faculty/sections/${courseId}/attendance`, pending.userId, { date: "2026-03-02", records: fullRoster(["PRESENT", "PRESENT"]) })).status, 403);
+  });
+
+  it("roster is section-wide and enrolled-only; a dropped student cannot be saved", async () => {
+    const day = await h.call("GET", `/faculty/sections/${courseId}/attendance?date=2026-03-02`, faculty.userId);
+    assert.equal(day.status, 200, JSON.stringify(day.json));
+    const ids = (day.json as { students: { studentId: string }[] }).students.map((s) => s.studentId).sort();
+    assert.deepEqual(ids, ["222-115-068", "222-115-133"]);
+    const bad = await h.call("PUT", `/faculty/sections/${courseId}/attendance`, faculty.userId, {
+      date: "2026-03-02",
+      records: [
+        { studentRef: "stu-1", status: "PRESENT" },
+        { studentRef: "stu-3", status: "PRESENT" },
+      ],
+    });
+    assert.equal(bad.status, 400);
+  });
+
+  it("cancel keeps records but excludes the session from held counts; reopen restores it; both are audited", async () => {
+    const date = "2026-03-02";
+    assert.equal((await save(date, ["PRESENT", "ABSENT"])).status, 200);
+    assert.equal(
+      (await h.call("POST", `/faculty/sections/${courseId}/attendance/cancel`, faculty.userId, { date, reason: "Holiday" })).status,
+      200,
+    );
+    const hs = await history();
+    assert.equal(hs.sessions.length, 1);
+    assert.equal(hs.sessions[0].status, "CANCELLED");
+    assert.equal(hs.sessions[0].total, 2, "cancelled records are preserved in history");
+    const matrix = await h.call("GET", `/faculty/sections/${courseId}/attendance/matrix`, faculty.userId);
+    assert.equal((matrix.json as { heldDays: number }).heldDays, 0, "a cancelled class is never counted as held");
+    assert.equal(
+      (await h.call("POST", `/faculty/sections/${courseId}/attendance/reopen`, faculty.userId, { date, reason: "Rescheduled" })).status,
+      200,
+    );
+    const matrix2 = await h.call("GET", `/faculty/sections/${courseId}/attendance/matrix`, faculty.userId);
+    assert.equal((matrix2.json as { heldDays: number }).heldDays, 1);
+    for (const action of ["CLASS_CANCELLED", "CLASS_REOPENED"]) {
+      const rows = await h.pg.query<{ n: string }>(
+        `select count(*) as n from audit_logs where action = $1
+          and target_id in (select id from fac_attendance_sessions where section_course_id = $2)`,
+        [action, courseId],
+      );
+      assert.equal(Number(rows.rows[0].n), 1, `${action} must be audited once`);
+    }
   });
 });
 

@@ -23,6 +23,18 @@ export interface IdentityAdapter {
    */
   createFacultyUser(input: { fullName: string; email: string; password: string }): Promise<{ userId: string }>;
   getUserSummary(userId: string): Promise<{ userId: string; fullName: string; email: string } | null>;
+  /**
+   * Re-authentication check (Phase 2g, faculty account-deletion
+   * request): true only when `password` matches the credential the
+   * host stored for this user. The host hashes the password with its
+   * existing mechanism; the module never sees or stores a password
+   * hash, and a missing credential (or unknown user) is `false`, never
+   * an error — the caller must not learn which case applied. Optional
+   * so existing adapters keep working; a host that does not implement
+   * it cannot offer password re-authentication (the deletion service
+   * fails closed in that case).
+   */
+  verifyPassword?(userId: string, password: string): Promise<boolean>;
   /** Optional compensation if the module's own insert fails after the host user was created. */
   deleteUser?(userId: string): Promise<void>;
 }

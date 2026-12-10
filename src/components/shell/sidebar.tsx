@@ -1,18 +1,17 @@
 import { useEffect, useState } from "react";
 import { Link, useRouterState } from "@tanstack/react-router";
-import { notices } from "@/data/demo";
-import { useAppStore } from "@/lib/store";
 import { fetchMyNotifications } from "@/lib/notifications-client";
 import { NAV } from "@/components/shell/nav";
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
-  const readNoticeIds = useAppStore((state) => state.readNoticeIds);
-  const unreadNotices = notices.filter((notice) => !readNoticeIds.includes(notice.id)).length;
   // Live unread count for the Notifications badge. The shell used to
   // show demo data here; it now reads the real inbox (unread = not
   // is_read). Refetched whenever the route changes, so marking items
   // read on the Notifications page is reflected on next navigation.
   // A failed fetch (e.g. signed out) shows no badge, never an error.
+  // The Notices nav item carries no badge: published notices have no
+  // per-student read state, and the old demo-notice count was removed
+  // with the demo data.
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [liveUnread, setLiveUnread] = useState<number | null>(null);
   useEffect(() => {
@@ -38,8 +37,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </div>
       <nav aria-label="Primary" className="flex flex-1 flex-col gap-1 px-2 pb-6">
         {NAV.map((item) => {
-          const badge =
-            item.to === "/notices" ? unreadNotices : item.to === "/notifications" ? unreadNotifications : 0;
+          const badge = item.to === "/notifications" ? unreadNotifications : 0;
           const Icon = item.icon;
           return (
             <Link

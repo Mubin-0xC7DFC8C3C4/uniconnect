@@ -275,6 +275,32 @@ export interface ApplicationDetail {
   hasLiveActivationSession: boolean;
   documents: { front: IdDocumentRef | null; back: IdDocumentRef | null };
   reviews: AdminReviewEntry[];
+  /**
+   * Phase 2a (A5/A6): the Department + Batch + Section the applicant
+   * submitted at registration (`verification_requests.academic_selection`,
+   * migration 0027), with display names snapshotted at submission.
+   * Null when the application predates collection (no selection was
+   * collected, none is invented).
+   */
+  academicSelection: {
+    departmentId: string;
+    batchId: string;
+    sectionId: string;
+    departmentName: string;
+    batchNo: number | null;
+    batchName: string;
+    sectionName: string;
+    batchLabel: string;
+  } | null;
+  /** Enrollments created for this student (0 until the approval transaction creates them). */
+  enrollmentCount: number;
+  /**
+   * True when a selection was submitted but no enrollment exists yet
+   * (no offering for the batch + section in the active session, or no
+   * active session at all) — the admin creates it when the offering
+   * is created (D-10 default: approve, flag pending, never invent).
+   */
+  enrollmentPending: boolean;
 }
 
 export interface IdImageResult {
@@ -323,6 +349,22 @@ export interface DecideResult {
   emailError: string | null;
   /** Honest delivery note: sent / queued for the worker, never "sent" before the provider accepts it. */
   emailPendingReason: string | null;
+  /**
+   * Phase 2a (A6): enrollments created by the approval transaction
+   * for the submitted batch + section (one per offering in the active
+   * session). 0 on REJECTED, and 0 on APPROVED when no offering
+   * exists yet (see `enrollmentPending`).
+   */
+  enrollmentsCreated: number;
+  /**
+   * Phase 2a (A6 / D-10): true when the application was APPROVED with
+   * a submitted batch + section but no enrollment could be created
+   * (no offering for the batch + section in the active session, or no
+   * active session). The approval stands; the admin creates the
+   * enrollment when the offering is created. False when no selection
+   * was submitted (nothing to enrol from) or on REJECTED.
+   */
+  enrollmentPending: boolean;
 }
 
 export interface ResendActivationLinkResult {
@@ -517,7 +559,7 @@ export async function getApplicationImpl(
     `select vr.id, vr.user_id, vr.status, vr.decision_reason,
             vr.submitted_at, vr.decided_at, vr.decided_by,
             vr.activation_email_status, vr.activation_email_error,
-            vr.activation_email_sent_at,
+            vr.activation_email_sent_at, vr.academic_selection,
             sp.full_name as name, sp.personal_email as email, sp.phone, sp.university,
             sp.department, sp.batch, sp.student_id, sp.address, sp.status as profile_status,
             u."emailVerified" as email_verified
@@ -557,6 +599,18 @@ export async function getApplicationImpl(
       : null;
   const liveLink = await hasLiveActivationLink(id);
   const liveSession = await hasLiveActivationSession(id);
+  // Phase 2a (A5/A6): the submitted selection + live enrollment
+  // state. The stored jsonb is parsed defensively — a row predating
+  // migration 0027, or an empty `{}` default, reads as no selection.
+  const { parseStoredAcademicSelection } = await import(
+    "@/lib/registration/academic-options.server"
+  );
+  const academicSelection = parseStoredAcademicSelection(row.academic_selection);
+  const enrollmentRows = await sql.query<{ n: number }>(
+    `select count(*)::int as n from enrollments where student_user_id = $1`,
+    [String(row.user_id)],
+  );
+  const enrollmentCount = enrollmentRows[0]?.n ?? 0;
   return {
     id: String(row.id),
     userId: String(row.user_id),
@@ -586,6 +640,9 @@ export async function getApplicationImpl(
       front: bySide.get("front") ?? null,
       back: bySide.get("back") ?? null,
     },
+    academicSelection,
+    enrollmentCount,
+    enrollmentPending: academicSelection !== null && enrollmentCount === 0,
     reviews: reviews.map((r) => ({
       id: String(r.id),
       reviewerId: (r.reviewer_id as string | null) ?? null,
@@ -926,7 +983,7 @@ export async function decideApplicationImpl(
   const reason = input.reason;
   const sql = await getSql();
   const current = await sql.query<Record<string, unknown>>(
-    `select vr.id, vr.user_id, vr.status, sp.personal_email as email,
+    `select vr.id, vr.user_id, vr.status, vr.academic_selection, sp.personal_email as email,
             sp.full_name as name, sp.university
      from verification_requests vr
      left join student_profiles sp on sp.user_id = vr.user_id
@@ -972,7 +1029,10 @@ export async function decideApplicationImpl(
   // activation OTP), revoke the applicant's sessions on reject (a
   // rejected applicant keeps no live session — there is no admin suspend
   // operation; this is reject-only), insert the activation-token hash
-  // (approve only), and enqueue the REJECTION email in the durable
+  // (approve only), create the student's enrollment from the submitted
+  // batch + section + the active session's offerings (approve only,
+  // Phase 2a A6 — nothing is created when no offering exists yet),
+  // and enqueue the REJECTION email in the durable
   // outbox (reject only — the approval email is sent directly after
   // commit, because the plaintext token is never stored). The outbox
   // INSERT selects from `decided`, so it only lands if the decision
@@ -1040,8 +1100,36 @@ export async function decideApplicationImpl(
        delete from "session"
        where "userId" = (select user_id from decided) and $2 = 'rejected'
        returning "id"
+     ),
+     enrollment as (
+       -- Phase 2a (A6): create the student's enrollment IN the approval
+       -- transaction, from the submitted batch + section on the
+       -- application record (verification_requests.academic_selection,
+       -- migration 0027) + the offerings of that batch + section in the
+       -- ACTIVE academic session. One row per offering (a batch +
+       -- section takes its courses together); ON CONFLICT DO NOTHING
+       -- makes a re-decision-shaped re-run safe. When no offering
+       -- exists yet — or no session is active, or no selection was
+       -- submitted — this inserts nothing: the approval still stands
+       -- and the caller flags "enrolment pending" (D-10 default).
+       -- Nothing is ever invented here: no offering, no session, no
+       -- row. The CTE selects from decided, so it only runs when
+       -- the decision itself lands, and a concurrent second decision
+       -- (a no-op under the status guard) creates nothing.
+       insert into enrollments (student_user_id, course_offering_id, batch_id, section_id)
+       select d.user_id, o.id, o.batch_id, o.section_id
+       from decided d
+       join verification_requests vr on vr.id = d.id
+       join course_offerings o
+         on o.batch_id = (vr.academic_selection ->> 'batchId')
+        and o.section_id = (vr.academic_selection ->> 'sectionId')
+       join academic_sessions s
+         on s.id = o.academic_session_id and s.status = 'active'
+       where $2 = 'approved'
+       on conflict (student_user_id, course_offering_id) do nothing
+       returning id
      )
-     select id, user_id, status from decided`,
+     select id, user_id, status, (select count(*)::int from enrollment) as enrollments_created from decided`,
     [
       id,
       nextStatus,
@@ -1068,6 +1156,20 @@ export async function decideApplicationImpl(
       "ALREADY_DECIDED: application was already decided (possibly by another admin).",
     );
   }
+  // Phase 2a (A6): enrollments created by the decision statement
+  // above (0 when no offering exists yet, or on REJECTED). Pending
+  // means approved with a submitted selection but no enrollment —
+  // the admin creates it when the offering is created (D-10).
+  const enrollmentsCreated = Number(
+    (done as Record<string, unknown>).enrollments_created ?? 0,
+  );
+  const { parseStoredAcademicSelection } = await import(
+    "@/lib/registration/academic-options.server"
+  );
+  const selectionSubmitted =
+    parseStoredAcademicSelection(row.academic_selection) !== null;
+  const enrollmentPending =
+    decision === "APPROVED" && selectionSubmitted && enrollmentsCreated === 0;
   if (decision === "APPROVED") {
     // Approval email, sent DIRECTLY after the decision commits (the
     // plaintext token is never stored, so it cannot go through the
@@ -1094,6 +1196,8 @@ export async function decideApplicationImpl(
         emailError: error,
         emailPendingReason:
           "Application approved, but the activation email could not be sent. Use Resend Activation Link to try again.",
+        enrollmentsCreated,
+        enrollmentPending,
       };
     }
     const sent = await sendApprovalEmail({
@@ -1114,6 +1218,8 @@ export async function decideApplicationImpl(
       emailPendingReason: sent.sent
         ? "Approval email sent — the student receives an activation link (7 days, single use) and then enters a verification code."
         : "Application approved, but the activation email could not be sent. Use Resend Activation Link to try again.",
+      enrollmentsCreated,
+      enrollmentPending,
     };
   }
   // REJECTED: the rejection email was enqueued in the outbox by the
@@ -1156,6 +1262,8 @@ export async function decideApplicationImpl(
     emailPendingReason: emailQueued
       ? "Rejection email queued in the outbox — the mail worker sends it shortly; delivery is confirmed only when the provider accepts it."
       : "No email address on file, so no rejection email was queued.",
+    enrollmentsCreated,
+    enrollmentPending,
   };
 }
 

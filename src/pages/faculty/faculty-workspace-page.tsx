@@ -60,7 +60,18 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
       }>(`/faculty/sections/${id}`),
     [id],
   );
-  const [tab, setTab] = useState("submissions");
+  // Deep links from the attendance index (`/faculty/attendance`):
+  // `?tab=attendance` opens the Attendance tab and `?date=YYYY-MM-DD`
+  // preselects that session's date (e.g. a history row's Update).
+  // Anything unrecognised falls back to the submissions tab / today.
+  const search = new URLSearchParams(window.location.search);
+  const tabParam = search.get("tab");
+  const initialTab =
+    tabParam === "attendance" || tabParam === "sheet" ? tabParam : "submissions";
+  const dateParam = search.get("date");
+  const initialDate =
+    dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : undefined;
+  const [tab, setTab] = useState(initialTab);
   const c = course.data;
 
   return (
@@ -95,7 +106,7 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
               ))}
             </div>
             {tab === "submissions" ? <SubmissionsTab id={id} /> : null}
-            {tab === "attendance" ? <AttendanceTab id={id} /> : null}
+            {tab === "attendance" ? <AttendanceTab id={id} initialDate={initialDate} /> : null}
             {tab === "sheet" ? <SheetTab id={id} /> : null}
           </>
         )}
@@ -408,9 +419,9 @@ function SubmissionsTab({ id }: { id: string }) {
   );
 }
 
-function AttendanceTab({ id }: { id: string }) {
+function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }) {
   const today = () => new Date().toISOString().slice(0, 10);
-  const [date, setDate] = useState(today());
+  const [date, setDate] = useState(initialDate ?? today());
   const day = useFacultyLoad(
     () =>
       facultyGet<{
@@ -447,6 +458,10 @@ function AttendanceTab({ id }: { id: string }) {
     }
   }, [day.data]);
   const cancelled = d?.session?.status === "CANCELLED";
+  // Save stays disabled until every roster row has a status — the
+  // server enforces the same full-roster rule, this is the honest
+  // client-side mirror (a failed save keeps the local marks).
+  const allMarked = !!d && d.students.length > 0 && d.students.every((s) => marks[s.studentRef]);
 
   async function act(fn: () => Promise<void>) {
     setBusy(true);
@@ -477,7 +492,7 @@ function AttendanceTab({ id }: { id: string }) {
           <div className="flex gap-2">
             <button
               className={BTN}
-              disabled={busy || !d || cancelled || d.locked}
+              disabled={busy || !d || cancelled || d.locked || !allMarked}
               onClick={() =>
                 act(async () => {
                   const r = await facultyPut<{ present: number; absent: number }>(`/faculty/sections/${id}/attendance`, {
@@ -552,12 +567,20 @@ function AttendanceTab({ id }: { id: string }) {
               </tbody>
             </table>
             {!cancelled && !d.locked ? (
-              <button
-                className={`${BTN_GHOST} mt-3`}
-                onClick={() => setMarks(Object.fromEntries(d.students.map((s) => [s.studentRef, "PRESENT" as const])))}
-              >
-                Mark everyone present
-              </button>
+              <div className="mt-3 flex gap-2">
+                <button
+                  className={BTN_GHOST}
+                  onClick={() => setMarks(Object.fromEntries(d.students.map((s) => [s.studentRef, "PRESENT" as const])))}
+                >
+                  Mark everyone present
+                </button>
+                <button
+                  className={BTN_GHOST}
+                  onClick={() => setMarks(Object.fromEntries(d.students.map((s) => [s.studentRef, "ABSENT" as const])))}
+                >
+                  Mark everyone absent
+                </button>
+              </div>
             ) : null}
           </div>
         )}

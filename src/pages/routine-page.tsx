@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { fetchMyRoutine, type MyRoutine } from "@/lib/routine/routine-client";
+import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
 import { formatDateLabel } from "@/lib/format";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"];
@@ -42,6 +43,11 @@ export function RoutinePage() {
         title="Master Class Routine"
         lede="Department of Computer Science &amp; Engineering · Metropolitan University. Your weekly academic schedule from the published routine."
       />
+
+      {/* Phase 2F (D-9): non-blocking prompt for students approved
+          before Batch/Section collection existed — they have no
+          enrolment yet, so the routine below would be empty. */}
+      <AcademicCompletionPrompt />
 
       {loading ? (
         <p className="type-sm text-muted">Loading your routine…</p>

@@ -43,6 +43,7 @@ export function AdminFacultyPage() {
       sel
         ? facultyGet<{
             profile: FacultyRow;
+            hostProfile: { id: string; shortForm: string | null; departmentId: string | null; approvalStatus: string } | null;
             history: { fromStatus: string | null; toStatus: string; actorUserId: string; reason: string | null; at: string }[];
           }>(`/admin/faculty/${sel}`)
         : Promise.resolve(null),
@@ -55,20 +56,38 @@ export function AdminFacultyPage() {
   // result is visible after the toast disappears (it otherwise lives
   // only in `audit_logs` as FACULTY_ACTIVATION_LINK_RESENT).
   const [resendNote, setResendNote] = useState<{ id: string; text: string } | null>(null);
+  // Phase 2a (D-1): the admin-assigned faculty short form (2–4
+  // letters, optional trailing digit, e.g. SAS) sent with an approval
+  // for the host profile — routine matching keys faculty by it. It is
+  // NEVER auto-derived from a name; blank means NULL (matching for
+  // that faculty stays blocked until an admin sets it).
+  const [shortForm, setShortForm] = useState("");
+  const [shortFormError, setShortFormError] = useState("");
 
-  async function decide(id: string, action: "approve" | "reject" | "suspend", r?: string) {
+  async function decide(id: string, action: "approve" | "reject" | "suspend", r?: string, opts?: { shortForm?: string }) {
+    if (action === "approve" && opts?.shortForm !== undefined) {
+      const value = opts.shortForm.trim().toUpperCase();
+      if (value !== "" && !/^[A-Za-z]{2,4}\d?$/.test(value)) {
+        setShortFormError("Short form must be 2–4 letters with an optional trailing digit (for example SAS).");
+        return;
+      }
+      setShortFormError("");
+    }
     setBusy(true);
     try {
-      const res = await facultyPost<{ emailSent?: boolean }>(`/admin/faculty/${id}/${action}`, { reason: r });
+      const res = await facultyPost<{ emailSent?: boolean; hostProfileId?: string | null; departmentUnmapped?: boolean }>(`/admin/faculty/${id}/${action}`, { reason: r, shortForm: opts?.shortForm });
       toast(
         action === "approve"
           ? res.emailSent
-            ? "Approved — email sent"
+            ? res.departmentUnmapped
+              ? "Approved — email sent. The department could not be matched, so the host profile needs admin review."
+              : "Approved — email sent"
             : "Approved — email could not be sent"
           : `Faculty ${action}ed`,
       );
       setDlg(null);
       setReason("");
+      setShortForm("");
       await list.reload();
       if (sel === id) await detail.reload();
     } catch (e) {
@@ -226,7 +245,40 @@ export function AdminFacultyPage() {
                 <dd>{detail.data.profile.phone ?? "—"}</dd>
                 <dt className="text-muted">Status</dt>
                 <dd>{detail.data.profile.approvalStatus}</dd>
+                {/* Phase 2a (A3/D-1): the host profile's assigned short
+                    form, when one exists. */}
+                <dt className="text-muted">Short form</dt>
+                <dd>{detail.data.hostProfile?.shortForm ?? "—"}</dd>
               </dl>
+              {detail.data.profile.approvalStatus === "PENDING" ? (
+                <div className="mb-4">
+                  <label className="mb-3 block text-sm font-medium">
+                    Short form (optional, for the routine)
+                    <input
+                      value={shortForm}
+                      onChange={(e) => setShortForm(e.target.value)}
+                      maxLength={5}
+                      placeholder="e.g. SAS"
+                      className={INPUT}
+                    />
+                  </label>
+                  <p className="mb-3 text-sm text-muted">
+                    2–4 letters with an optional trailing digit. Routine
+                    matching keys faculty by this code — leave it blank
+                    to set it later. It is never derived from the name.
+                  </p>
+                  {shortFormError ? (
+                    <p className="mb-3 text-sm text-danger">{shortFormError}</p>
+                  ) : null}
+                  <button
+                    className={BTN}
+                    disabled={busy}
+                    onClick={() => decide(detail.data!.profile.id, "approve", undefined, { shortForm })}
+                  >
+                    Approve with this short form
+                  </button>
+                </div>
+              ) : null}
               <h3 className="mb-2 font-semibold">History</h3>
               {resendNote && sel === resendNote.id ? (
                 <p className="mb-3 rounded-md border border-line bg-bg px-3 py-2 text-sm">{resendNote.text}</p>

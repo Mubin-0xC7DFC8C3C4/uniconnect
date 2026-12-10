@@ -12,6 +12,7 @@
  */
 import type { ExtractedResultRecord } from "./extract.server.ts";
 import { getSql } from "../db.ts";
+import { validateGradePair } from "./result-schema.ts";
 
 export type ResultMatchStatus =
   | "matched"
@@ -126,6 +127,14 @@ export async function matchResultRecords(
     inconsistent: 0,
   };
   const out: MatchedResultRecord[] = [];
+  // (student, course, semester, session) keys already matched IN
+  // THIS BATCH. The DB check below only sees rows from earlier
+  // pages/uploads, so two copies of the same student/course on the
+  // same page would both look "matched" and then collide on the
+  // unique index at insert time — a hard extraction failure instead
+  // of a flagged duplicate. The in-batch set closes that gap: the
+  // second copy is flagged `duplicate` for Admin review.
+  const seenInBatch = new Set<string>();
   const wrongSemester =
     opts.expectedSemesterName &&
     opts.targetSemesterName &&
@@ -204,6 +213,38 @@ export async function matchResultRecords(
         notes.push(
           "a result already exists for this student/course/semester/session (attempt 1) — Admin must confirm a retake (new attempt) or reject as a duplicate",
         );
+      } else {
+        const batchKey = [
+          student.userId,
+          course.id,
+          opts.semesterId ?? "",
+          opts.academicSessionId ?? "",
+        ].join("::");
+        if (seenInBatch.has(batchKey)) {
+          status = "duplicate";
+          notes.push(
+            "the same student/course appears twice in this upload — Admin must confirm which copy is the retake or reject the duplicate",
+          );
+        } else {
+          seenInBatch.add(batchKey);
+        }
+      }
+    }
+
+    // LG/GP combination: the printed pair must agree with the
+    // document scale (A+ 4.00, A 3.75, …, F 0 — F*(R)/F*(S) both 0).
+    // A mismatched pair (e.g. "A" with 2.00) is `inconsistent` and
+    // blocks publication until Admin corrects it — it is never
+    // silently resolved in favour of the letter or the point.
+    if (
+      status === "matched" &&
+      r.letterGrade !== null &&
+      r.gradePoint !== null
+    ) {
+      const pair = validateGradePair(r.letterGrade, Number(r.gradePoint));
+      if (!pair.ok) {
+        status = "inconsistent";
+        notes.push(pair.reason ?? "letter grade and grade point do not agree");
       }
     }
 
