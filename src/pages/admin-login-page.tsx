@@ -322,7 +322,7 @@ export function AdminLoginPage() {
             <>
               <h1 className="type-2xl font-semibold text-fg">Admin sign-in</h1>
               <p className="mt-2 type-sm text-muted">
-                You are signed in with a student account, which does not have admin access.
+                You are signed in with an account that does not have admin access.
                 Sign out first, then sign in with your admin account.
               </p>
               <Button

@@ -11,6 +11,7 @@ import {
   type NotificationRow,
 } from "@/lib/notifications-client";
 import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
+import { fetchMyProfile } from "@/lib/student/client";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
 import { NAV } from "@/components/shell/nav";
@@ -38,6 +39,28 @@ export function AppShell({ children }: { children: ReactNode }) {
   const theme = useAppStore((state) => state.theme);
   const setTheme = useAppStore((state) => state.setTheme);
   const profile = useAppStore((state) => state.profile);
+  const updateProfile = useAppStore((state) => state.updateProfile);
+  // The header identity comes from the signed-in student's own
+  // record (`fetchMyProfile`, the same source as the Profile page),
+  // not from the store's blank profile: nothing ever populated the
+  // store from the server, so the header always read "Student" even
+  // for a signed-in student with a real name. A failed fetch leaves
+  // the "Student" fallback — never invented data.
+  useEffect(() => {
+    let cancelled = false;
+    fetchMyProfile()
+      .then((real) => {
+        if (cancelled) return;
+        const patch: { name?: string; studentId?: string } = {};
+        if (real.name) patch.name = real.name;
+        if (real.studentId) patch.studentId = real.studentId;
+        if (Object.keys(patch).length > 0) updateProfile(patch);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [updateProfile]);
   // Local cache clear only — the real sign-out (revoking the Better Auth
   // server session + bearer token) runs first via `serverSignOut`; the
   // cache is cleared only if that succeeds, so a failed server sign-out

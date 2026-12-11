@@ -288,6 +288,7 @@ describe("routine correction, conflict resolution and publishing", () => {
       unknownFaculty: 2,
       missingBatchSection: 1,
       ambiguous: 0,
+      removed: 0,
     });
     // The stored summary is untouched — and no longer the source.
     assert.equal(preview.upload.summary.unknownFaculty, 1);
@@ -616,6 +617,171 @@ describe("D5 routine milestone + D6 version restore", () => {
       restoreRoutineVersionImpl(ADMIN, "no-such-version", { db, tx }),
       /NOT_FOUND/,
     );
+    await t.pg.close();
+  });
+});
+
+describe("publish completeness (Part 3)", () => {
+  beforeEach(seed);
+
+  async function mkUploadWithEntries(
+    suffix: string,
+    entries: { id: string; offering: string | null; day: number; start: string; end: string; room: string; batch: string; section: string; course: string; faculty: string; status: string }[],
+  ): Promise<string> {
+    const { uploadId } = await createRoutineUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
+    for (const e of entries) {
+      await t.pg.exec(`
+        insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
+          values ('${e.id}','${uploadId}',${e.offering ? `'${e.offering}'` : "null"},${e.day},'${e.start}','${e.end}','${e.room}','${e.batch}','${e.section}','${e.course}','${e.faculty}','${e.status}');
+      `);
+    }
+    return uploadId;
+  }
+
+  const matched = (id: string, day: number, start: string, end: string, room: string) => ({
+    id, offering: "o-ai-a", day, start, end, room, batch: "b60", section: "s60a", course: "AI", faculty: "BAH", status: "matched",
+  });
+
+  it("removing a class keeps its row, counts it as removed, and publishes the rest", async () => {
+    const uploadId = await mkUploadWithEntries("pc1", [
+      matched("pc-1", 0, "09:00", "10:30", "503"),
+      matched("pc-2", 0, "10:30", "12:00", "503"),
+      matched("pc-3", 1, "09:00", "10:30", "504"),
+    ]);
+    await resolveRoutineConflictImpl(
+      ADMIN,
+      { entryId: "pc-3", action: "delete_entry", reason: "class cancelled" },
+      { db },
+    );
+    // The row is retained, not deleted — with its content.
+    const rows = await t.sql.query<{ match_status: string; course_short_form_raw: string; room: string }>(
+      `select match_status, course_short_form_raw, room from routine_entries where id = 'pc-3'`,
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].match_status, "removed");
+    assert.equal(rows[0].course_short_form_raw, "AI");
+    assert.equal(rows[0].room, "504");
+    // The audit row keeps what was removed, not just the id.
+    const audit = await t.sql.query<{ metadata: { previous: { courseShortForm: string; room: string } } }>(
+      `select metadata from audit_logs where action = 'routine_conflict.resolved' and target_id = 'pc-3'`,
+    );
+    assert.equal(audit[0].metadata.previous.courseShortForm, "AI");
+    assert.equal(audit[0].metadata.previous.room, "504");
+    // The removed class raises no validation error and blocks nothing.
+    const preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
+    assert.equal(preview.validation.errors, 0);
+    assert.equal(preview.validation.publishable, true);
+    assert.equal(preview.accounting.total, 3);
+    assert.equal(preview.accounting.removed, 1);
+    assert.equal(preview.accounting.ready, 2);
+    assert.equal(preview.matchSummary.removed, 1);
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.versionNo, 1);
+    assert.equal(published.entries, 2);
+    assert.equal(published.accounting.published, 2);
+    assert.equal(published.accounting.removed, 1);
+    assert.equal(published.accounting.total, 3);
+    // The removed class was never linked to the version.
+    const link = await t.sql.query<{ routine_version_id: string | null }>(
+      `select routine_version_id from routine_entries where id = 'pc-3'`,
+    );
+    assert.equal(link[0].routine_version_id, null);
+    await t.pg.close();
+  });
+
+  it("a removed class cannot be corrected back to life", async () => {
+    const uploadId = await mkUploadWithEntries("pc2", [matched("pc2-1", 0, "09:00", "10:30", "503")]);
+    await resolveRoutineConflictImpl(ADMIN, { entryId: "pc2-1", action: "delete_entry", reason: "x" }, { db });
+    await assert.rejects(
+      correctRoutineEntryImpl(ADMIN, { entryId: "pc2-1", courseShortForm: "AI" }, { db, routineDb: createSqlRoutineDb(async () => t.sql) }),
+      /INVALID_STATUS/,
+    );
+    await assert.rejects(
+      resolveRoutineConflictImpl(ADMIN, { entryId: "pc2-1", action: "delete_entry", reason: "again" }, { db }),
+      /INVALID_STATUS/,
+    );
+    await t.pg.close();
+  });
+
+  it("a blocked publish is audited with the full accounting — and nothing is published", async () => {
+    const uploadId = await mkUploadWithEntries("pc3", [
+      { id: "pc3-1", offering: null, day: 0, start: "09:00", end: "10:30", room: "503", batch: "b58", section: "s58c", course: "NOPE", faculty: "SRC", status: "unknown_course" },
+    ]);
+    await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), (err: unknown) => {
+      assert.match(String((err as Error).message), /PUBLISH_BLOCKED/);
+      assert.match(String((err as Error).message), /1 class in total/);
+      assert.match(String((err as Error).message), /1 waiting for review/);
+      assert.match(String((err as Error).message), /unknown course/);
+      assert.match(String((err as Error).message), /timetable preview/);
+      return true;
+    });
+    const audit = await t.sql.query<{ metadata: { accounting: { total: number; pendingUnknownCourse: number } } }>(
+      `select metadata from audit_logs where action = 'routine.publish_blocked' and target_id = $1`,
+      [uploadId],
+    );
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].metadata.accounting.total, 1);
+    assert.equal(audit[0].metadata.accounting.pendingUnknownCourse, 1);
+    const versions = await t.sql.query(`select count(*)::int as n from routine_versions where routine_upload_id = $1`, [uploadId]);
+    assert.equal(Number(versions[0]?.n), 0);
+    await t.pg.close();
+  });
+
+  it("publishing while reading is in progress or has failed is refused — a partial file never publishes", async () => {
+    const uploadId = await mkUploadWithEntries("pc4", [matched("pc4-1", 0, "09:00", "10:30", "503")]);
+    await t.pg.exec(`update routine_uploads set status = 'processing' where id = '${uploadId}'`);
+    await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /still in progress/);
+    await t.pg.exec(`update routine_uploads set status = 'failed' where id = '${uploadId}'`);
+    await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /Reading this file failed/);
+    const versions = await t.sql.query(`select count(*)::int as n from routine_versions where routine_upload_id = $1`, [uploadId]);
+    assert.equal(Number(versions[0]?.n), 0);
+    await t.pg.exec(`update routine_uploads set status = 'extracted' where id = '${uploadId}'`);
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.entries, 1);
+    await t.pg.close();
+  });
+
+  it("a correction keeps the original in the audit log", async () => {
+    const uploadId = await mkUploadWithEntries("pc5", [matched("pc5-1", 0, "09:00", "10:30", "503")]);
+    await correctRoutineEntryImpl(
+      ADMIN,
+      { entryId: "pc5-1", room: "504", reason: "moved" },
+      { db, routineDb: createSqlRoutineDb(async () => t.sql) },
+    );
+    const audit = await t.sql.query<{ metadata: { previous: { room: string; matchStatus: string; courseShortForm: string } } }>(
+      `select metadata from audit_logs where action = 'routine_entry.corrected' and target_id = 'pc5-1'`,
+    );
+    assert.equal(audit[0].metadata.previous.room, "503");
+    assert.equal(audit[0].metadata.previous.courseShortForm, "AI");
+    assert.equal(audit[0].metadata.previous.matchStatus, "matched");
+    await t.pg.close();
+  });
+
+  it("a restore never brings back a removed class", async () => {
+    const a = await mkUploadWithEntries("pc6a", [
+      matched("pc6a-1", 0, "09:00", "10:30", "503"),
+      matched("pc6a-2", 0, "10:30", "12:00", "503"),
+    ]);
+    await resolveRoutineConflictImpl(ADMIN, { entryId: "pc6a-2", action: "delete_entry", reason: "cancelled" }, { db });
+    await publishRoutineImpl(ADMIN, a, { db, tx });
+    const b = await mkUploadWithEntries("pc6b", [matched("pc6b-1", 0, "09:00", "10:30", "503")]);
+    await publishRoutineImpl(ADMIN, b, { db, tx });
+    const v1 = await t.sql.query<{ id: string }>(
+      `select id from routine_versions where routine_upload_id = $1`,
+      [a],
+    );
+    const restored = await restoreRoutineVersionImpl(ADMIN, String(v1[0].id), { db, tx });
+    assert.equal(restored.entries, 1);
+    assert.equal(restored.accounting.total, 2);
+    assert.equal(restored.accounting.removed, 1);
+    assert.equal(restored.accounting.published, 1);
+    const mine = await getMyRoutineImpl("stu-a", { db });
+    assert.equal(mine.entries.length, 1);
     await t.pg.close();
   });
 });

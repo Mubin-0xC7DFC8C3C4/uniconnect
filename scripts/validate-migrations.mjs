@@ -165,6 +165,26 @@
  *     two faculty may share one short form; the matcher marks the
  *     entry ambiguous instead of picking one. The next free number
  *     after 0042 is 0043; assign before implementation, not during.
+ *   0043 — applicant-supplied faculty short form on the sign-up
+ *     application (Part 2, owner directive 2026-12-11 ~20:57 +06):
+ *     nullable `fac_faculty_profiles.short_form`, so routine
+ *     matching can link a faculty member's classes once the admin
+ *     confirms the value at approval. The next free number after
+ *     0043 is 0044; assign before implementation, not during.
+ *   0044 — widen the 0027 `academic_selection` shape CHECK to admit
+ *     the PENDING free-text selection (Part 2, same directive):
+ *     `{departmentName, batchNo, sectionName, pending: true}` with
+ *     no id keys, as a third alternative next to `{}` and the
+ *     three-id shape. Strict superset — no existing row is
+ *     re-validated into failure. The next free number after 0044
+ *     is 0045; assign before implementation, not during.
+ *   0045 — admit a `removed` state in the `routine_entries`
+ *     `match_status` CHECK (Part 3, same directive): a class
+ *     removed while resolving a conflict keeps its row instead of
+ *     being hard-deleted, so the publish accounting counts it and
+ *     nothing is silently lost. Strict superset — no existing row
+ *     is re-validated into failure. The next free number after
+ *     0045 is 0046; assign before implementation, not during.
  *   RESERVED ORDER (Q-014): 0029 -> 0031 -> 0032 landed first, in
  *     that order, and only then 0035+. The Q-014 narrow exception for
  *     0033/0034 self-expired the moment 0029 landed; it does NOT

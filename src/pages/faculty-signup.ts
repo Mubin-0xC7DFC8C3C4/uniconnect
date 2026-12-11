@@ -19,9 +19,20 @@
  * Departments: the departments table has no seed rows and no list
  * endpoint, so the six values are hardcoded here (they pass through to
  * the backend verbatim as free text).
+ *
+ * Part 2: the department list is shared with the STUDENT sign-up
+ * (`UNIVERSITY_DEPARTMENTS` in
+ * `@/lib/registration/registration-inputs`) — one list for the whole
+ * university, not one per role. `FACULTY_DEPARTMENTS` stays exported
+ * under its old name so existing imports keep working.
  */
 
-export const FACULTY_DEPARTMENTS = ["CSE", "EEE", "BBA", "English", "Law", "Economics"] as const;
+import {
+  FACULTY_SHORT_FORM_RE,
+  UNIVERSITY_DEPARTMENTS,
+} from "../lib/registration/registration-inputs.ts";
+
+export const FACULTY_DEPARTMENTS = UNIVERSITY_DEPARTMENTS;
 
 export type FacultyDepartment = (typeof FACULTY_DEPARTMENTS)[number];
 
@@ -35,6 +46,14 @@ export interface FacultySignupInput {
   email: string;
   password: string;
   confirmPassword: string;
+  /**
+   * Part 2: the applicant's routine short form (optional) — the code
+   * the university prints for them on the class routine. The admin
+   * confirms it at approval; blank means the admin assigns one later.
+   * Optional so older callers that build this input without it keep
+   * working (blank = not supplied).
+   */
+  shortForm?: string;
 }
 
 export type FacultySignupErrors = Record<string, string>;
@@ -56,6 +75,15 @@ export function validateFacultySignup(input: FacultySignupInput): FacultySignupE
     next.department = "Select your department.";
   } else if (!(FACULTY_DEPARTMENTS as readonly string[]).includes(input.department)) {
     next.department = "Select your department.";
+  }
+  // Part 2: optional — but when supplied it must be a routine short
+  // form (2–4 letters + optional trailing digit). The same rule the
+  // server enforces; a clash with another faculty member is the
+  // approval's problem, never a sign-up error.
+  const shortForm = (input.shortForm ?? "").trim().toUpperCase();
+  if (shortForm !== "" && !FACULTY_SHORT_FORM_RE.test(shortForm)) {
+    next.shortForm =
+      "Short form must be 2–4 letters with an optional trailing digit (for example SAS).";
   }
   // Phone is optional; any non-empty string is accepted, no format check
   // (mirrors the backend, which only enforces a 30-char maximum).
@@ -86,15 +114,18 @@ export interface FacultyRegisterBody {
   designation: string;
   department: string;
   phone?: string;
+  shortForm?: string;
 }
 
 /**
  * Builds the exact JSON body for POST /api/faculty/faculty/register.
  * `phone` is omitted when empty; `designation` is always the fixed
- * default (see header note).
+ * default (see header note). `shortForm` (Part 2) is omitted when
+ * blank — the admin assigns one at approval instead.
  */
 export function buildFacultyRegisterBody(input: FacultySignupInput): FacultyRegisterBody {
   const phone = input.phone.trim();
+  const shortForm = (input.shortForm ?? "").trim().toUpperCase();
   return {
     fullName: input.fullName.trim(),
     email: input.email.trim().toLowerCase(),
@@ -102,5 +133,6 @@ export function buildFacultyRegisterBody(input: FacultySignupInput): FacultyRegi
     designation: FACULTY_DEFAULT_DESIGNATION,
     department: input.department,
     ...(phone ? { phone } : {}),
+    ...(shortForm ? { shortForm } : {}),
   };
 }

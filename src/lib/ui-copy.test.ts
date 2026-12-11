@@ -66,6 +66,13 @@ const DENYLIST: string[] = [
   "tanstack",
   "wasm",
   "webhook",
+  // Demo-flavoured copy (2026-12-11, Part 4): the student search
+  // dialog used to call the workspace "this demonstration" / the
+  // "sample workspace" with a "sample set" — demo language must never
+  // appear in the real student UI.
+  "in this demonstration",
+  "sample workspace",
+  "sample set",
 ];
 
 async function tsxFiles(dir: string): Promise<string[]> {

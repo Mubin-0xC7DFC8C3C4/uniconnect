@@ -298,6 +298,20 @@ export interface ApplicationDetail {
     sectionName: string;
     batchLabel: string;
   } | null;
+  /**
+   * Part 2: the Department + Batch + Section the applicant submitted
+   * as free text at sign-up, while the university had not configured
+   * academic rows yet (`verification_requests.academic_selection`
+   * with `pending: true`). Null when the application carries a
+   * resolved selection or none at all. The Registrar confirms it
+   * against the configured rows (Resolve enrolment) — it enrols
+   * nobody by itself.
+   */
+  pendingAcademicSelection: {
+    departmentName: string;
+    batchNo: number;
+    sectionName: string;
+  } | null;
   /** Enrollments created for this student (0 until the approval transaction creates them). */
   enrollmentCount: number;
   /**
@@ -604,10 +618,13 @@ export async function getApplicationImpl(
   // Phase 2a (A5/A6): the submitted selection + live enrollment
   // state. The stored jsonb is parsed defensively — a row predating
   // migration 0027, or an empty `{}` default, reads as no selection.
-  const { parseStoredAcademicSelection } = await import(
+  const { parseStoredAcademicSelection, parsePendingAcademicSelection } = await import(
     "@/lib/registration/academic-options.server"
   );
   const academicSelection = parseStoredAcademicSelection(row.academic_selection);
+  // Part 2: the free-text trio, when the application predates (or
+  // was submitted while) the university's academic configuration.
+  const pendingAcademicSelection = parsePendingAcademicSelection(row.academic_selection);
   const enrollmentRows = await sql.query<{ n: number }>(
     `select count(*)::int as n from enrollments where student_user_id = $1`,
     [String(row.user_id)],
@@ -643,8 +660,11 @@ export async function getApplicationImpl(
       back: bySide.get("back") ?? null,
     },
     academicSelection,
+    pendingAcademicSelection,
     enrollmentCount,
-    enrollmentPending: academicSelection !== null && enrollmentCount === 0,
+    enrollmentPending:
+      (academicSelection !== null || pendingAcademicSelection !== null) &&
+      enrollmentCount === 0,
     reviews: reviews.map((r) => ({
       id: String(r.id),
       reviewerId: (r.reviewer_id as string | null) ?? null,
@@ -1151,14 +1171,64 @@ export async function decideApplicationImpl(
   // above (0 when no offering exists yet, or on REJECTED). Pending
   // means approved with a submitted selection but no enrollment —
   // the admin creates it when the offering is created (D-10).
-  const enrollmentsCreated = Number(
+  let enrollmentsCreated = Number(
     (done as Record<string, unknown>).enrollments_created ?? 0,
   );
-  const { parseStoredAcademicSelection } = await import(
+  const { parseStoredAcademicSelection, parsePendingAcademicSelection } = await import(
     "@/lib/registration/academic-options.server"
   );
   const selectionSubmitted =
-    parseStoredAcademicSelection(row.academic_selection) !== null;
+    parseStoredAcademicSelection(row.academic_selection) !== null ||
+    parsePendingAcademicSelection(row.academic_selection) !== null;
+  // Part 2: a PENDING free-text selection (collected at sign-up while
+  // nothing was configured) resolves against the NOW-configured rows
+  // right here, best-effort, after the decision commits — when the
+  // Registrar configured the core before approving, the student is
+  // enrolled by the approval itself, with no extra click. The CTE
+  // above only enrols from id-selections, so this covers the
+  // free-text case. A resolution failure is NOT a decision failure:
+  // the approval stands, the pending selection stays on file, and
+  // the admin resolves it later (D-10 "Resolve enrolment") once the
+  // rows exist. The resolved shape is persisted by
+  // `readOrResolveAcademicSelection`, so a later read is a plain
+  // resolved selection.
+  if (
+    decision === "APPROVED" &&
+    enrollmentsCreated === 0 &&
+    parsePendingAcademicSelection(row.academic_selection) !== null
+  ) {
+    try {
+      const { readOrResolveAcademicSelection } = await import(
+        "@/lib/registration/academic-options.server"
+      );
+      const { createEnrollmentsForBatchSection } = await import(
+        "@/lib/admin/enrollments.server"
+      );
+      const dbPort = {
+        query: async (text: string, params: unknown[] = []) =>
+          sql.query<Record<string, unknown>>(text, params),
+      };
+      const resolved = await readOrResolveAcademicSelection(
+        dbPort,
+        String(done.user_id),
+      );
+      if (resolved) {
+        const created = await createEnrollmentsForBatchSection(dbPort, {
+          studentUserId: String(done.user_id),
+          batchId: resolved.batchId,
+          sectionId: resolved.sectionId,
+        });
+        enrollmentsCreated =
+          created.createdOfferingIds.length +
+          created.alreadyEnrolledOfferingIds.length;
+      }
+    } catch (err) {
+      console.error(
+        `[review] pending academic selection for application ${id} could not be resolved at approval (stays pending):`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
   const enrollmentPending =
     decision === "APPROVED" && selectionSubmitted && enrollmentsCreated === 0;
   if (decision === "APPROVED") {

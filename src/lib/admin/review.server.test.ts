@@ -659,8 +659,8 @@ describe("getApplicationImpl — submitted Batch/Section + live enrollment count
       "the raw jsonb must be parsed defensively (null for {} / missing fields)",
     );
     assert.ok(
-      block.includes("enrollmentPending: academicSelection !== null && enrollmentCount === 0"),
-      "enrollmentPending must be true exactly when a selection exists but no enrollment does",
+      block.includes("(academicSelection !== null || pendingAcademicSelection !== null)"),
+      "enrollmentPending must be true exactly when a selection (resolved or pending) exists but no enrollment does",
     );
   });
 
@@ -674,8 +674,8 @@ describe("getApplicationImpl — submitted Batch/Section + live enrollment count
 
   it("the admin detail panel displays Section and the Enrolment state", () => {
     assert.ok(
-      adminReviewDetailSrc.includes('["Section", application.academicSelection?.sectionName ?? null]'),
-      "the review detail must show the submitted section",
+      adminReviewDetailSrc.includes('["Section", application.academicSelection?.sectionName ?? application.pendingAcademicSelection?.sectionName ?? null]'),
+      "the review detail must show the submitted section (resolved or pending free-text)",
     );
     assert.ok(
       adminReviewDetailSrc.includes("Enrolment pending — no offering yet for this batch and section in the active session"),
@@ -723,6 +723,56 @@ describe("decideApplicationImpl — enrollment is created by the approval transa
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
     assert.ok(block.includes("enrollmentsCreated"), "DecideResult must carry enrollmentsCreated");
     assert.ok(block.includes("enrollmentPending"), "DecideResult must carry enrollmentPending (D-10)");
+  });
+
+  it("Part 2: an APPROVED application with a PENDING free-text selection resolves it best-effort after commit", () => {
+    const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
+    assert.ok(
+      block.includes("parsePendingAcademicSelection(row.academic_selection)"),
+      "the decision must read the pending free-text selection",
+    );
+    assert.ok(
+      block.includes("readOrResolveAcademicSelection"),
+      "the approval must resolve a pending selection via the shared resolver",
+    );
+    assert.ok(
+      block.includes("createEnrollmentsForBatchSection"),
+      "a resolved pending selection must enrol via the batch+section writer",
+    );
+    assert.ok(
+      block.includes("could not be resolved at approval (stays pending)"),
+      "an unresolvable pending selection must leave the approval standing (best-effort, never a decision failure)",
+    );
+    assert.ok(
+      block.includes("selectionSubmitted"),
+      "enrollmentPending must count a pending selection as submitted",
+    );
+  });
+});
+
+
+// ── (9b) Application detail — pending free-text selection (Part 2) ─────────
+// Source pins — `review.server.ts` cannot be imported under node:test (the
+// `@/` alias). The resolution itself is proven behaviourally in
+// `enrollments-resolution.test.ts` and `signup-matching-e2e.test.ts`; these
+// pins only prove the detail response carries the pending values and
+// counts them toward enrollmentPending (so the admin sees them and the
+// Resolve-enrolment action is offered).
+describe("getApplicationImpl — pending free-text selection (Part 2, source pins)", () => {
+  it("exposes pendingAcademicSelection and counts it toward enrollmentPending", () => {
+    const block = functionBlock(reviewServerSrc, "getApplicationImpl");
+    assert.ok(
+      block.includes("parsePendingAcademicSelection(row.academic_selection)"),
+      "the detail must parse the pending free-text selection",
+    );
+    assert.ok(
+      block.includes("pendingAcademicSelection,"),
+      "the detail response must carry pendingAcademicSelection",
+    );
+    assert.ok(
+      block.includes("(academicSelection !== null || pendingAcademicSelection !== null)"),
+      "enrollmentPending must count a pending selection as submitted",
+    );
   });
 });
 

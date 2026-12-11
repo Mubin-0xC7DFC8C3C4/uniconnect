@@ -2,11 +2,12 @@ import type { Principal } from '../adapters/interfaces.ts';
 import { AppError, forbidden, notFound } from '../domain/errors.ts';
 import type { Deps } from './context.ts';
 
-export interface FacultyProfile { id: string; userId: string; designation: string; department: string; phone: string | null; approvalStatus: 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED'; reviewedBy: string | null; reviewedAt: string | null; reviewReason: string | null; createdAt: string }
+export interface FacultyProfile { id: string; userId: string; designation: string; department: string; phone: string | null; approvalStatus: 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED'; reviewedBy: string | null; reviewedAt: string | null; reviewReason: string | null; createdAt: string; /** Part 2: the routine short form the applicant supplied at sign-up (null when not supplied). */ shortForm: string | null }
 
 export const mapProfile = (r: any): FacultyProfile => ({
   id: r.id, userId: r.user_id, designation: r.designation, department: r.department, phone: r.phone ?? null,
   approvalStatus: r.approval_status, reviewedBy: r.reviewed_by ?? null, reviewedAt: r.reviewed_at ?? null, reviewReason: r.review_reason ?? null, createdAt: r.created_at,
+  shortForm: r.short_form ?? null,
 });
 
 export function requirePrincipal(p: Principal | null): Principal {

@@ -36,10 +36,14 @@
  *   field — and the bootstrap refuses to promote an existing student);
  *   such a user is admitted as a student.
  * - admin route (`/admin`): needs a verified session AND an `admin_roles`
- *   row. A signed-in non-admin goes to `/dashboard` (which re-gates them);
- *   a signed-out visitor goes to `/admin/login` (the dedicated admin
- *   sign-in page — routes redirect the "login" decision there, never to
- *   the student `/login`).
+ *   row. A signed-in non-admin goes to `/admin/login` — the dedicated
+ *   admin sign-in page, which detects the live student session and
+ *   explains that the account has no admin access, with a sign-out
+ *   button — and NEVER to the student `/login` page (a signed-in user
+ *   must not be bounced to a sign-in page; the old `"dashboard"`
+ *   decision did exactly that, via `/dashboard` re-gating them to
+ *   `/login`). A signed-out visitor goes to `/admin/login` too (with
+ *   the session-expired notice).
  */
 export type SessionGate = {
   /** `dev` = auth off + no database (demo); `live` = everything else. */
@@ -75,7 +79,7 @@ export type GateDecision =
   | "allow"
   | "login"
   | "register"
-  | "dashboard"
+  | "admin-login"
   | "admin";
 
 export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
@@ -94,7 +98,14 @@ export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
   if (gate.authMisconfigured) return "login";
   if (!gate.signedIn) return "login";
   if (area === "admin") {
-    return gate.isAdmin ? "allow" : "dashboard";
+    // A signed-in non-admin goes to `/admin/login` (the "admin-login"
+    // decision), where the admin sign-in page detects the live session
+    // and explains the account has no admin access — never to the
+    // student `/login` page, and never via `/dashboard`: a signed-in
+    // user must not be bounced to a sign-in page (owner report
+    // 2026-12-11: a student hitting /admin was auto-sent to the
+    // student login page).
+    return gate.isAdmin ? "allow" : "admin-login";
   }
   // Student area: an admin is NOT admitted. Admins must not open or
   // navigate to any student's personal portal/dashboard, and must not

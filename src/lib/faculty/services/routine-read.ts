@@ -170,6 +170,7 @@ export async function getMyFacultyRoutine(
        LEFT JOIN batches b ON b.id = re.batch_id
        LEFT JOIN sections s ON s.id = re.section_id
       WHERE re.routine_upload_id IN (SELECT routine_upload_id FROM routine_versions WHERE is_current)
+        AND re.match_status <> 'removed'
         AND (${conditions.join(" OR ")})
       ORDER BY re.day_of_week, re.start_time, b.batch_no, s.name`,
     params,

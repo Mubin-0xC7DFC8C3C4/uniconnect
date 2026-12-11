@@ -35,6 +35,10 @@ import {
   type ExtractionJobStatus,
 } from "@/lib/jobs/extraction-jobs-client";
 import { pairingNoteVisible } from "@/lib/results/pairing-display";
+import {
+  resultAccountingLine,
+  resultsPublishedSummary,
+} from "@/lib/publish-accounting";
 
 function matchBadge(status: string): string {
   switch (status) {
@@ -379,7 +383,7 @@ export function AdminResultsPage() {
     setPublishing(true);
     try {
       const res = await publishResults(selectedId);
-      toast.success(`Published ${res.published} result records.`);
+      toast.success(resultsPublishedSummary(res.accounting));
       void loadUploads();
       void loadPreview(selectedId);
     } catch (err) {
@@ -512,8 +516,14 @@ export function AdminResultsPage() {
                   {header?.batch ? ` · Batch ${String(header.batch)}` : ""}
                 </p>
                 <p className="mt-1 type-sm text-muted">
-                  {preview.validation.total} records · {preview.validation.matched} matched · {preview.validation.ambiguous} ambiguous · {preview.validation.unknownStudent} unknown student · {preview.validation.duplicate} duplicate · {preview.validation.missingField} missing field · {preview.validation.invalidCourse} invalid course · {preview.validation.wrongSemester} wrong semester · {preview.validation.inconsistent} inconsistent
+                  {preview.validation.total} records · {preview.validation.matched} matched · {preview.validation.ambiguous} ambiguous · {preview.validation.unknownStudent} unknown student · {preview.validation.duplicate} duplicate · {preview.validation.missingField} missing field · {preview.validation.invalidCourse} invalid course · {preview.validation.wrongSemester} wrong semester · {preview.validation.inconsistent} inconsistent{preview.validation.voided > 0 ? ` · ${preview.validation.voided} set aside (voided)` : ""}
                 </p>
+                {preview.records.length > 0 ? (
+                  <p className="mt-1 type-sm text-muted">
+                    {resultAccountingLine(preview.accounting)}
+                    {preview.accounting.voided > 0 ? " — set-aside records stay listed below and are never published." : ""}
+                  </p>
+                ) : null}
                 {jobState === "processing" || jobState === "queued" ? (
                   <div className="mt-3">
                     <div className="h-2 w-full max-w-md overflow-hidden rounded-full bg-sunken">
@@ -542,6 +552,7 @@ export function AdminResultsPage() {
                     {preview.publication.studentsAllMatched} fully matched · {preview.publication.studentsWithIssues} with issues ·{" "}
                     {preview.publication.duplicateIdentities} duplicate identities · {preview.publication.invalidGrades} invalid grades ·{" "}
                     {preview.publication.ambiguousValues} ambiguous values
+                    {preview.publication.voided > 0 ? ` · ${preview.publication.voided} set aside (voided — never published)` : ""}
                     {preview.publication.missingCourseCells !== null
                       ? ` · ${preview.publication.missingCourseCells} blank course cells`
                       : ""}
@@ -627,8 +638,8 @@ export function AdminResultsPage() {
                 ) : null}
                 <Button
                   className="h-9 px-3.5 text-xs"
-                  disabled={publishing || !preview.validation.publishable || preview.upload.status === "published"}
-                  title={!preview.validation.publishable ? "Correct every non-matched record before publishing" : undefined}
+                  disabled={publishing || !preview.accounting.publishable || preview.upload.status === "published" || preview.upload.status === "processing" || preview.upload.status === "failed"}
+                  title={!preview.accounting.publishable ? "Correct every non-matched record before publishing" : preview.upload.status === "processing" || preview.upload.status === "failed" ? "Wait for reading to finish before publishing" : undefined}
                   onClick={() => void handlePublish()}
                 >
                   {preview.upload.status === "published" ? "Published" : publishing ? "Publishing…" : "Publish results"}

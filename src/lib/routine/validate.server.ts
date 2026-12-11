@@ -30,7 +30,8 @@ export interface RoutineIssue {
     | "missing_batch_section"
     | "unknown_course"
     | "unknown_faculty"
-    | "ambiguous";
+    | "ambiguous"
+    | "unmatched";
   severity: RoutineIssueSeverity;
   message: string;
   entryIndexes: number[];
@@ -94,6 +95,7 @@ const ISSUE_TYPE_LABELS: Record<RoutineIssue["type"], string> = {
   unknown_course: "unknown course",
   unknown_faculty: "unknown faculty",
   ambiguous: "ambiguous",
+  unmatched: "needs review",
 };
 
 const ISSUE_TYPE_ORDER: RoutineIssue["type"][] = [
@@ -106,6 +108,7 @@ const ISSUE_TYPE_ORDER: RoutineIssue["type"][] = [
   "overlap_batch",
   "invalid_time",
   "ambiguous",
+  "unmatched",
 ];
 
 export function summarizeIssueTypes(
@@ -205,6 +208,19 @@ export function validateRoutineEntries(
         message: note
           ? `ambiguous entry for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): ${note}`
           : `ambiguous extraction for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): "${e.rawCourse}"`,
+        entryIndexes: [i],
+      });
+    } else if (status && status !== "matched" && status !== "removed") {
+      // Part 3: a stored status the matcher never produces (a legacy
+      // `duplicate` / `overlap` / `conflict` row, or anything new)
+      // must block publishing with a named problem — never pass
+      // validation silently while the publish guard refuses it.
+      // `removed` rows never reach the validator (the preview filters
+      // them out); `matched` rows never reach this branch.
+      issues.push({
+        type: "unmatched",
+        severity: "error",
+        message: `entry for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}) needs review (status "${status}")`,
         entryIndexes: [i],
       });
     }

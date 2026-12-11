@@ -301,6 +301,7 @@ describe("live routine match counts (from stored rows)", () => {
       unknownFaculty: 2,
       missingBatchSection: 1,
       ambiguous: 0,
+      removed: 0,
     });
   });
 
@@ -318,6 +319,7 @@ describe("live routine match counts (from stored rows)", () => {
       unknownFaculty: 0,
       missingBatchSection: 0,
       ambiguous: 0,
+      removed: 0,
     });
   });
 
@@ -339,6 +341,7 @@ describe("live routine match counts (from stored rows)", () => {
       unknownFaculty: 0,
       missingBatchSection: 0,
       ambiguous: 0,
+      removed: 0,
     });
   });
 
@@ -361,6 +364,7 @@ describe("live routine match counts (from stored rows)", () => {
       unknownFaculty: 0,
       missingBatchSection: 0,
       ambiguous: 1,
+      removed: 0,
     });
   });
 });
@@ -486,5 +490,32 @@ describe("routine validation (synthetic)", () => {
       conflictTypeSummaries([{ type: "unknown_course", label: "unknown course", count: 600 }]),
       [],
     );
+  });
+});
+
+describe("publish completeness: removed entries and unfamiliar statuses (Part 3)", () => {
+  it("a removed entry counts as removed only — never as unknown or missing", () => {
+    const counts = liveRoutineMatchCounts([
+      { matchStatus: "removed", facultyShortForm: "BAH", facultyProfileId: null, batchNo: null, section: null },
+      { matchStatus: "matched", facultyShortForm: "BAH", facultyProfileId: "fp1", batchNo: 60, section: "A" },
+    ]);
+    assert.deepEqual(counts, {
+      total: 2,
+      matched: 1,
+      unknownCourse: 0,
+      unknownFaculty: 0,
+      missingBatchSection: 0,
+      ambiguous: 0,
+      removed: 1,
+    });
+  });
+
+  it("a stored status the matcher never produces is an error, not a silent pass", () => {
+    const r = validateRoutineEntries([
+      { ...entry(), matchStatus: "duplicate" },
+      { ...entry({ slotIndex: 1, startTime: "10:30", endTime: "12:00" }), matchStatus: "matched" },
+    ]);
+    assert.equal(r.publishable, false);
+    assert.equal(r.issues.filter((i) => i.type === "unmatched").length, 1);
   });
 });

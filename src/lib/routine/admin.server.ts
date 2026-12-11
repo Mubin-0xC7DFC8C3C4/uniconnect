@@ -49,6 +49,12 @@ import {
   type RoutineIssueTypeSummary,
 } from "./validate.server.ts";
 import {
+  buildRoutinePublishAccounting,
+  markRoutinePublished,
+  routineBlockedSummary,
+  type RoutinePublishAccounting,
+} from "../publish-accounting.ts";
+import {
   notifyRoutinePublished,
   runNotificationBestEffort,
   type DispatchResult,
@@ -425,6 +431,15 @@ export interface RoutinePreview {
    * and the error box below it always agree on the conflict count.
    */
   conflictTypes: RoutineIssueTypeSummary[];
+  /**
+   * Completeness accounting (Part 3): every stored entry in exactly
+   * one bucket — published, ready, waiting for review (by reason),
+   * without a class offering, or removed by Admin — with the total.
+   * The publish button and the publish summary read this, not the
+   * per-problem validation counts: validation problems are counted
+   * per problem, so they can never stand in for entries.
+   */
+  accounting: RoutinePublishAccounting;
   versions: {
     id: string;
     versionNo: number;
@@ -474,9 +489,13 @@ export async function getRoutineUploadImpl(
   // Re-validate from the stored rows (the source of truth at publish
   // time, after any Admin corrections). Slot index is derived from the
   // distinct start times, since the table stores times, not indexes.
-  const slotOrder = [...new Set(entries.map((e) => e.startTime))].sort();
+  // Removed entries (0045) are NOT re-validated: a class the Admin
+  // removed must not raise conflicts or block publishing — it is
+  // counted in the accounting instead, and nowhere else.
+  const liveEntries = entries.filter((e) => e.matchStatus !== "removed");
+  const slotOrder = [...new Set(liveEntries.map((e) => e.startTime))].sort();
   const validation = validateRoutineEntries(
-    entries.map((e) => ({
+    liveEntries.map((e) => ({
       // Entries whose batch/section did not resolve get a unique key:
       // they already carry a missing_batch_section error, and sharing
       // an empty key would false-report them as duplicates of each
@@ -518,6 +537,18 @@ export async function getRoutineUploadImpl(
     }
   }
   const errorTypes = summarizeIssueTypes(validation.issues);
+  // Completeness accounting over ALL stored rows (live + removed):
+  // the invariant total = published + ready + pending + noOffering
+  // + removed is checked inside the builder — a row that fits no
+  // bucket fails the preview instead of vanishing silently.
+  const accounting = buildRoutinePublishAccounting(
+    entries.map((e) => ({
+      matchStatus: e.matchStatus,
+      courseOfferingId: e.courseOfferingId,
+      isPublished: e.routineVersionId !== null,
+    })),
+    { validationErrors: validation.errors },
+  );
   return {
     upload,
     entries,
@@ -525,6 +556,7 @@ export async function getRoutineUploadImpl(
     matchSummary: liveRoutineMatchCounts(entries),
     errorTypes,
     conflictTypes: conflictTypeSummaries(errorTypes),
+    accounting,
     versions,
   };
 }
@@ -559,6 +591,9 @@ export async function correctRoutineEntryImpl(
   );
   const row = rows[0];
   if (!row) throw new Error("NOT_FOUND: routine entry not found.");
+  if (String(row.match_status) === "removed") {
+    throw new Error("INVALID_STATUS: this class was removed while resolving a conflict — removed classes cannot be corrected. Upload the routine again to bring it back.");
+  }
   if (String((await loadUpload(db, String(row.routine_upload_id))).status) === "published") {
     throw new Error("INVALID_STATUS: entries of a published upload cannot be corrected — upload a new routine instead.");
   }
@@ -624,6 +659,16 @@ export async function correctRoutineEntryImpl(
         courseShortForm: course,
         room,
         facultyShortForm: faculty,
+        // Part 3: the correction overwrites the extracted values in
+        // place, so the audit row keeps what was there before —
+        // without this, the original is lost the moment an Admin
+        // corrects a class.
+        previous: {
+          courseShortForm: (row.course_short_form_raw as string | null) ?? null,
+          room: (row.room as string | null) ?? null,
+          facultyShortForm: (row.faculty_short_form_raw as string | null) ?? null,
+          matchStatus: (row.match_status as string | null) ?? null,
+        },
       }),
     ],
   );
@@ -643,9 +688,12 @@ export async function resolveRoutineConflictImpl(
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const rows = await db.query(
-    `select re.id, re.routine_upload_id, ru.status as upload_status
+    `select re.*, ru.status as upload_status, ru.id as upload_id,
+            b.batch_no, s.name as section_name
      from routine_entries re
      join routine_uploads ru on ru.id = re.routine_upload_id
+     left join batches b on b.id = re.batch_id
+     left join sections s on s.id = re.section_id
      where re.id = $1 limit 1`,
     [input.entryId],
   );
@@ -653,9 +701,34 @@ export async function resolveRoutineConflictImpl(
   if (String(rows[0].upload_status) === "published") {
     throw new Error("INVALID_STATUS: entries of a published upload cannot be changed — upload a new routine instead.");
   }
+  if (String(rows[0].match_status) === "removed") {
+    throw new Error("INVALID_STATUS: this class was already removed.");
+  }
   const reason = (input.reason ?? "").trim();
+  // The entry being removed, in full: the row itself is kept (0045),
+  // but the audit row also carries the snapshot, so what was removed
+  // is readable without joining back to the entry table.
+  const removedSnapshot = {
+    courseShortForm: (rows[0].course_short_form_raw as string | null) ?? null,
+    facultyShortForm: (rows[0].faculty_short_form_raw as string | null) ?? null,
+    room: (rows[0].room as string | null) ?? null,
+    dayOfWeek: toNum(rows[0].day_of_week),
+    startTime: String(rows[0].start_time),
+    endTime: String(rows[0].end_time),
+    batchNo: toNum(rows[0].batch_no),
+    section: (rows[0].section_name as string | null) ?? null,
+    matchStatus: (rows[0].match_status as string | null) ?? null,
+  };
   if (input.action === "delete_entry") {
-    await db.query(`delete from routine_entries where id = $1`, [input.entryId]);
+    // Part 3 (0045): a removal RETAINS the row with match_status
+    // 'removed' instead of hard-deleting it. A hard delete erased
+    // the class from every total and left only its id in the audit
+    // log — a publish after a removal reported a smaller total with
+    // no trace of what had been removed.
+    await db.query(
+      `update routine_entries set match_status = 'removed', corrected_by = $2, corrected_at = now() where id = $1`,
+      [input.entryId, adminUserId],
+    );
   } else {
     const newRoom = (input.newRoom ?? "").trim();
     if (!newRoom) throw new Error("INVALID_INPUT: a new room is required to move the class.");
@@ -670,7 +743,17 @@ export async function resolveRoutineConflictImpl(
     [
       adminUserId,
       input.entryId,
-      JSON.stringify({ action: input.action, newRoom: input.newRoom ?? null, reason: reason || null }),
+      JSON.stringify({
+        action: input.action,
+        newRoom: input.newRoom ?? null,
+        reason: reason || null,
+        uploadId: String(rows[0].upload_id),
+        // Part 3: what the class was before the resolution, so the
+        // original is never lost to an in-place overwrite.
+        previous: input.action === "change_room"
+          ? { room: removedSnapshot.room }
+          : removedSnapshot,
+      }),
     ],
   );
   return { entryId: input.entryId, action: input.action };
@@ -702,7 +785,7 @@ export async function publishRoutineImpl(
   adminUserId: string,
   uploadId: string,
   deps: RoutineAdminDeps = {},
-): Promise<{ versionNo: number; entries: number; sessionActivated: boolean }> {
+): Promise<{ versionNo: number; entries: number; sessionActivated: boolean; accounting: RoutinePublishAccounting }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const runTx = deps.tx ?? withTransaction;
@@ -725,33 +808,57 @@ export async function publishRoutineImpl(
     // mid-publish cannot slip between the check and the flip).
     const preview = await getRoutineUploadImpl(adminUserId, uploadId, { db: txDb });
     const { upload, entries, validation } = preview;
+    // Part 3: the publish guard reads the completeness accounting,
+    // and every refusal is RETURNED, not thrown — a throw would roll
+    // the transaction back and take the `routine.publish_blocked`
+    // audit row with it (same pattern as the results pair gate).
+    // The caller writes the audit row on the outer connection and
+    // then throws PUBLISH_BLOCKED with the full accounting.
+    const blocked = (extraReasons: string[]): { blocked: true; accounting: RoutinePublishAccounting } => ({
+      blocked: true as const,
+      accounting: buildRoutinePublishAccounting(
+        entries.map((e) => ({
+          matchStatus: e.matchStatus,
+          courseOfferingId: e.courseOfferingId,
+          isPublished: e.routineVersionId !== null,
+        })),
+        { validationErrors: validation.errors, extraBlockedReasons: extraReasons },
+      ),
+    });
+    // Part 3: never publish from an upload whose reading has not
+    // finished. Extraction replaces the entry set (delete + insert);
+    // a publish during `processing` could publish a half-written
+    // set, and a publish after `failed` could publish the surviving
+    // pages of a crashed run as if the file were complete. (An
+    // `uploaded` upload has no entries in production — extraction
+    // is the only writer of entries — so it is refused by the
+    // empty check below, not here.)
+    if (String(upload.status) === "processing") {
+      return blocked(["Reading is still in progress — wait for it to finish before publishing."]);
+    }
+    if (String(upload.status) === "failed") {
+      return blocked(["Reading this file failed, so the stored classes may be incomplete. Resume reading and wait for it to finish before publishing."]);
+    }
     if (!upload.academicSessionId) {
-      throw new Error("PUBLISH_BLOCKED: no academic session was derived from this routine PDF — the extraction must determine the session from the PDF header before publishing.");
+      return blocked(["No academic session was derived from this routine PDF — the reading must determine the session from the PDF header before publishing."]);
     }
     if (entries.length === 0) {
-      throw new Error("PUBLISH_BLOCKED: this upload has no entries to publish.");
+      return blocked(["This upload has no classes to publish."]);
+    }
+    const liveEntries = entries.filter((e) => e.matchStatus !== "removed");
+    if (liveEntries.length === 0) {
+      return blocked(["Every class in this file was removed by Admin — there is nothing left to publish."]);
     }
     if (!validation.publishable) {
-      const first = validation.issues
-        .filter((i) => i.severity === "error")
-        .slice(0, 5)
-        .map((i) => i.message)
-        .join("; ");
-      throw new Error(
-        `PUBLISH_BLOCKED: ${validation.errors} error(s) remain — resolve them before publishing. ${first}`,
-      );
+      return blocked([]);
     }
-    const unmatched = entries.filter((e) => e.matchStatus !== "matched");
+    const unmatched = entries.filter((e) => e.matchStatus !== "matched" && e.matchStatus !== "removed");
     if (unmatched.length > 0) {
-      throw new Error(
-        `PUBLISH_BLOCKED: ${unmatched.length} entr${unmatched.length === 1 ? "y is" : "ies are"} not matched — correct them before publishing. Uncertain records are never auto-published.`,
-      );
+      return blocked([]);
     }
-    const noOffering = entries.filter((e) => !e.courseOfferingId);
+    const noOffering = entries.filter((e) => e.matchStatus === "matched" && !e.courseOfferingId);
     if (noOffering.length > 0) {
-      throw new Error(
-        `PUBLISH_BLOCKED: ${noOffering.length} matched entr${noOffering.length === 1 ? "y has" : "ies have"} no course offering — create the offering in Academic management first.`,
-      );
+      return blocked([]);
     }
     const maxRows = await txDb.query(
       `select coalesce(max(version_no), 0)::int as max_no from routine_versions where academic_session_id = $1`,
@@ -779,10 +886,11 @@ export async function publishRoutineImpl(
     // start NULL; publish is the moment the link becomes knowable.
     // Rows left NULL (e.g. an older published upload's entries, or a
     // future re-extraction) keep working: readers derive the version via
-    // the shared routine_upload_id as before.
+    // the shared routine_upload_id as before. Removed entries (0045)
+    // are NOT linked: they stay un-published and counted as removed.
     await txDb.query(
       `update routine_entries set routine_version_id = $2
-        where routine_upload_id = $1 and routine_version_id is null`,
+        where routine_upload_id = $1 and routine_version_id is null and match_status <> 'removed'`,
       [uploadId, newVersionId],
     );
     await txDb.query(
@@ -796,17 +904,39 @@ export async function publishRoutineImpl(
     // active, the session stays `upcoming` and activation is an
     // explicit Super Admin act; a replacement never touches status.
     const activation = await maybeActivateSession(txDb, upload.academicSessionId);
+    // Part 3: the success accounting is the pre-publish accounting
+    // with every ready class moved to published — it still adds up
+    // to the same total, including any removed classes.
+    const accounting = markRoutinePublished(preview.accounting);
     await txDb.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
        values ($1, 'routine.published', null, 'routine_upload', $2, $3::jsonb, now())`,
       [
         adminUserId,
         uploadId,
-        JSON.stringify({ versionNo, entries: entries.length, sessionId: upload.academicSessionId }),
+        JSON.stringify({ versionNo, entries: liveEntries.length, sessionId: upload.academicSessionId, accounting }),
       ],
     );
-    return { versionNo, entries: entries.length, sessionId: upload.academicSessionId, sessionActivated: activation.activated };
+    return { versionNo, entries: liveEntries.length, sessionId: upload.academicSessionId, sessionActivated: activation.activated, accounting };
   });
+  // Blocked publish (see the NOTE at the guards above): the refusal
+  // is audited on the outer connection so it survives, then refused
+  // with the complete accounting — what is blocking it, and where
+  // the Admin acts on each bucket.
+  if ("blocked" in result) {
+    await db
+      .query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'routine.publish_blocked', null, 'routine_upload', $2, $3::jsonb, now())`,
+        [
+          adminUserId,
+          uploadId,
+          JSON.stringify({ accounting: result.accounting }),
+        ],
+      )
+      .catch(() => undefined);
+    throw new Error(`PUBLISH_BLOCKED: ${routineBlockedSummary(result.accounting)}`);
+  }
   // Notification AFTER the publish committed (version + upload +
   // audit rows above). Best effort only: a dispatcher failure is
   // audited as `notification.failed` and swallowed — it can never
@@ -828,7 +958,7 @@ export async function publishRoutineImpl(
       detail: `routine_published version ${result.versionNo}`,
     },
   );
-  return { versionNo: result.versionNo, entries: result.entries, sessionActivated: result.sessionActivated };
+  return { versionNo: result.versionNo, entries: result.entries, sessionActivated: result.sessionActivated, accounting: result.accounting };
 }
 
 // ---------------------------------------------------------------------------
@@ -852,7 +982,7 @@ export async function restoreRoutineVersionImpl(
   adminUserId: string,
   versionId: string,
   deps: RoutineAdminDeps = {},
-): Promise<{ versionNo: number; sourceVersionNo: number; entries: number }> {
+): Promise<{ versionNo: number; sourceVersionNo: number; entries: number; accounting: RoutinePublishAccounting }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const runTx = deps.tx ?? withTransaction;
@@ -885,11 +1015,31 @@ export async function restoreRoutineVersionImpl(
     if (rows.length === 0) {
       throw new Error("RESTORE_BLOCKED: this version has no entries to restore.");
     }
+    // Part 3: removed entries (0045) are NOT restore candidates.
+    // A class the Admin removed stays removed — re-matching it
+    // here would silently resurrect it into the new version. The
+    // removed rows are counted in the accounting, not in the
+    // restored set.
+    const removedCount = rows.filter((r) => String(r.match_status) === "removed").length;
+    const liveRows = rows.filter((r) => String(r.match_status) !== "removed");
+    if (liveRows.length === 0) {
+      return {
+        blocked: true as const,
+        accounting: buildRoutinePublishAccounting(
+          rows.map((r) => ({
+            matchStatus: String(r.match_status),
+            courseOfferingId: (r.course_offering_id as string | null) ?? null,
+            isPublished: false,
+          })),
+          { extraBlockedReasons: ["Every class in this version was removed by Admin — there is nothing left to restore."] },
+        ),
+      };
+    }
     // Slot index is derived from the distinct start times, as the
     // preview does — the table stores times, not indexes.
-    const slotOrder = [...new Set(rows.map((r) => String(r.start_time)))].sort();
+    const slotOrder = [...new Set(liveRows.map((r) => String(r.start_time)))].sort();
     const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"] as const;
-    const candidates: RoutineEntry[] = rows.map((r) => {
+    const candidates: RoutineEntry[] = liveRows.map((r) => {
       const dayOfWeek = toNum(r.day_of_week) ?? 0;
       return {
         batchNo: r.batch_no == null ? "" : String(r.batch_no),
@@ -916,35 +1066,43 @@ export async function restoreRoutineVersionImpl(
     // pre-transaction state on Postgres).
     const routineDb = createRoutineDbFromPort(txDb);
     const { entries: matched, summary } = await matchRoutineEntries(candidates, routineDb, sessionId);
-    const unresolved = matched.filter((e) => e.matchStatus !== "matched");
-    if (unresolved.length > 0) {
-      const first = unresolved
-        .slice(0, 5)
-        .map((e) => e.matchNotes ?? e.matchStatus)
-        .join("; ");
-      throw new Error(
-        `RESTORE_BLOCKED: ${unresolved.length} entr${unresolved.length === 1 ? "y no longer resolves" : "ies no longer resolve"} against the current academic data — ${first}. Correct the academic data or the entries first.`,
-      );
-    }
-    const noOffering = matched.filter((e) => !e.courseOfferingId);
-    if (noOffering.length > 0) {
-      throw new Error(
-        `RESTORE_BLOCKED: ${noOffering.length} entr${noOffering.length === 1 ? "y has" : "ies have"} no course offering for this session — create the offering in Academic management first.`,
-      );
-    }
     // Conflict revalidation on the re-matched set (same validator the
     // publish guard uses): a restored routine that now double-books
     // a room or a teacher is refused, not silently published.
     const validation = validateRoutineEntries(matched);
+    // Part 3: the restore accounting covers every stored row of the
+    // version — the re-matched live rows plus the removed rows that
+    // stay removed. A refusal is RETURNED, not thrown, so the
+    // `routine.restore_blocked` audit row survives the rollback.
+    const preAccounting = buildRoutinePublishAccounting(
+      [
+        ...matched.map((e) => ({
+          matchStatus: e.matchStatus,
+          courseOfferingId: e.courseOfferingId,
+          isPublished: false,
+        })),
+        ...Array.from({ length: removedCount }, () => ({
+          matchStatus: "removed" as const,
+          courseOfferingId: null as string | null,
+          isPublished: false,
+        })),
+      ],
+      { validationErrors: validation.errors },
+    );
+    const blocked = (): { blocked: true; accounting: RoutinePublishAccounting } => ({
+      blocked: true as const,
+      accounting: preAccounting,
+    });
+    const unresolved = matched.filter((e) => e.matchStatus !== "matched");
+    if (unresolved.length > 0) {
+      return blocked();
+    }
+    const noOffering = matched.filter((e) => !e.courseOfferingId);
+    if (noOffering.length > 0) {
+      return blocked();
+    }
     if (!validation.publishable) {
-      const first = validation.issues
-        .filter((i) => i.severity === "error")
-        .slice(0, 5)
-        .map((i) => i.message)
-        .join("; ");
-      throw new Error(
-        `RESTORE_BLOCKED: ${validation.errors} error(s) remain on revalidation — ${first}.`,
-      );
+      return blocked();
     }
     const maxRows = await txDb.query(
       `select coalesce(max(version_no), 0)::int as max_no from routine_versions where academic_session_id = $1`,
@@ -977,11 +1135,29 @@ export async function restoreRoutineVersionImpl(
           unknownCourse: summary.unknownCourse,
           unknownFaculty: summary.unknownFaculty,
           ambiguous: summary.ambiguous,
+          accounting: markRoutinePublished(preAccounting),
         }),
       ],
     );
-    return { versionNo, sourceVersionNo, entries: matched.length, sessionId, uploadId, newVersionId };
+    return { versionNo, sourceVersionNo, entries: matched.length, sessionId, uploadId, newVersionId, accounting: markRoutinePublished(preAccounting) };
   });
+  // Blocked restore (see the NOTE at the guards above): audited on
+  // the outer connection so it survives, then refused with the
+  // complete accounting.
+  if ("blocked" in result) {
+    await db
+      .query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'routine.restore_blocked', null, 'routine_version', $2, $3::jsonb, now())`,
+        [
+          adminUserId,
+          versionId,
+          JSON.stringify({ accounting: result.accounting }),
+        ],
+      )
+      .catch(() => undefined);
+    throw new Error(`RESTORE_BLOCKED: ${routineBlockedSummary(result.accounting)}`);
+  }
   // Notify AFTER the restore committed — the students' current
   // routine changed, so this is a new publication event for them
   // too. The entity carries the restore marker so the dispatcher
@@ -1006,5 +1182,5 @@ export async function restoreRoutineVersionImpl(
       detail: `routine.restored version ${result.versionNo} (from v${result.sourceVersionNo})`,
     },
   );
-  return { versionNo: result.versionNo, sourceVersionNo: result.sourceVersionNo, entries: result.entries };
+  return { versionNo: result.versionNo, sourceVersionNo: result.sourceVersionNo, entries: result.entries, accounting: result.accounting };
 }

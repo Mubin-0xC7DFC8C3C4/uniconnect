@@ -1,7 +1,7 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { FacultyDashboardPage } from "@/pages/faculty/faculty-dashboard-page";
 import { getFacultyGate } from "@/lib/faculty/route-gate.functions";
-import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
+import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 
 /**
  * Route-level faculty guard (server-side, not component-only):
@@ -16,9 +16,8 @@ import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
 export const Route = createFileRoute("/faculty/dashboard")({
   beforeLoad: async () => {
     const gate = await getFacultyGate();
-    if (gate.decision === "login") throw redirect({ href: SESSION_EXPIRED_LOGIN_HREF });
-    if (gate.decision === "admin") throw redirect({ to: "/admin" });
-    if (gate.decision === "register") throw redirect({ to: "/faculty/register" });
+    const href = facultyAreaRedirect(gate.decision);
+    if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "My week · Faculty · UniConnect" }] }),
   component: FacultyDashboardPage,

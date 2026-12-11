@@ -123,6 +123,7 @@ export async function getMyRoutineImpl(
      left join courses c on c.id = o.course_id
      where re.routine_upload_id = $1
        and re.batch_id = $2 and re.section_id = $3
+       and re.match_status <> 'removed'
      order by re.day_of_week, re.start_time`,
     [String(version.routine_upload_id), String(enrollment.batch_id), String(enrollment.section_id)],
   );

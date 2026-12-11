@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { fetchMyRoutine, type MyRoutine } from "@/lib/routine/routine-client";
+import { fetchMyProfile, type MyProfile } from "@/lib/student/client";
 import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
 import { formatDateLabel } from "@/lib/format";
 
@@ -18,6 +19,11 @@ export function RoutinePage() {
   const [data, setData] = useState<MyRoutine | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // The department in the page header comes from the student's own
+  // record — it used to be hardcoded to CSE for every student.
+  // A failed fetch leaves the header without a department, never a
+  // wrong one.
+  const [profile, setProfile] = useState<MyProfile | null>(null);
 
   useEffect(() => {
     fetchMyRoutine()
@@ -30,6 +36,20 @@ export function RoutinePage() {
       .finally(() => setLoading(false));
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetchMyProfile()
+      .then((real) => {
+        if (!cancelled) setProfile(real);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const lede = `${profile?.department ? `Department of ${profile.department} · ` : ""}Metropolitan University. Your weekly academic schedule from the published routine.`;
+
   const slots = data
     ? [...new Map(data.entries.map((e) => [`${e.startTime}-${e.endTime}`, { startTime: e.startTime, endTime: e.endTime }])).values()].sort(
         (a, b) => a.startTime.localeCompare(b.startTime),
@@ -41,7 +61,7 @@ export function RoutinePage() {
       <PageHeader
         kicker="Routine"
         title="Master Class Routine"
-        lede="Department of Computer Science &amp; Engineering · Metropolitan University. Your weekly academic schedule from the published routine."
+        lede={lede}
       />
 
       {/* Phase 2F (D-9): non-blocking prompt for students approved

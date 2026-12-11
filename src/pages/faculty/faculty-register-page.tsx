@@ -97,6 +97,15 @@ export function FacultyRegisterPage() {
       setBusy(false);
       return;
     }
+    // Part 2: the optional routine short form, format-checked here
+    // exactly as the server checks it (the admin still confirms it
+    // at approval).
+    const shortForm = (f.shortForm ?? "").trim().toUpperCase();
+    if (shortForm !== "" && !/^[A-Za-z]{2,4}\d?$/.test(shortForm)) {
+      setError("Short form must be 2–4 letters with an optional trailing digit (for example SAS).");
+      setBusy(false);
+      return;
+    }
     try {
       await facultyPost("/faculty/register", {
         fullName: f.fullName,
@@ -105,6 +114,7 @@ export function FacultyRegisterPage() {
         designation: f.designation,
         department: f.department,
         phone: f.phone || undefined,
+        ...(shortForm ? { shortForm } : {}),
       });
       setDone(true);
     } catch (err) {
@@ -168,6 +178,21 @@ export function FacultyRegisterPage() {
         <label className={LABEL}>
           Phone (optional)
           <input name="phone" type="tel" autoComplete="tel" className={INPUT} />
+        </label>
+        <label className={LABEL}>
+          Routine short form (optional)
+          <input
+            name="shortForm"
+            autoComplete="off"
+            placeholder="e.g. SAS"
+            maxLength={5}
+            className={INPUT}
+          />
+          <span className="text-xs font-normal text-muted">
+            The short code on your class routine, if you know it. The admin
+            confirms it when approving your account — leave it blank if you
+            are not sure.
+          </span>
         </label>
         <div className="grid grid-cols-2 gap-4">
           <label className={LABEL}>

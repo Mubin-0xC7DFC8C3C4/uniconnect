@@ -96,6 +96,7 @@ import {
   withTransaction,
   type DbPort,
 } from "../registration/register.server.ts";
+import { FACULTY_SHORT_FORM_RE } from "./services/linking.ts";
 
 export type { DbPort } from "../registration/register.server.ts";
 /** Re-exported so tests + wrappers share one source of truth for the limits. */
@@ -551,6 +552,8 @@ export type SubmitFacultyReregistrationInput = {
   department: string;
   phone?: string | null;
   password: string;
+  /** Applicant-supplied routine short form (Part 2, migration 0043); null/absent when not supplied. */
+  shortForm?: string | null;
 };
 
 export type SubmitFacultyReregistrationResult = {
@@ -614,6 +617,19 @@ export async function submitFacultyReregistration(
   const designation = rawInput.designation.trim();
   const department = rawInput.department.trim();
   const phone = (rawInput.phone ?? "").trim() || null;
+  // Part 2 (migration 0043): the applicant's own routine short form.
+  // Format-checked only — a clash is the approval's problem
+  // (`resolveShortForm`), never a sign-up oracle (SEC-29).
+  const shortFormRaw =
+    typeof rawInput.shortForm === "string" ? rawInput.shortForm.trim() : "";
+  const shortForm = shortFormRaw === "" ? null : shortFormRaw.toUpperCase();
+  if (shortForm !== null && !FACULTY_SHORT_FORM_RE.test(shortForm)) {
+    throw new FacultyReregistrationError(
+      "INVALID_INPUT",
+      400,
+      "Short form must be 2–4 letters with an optional trailing digit (for example SAS)",
+    );
+  }
   if (!FACULTY_EMAIL_RE.test(email)) {
     throw new FacultyReregistrationError("INVALID_INPUT", 400, "Email address is not valid");
   }
@@ -706,9 +722,9 @@ export async function submitFacultyReregistration(
       const now = new Date().toISOString();
       await tx.query(
         `insert into fac_faculty_profiles
-           (id, user_id, designation, department, phone, approval_status, created_at, updated_at)
-         values ($1, $2, $3, $4, $5, 'PENDING', $6, $6)`,
-        [profileId, userId, designation, department, phone, now],
+           (id, user_id, designation, department, phone, short_form, approval_status, created_at, updated_at)
+         values ($1, $2, $3, $4, $5, $6, 'PENDING', $7, $7)`,
+        [profileId, userId, designation, department, phone, shortForm, now],
       );
       await tx.query(
         `insert into fac_approval_history

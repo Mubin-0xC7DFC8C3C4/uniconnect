@@ -1043,7 +1043,7 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
         values ('rr-1','${up1.uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
                ('rr-2','${up1.uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'F','0','regular','sem1','as1',1,95,'matched');
     `);
-    assert.deepEqual(await publishResultsImpl("admin-1", up1.uploadId, { db, tx }), { published: 2 });
+    assert.equal((await publishResultsImpl("admin-1", up1.uploadId, { db, tx })).published, 2);
     await assert.rejects(
       finalizeCgpaImpl("admin-1", { academicSessionId: "as1", semesterId: "sem1" }, { db }),
       /CGPA_BLOCKED.*grading_scale/,
@@ -1069,7 +1069,7 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
         values ('rr-4','${up2.uploadId}','stu-a','232-115-001','c-301','CSE-301','Operating Systems',3,'B','3','regular','sem2','as1',1,93,'matched');
     `);
-    assert.deepEqual(await publishResultsImpl("admin-1", up2.uploadId, { db, tx }), { published: 1 });
+    assert.equal((await publishResultsImpl("admin-1", up2.uploadId, { db, tx })).published, 1);
     await finalizeCgpaImpl("admin-1", { academicSessionId: "as1", semesterId: "sem2" }, { db });
     const sem1After = await t.sql.query<{ letter_grade: string; attempt_no: number }>(
       `select letter_grade, attempt_no from result_records where student_user_id = 'stu-a' and semester_id = 'sem1' order by course_code_raw`,
@@ -1221,7 +1221,7 @@ describe("SB-05 admin Control Center (every tab implementation, real backend)", 
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status)
         values ('rr-1','${res.uploadId}','student-1','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,'matched');
     `);
-    assert.deepEqual(await publishResultsImpl("admin-1", res.uploadId, { db, tx }), { published: 1 });
+    assert.equal((await publishResultsImpl("admin-1", res.uploadId, { db, tx })).published, 1);
     const activity = await listActivityImpl("admin-1", {}, { db });
     const actions = activity.items.map((i) => i.action);
     assert.ok(actions.includes("routine.published"), `activity must include routine.published, got ${actions.join(",")}`);

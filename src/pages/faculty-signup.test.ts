@@ -82,6 +82,25 @@ describe("validateFacultySignup", () => {
     assert.equal(validateFacultySignup(blank).password, "Enter a password.");
     assert.equal(validateFacultySignup(blank).confirmPassword, undefined);
   });
+
+  it("short form is optional, but when supplied must be 2–4 letters + optional digit (Part 2)", () => {
+    // Absent (older callers) and blank both pass — the admin assigns
+    // one at approval instead.
+    assert.deepEqual(validateFacultySignup(validInput()), {});
+    const blank = validInput();
+    blank.shortForm = "   ";
+    assert.deepEqual(validateFacultySignup(blank), {});
+    for (const ok of ["SAS", "sas", "AH", "New1"]) {
+      const input = validInput();
+      input.shortForm = ok;
+      assert.equal(validateFacultySignup(input).shortForm, undefined, ok);
+    }
+    for (const bad of ["S", "SASSE", "SA1S"]) {
+      const input = validInput();
+      input.shortForm = bad;
+      assert.match(validateFacultySignup(input).shortForm ?? "", /2–4 letters/, bad);
+    }
+  });
 });
 
 describe("buildFacultyRegisterBody", () => {
@@ -109,5 +128,12 @@ describe("buildFacultyRegisterBody", () => {
     const input = validInput();
     input.email = "  Ayesha@Example.COM ";
     assert.equal(buildFacultyRegisterBody(input).email, "ayesha@example.com");
+  });
+
+  it("includes the short form, upper-cased, when supplied — omits it when blank (Part 2)", () => {
+    const input = validInput();
+    input.shortForm = "sas";
+    assert.equal(buildFacultyRegisterBody(input).shortForm, "SAS");
+    assert.equal("shortForm" in buildFacultyRegisterBody(validInput()), false);
   });
 });

@@ -19,7 +19,8 @@ export type RoutineMatchStatus =
   | "unknown_course"
   | "unknown_faculty"
   | "missing_batch_section"
-  | "ambiguous";
+  | "ambiguous"
+  | "removed";
 
 export interface MatchedRoutineEntry extends RoutineEntry {
   matchStatus: RoutineMatchStatus;
@@ -140,6 +141,12 @@ export interface RoutineMatchSummary {
   /** Entries whose batch/section did not resolve (see above). */
   missingBatchSection: number;
   ambiguous: number;
+  /**
+   * Entries the Admin removed while resolving a conflict (0045).
+   * A removed entry is kept, never published and never re-validated;
+   * it counts here and nowhere else.
+   */
+  removed: number;
 }
 
 /**
@@ -197,7 +204,14 @@ export function liveRoutineMatchCounts(
   let unknownFaculty = 0;
   let missingBatchSection = 0;
   let ambiguous = 0;
+  let removed = 0;
   for (const e of entries) {
+    if (e.matchStatus === "removed") {
+      // 0045: a removed class is kept but counts in no failure
+      // category — it is not unknown, not ambiguous, not missing.
+      removed += 1;
+      continue;
+    }
     if (e.matchStatus === "matched") {
       matched += 1;
       continue;
@@ -217,6 +231,7 @@ export function liveRoutineMatchCounts(
     unknownFaculty,
     missingBatchSection,
     ambiguous,
+    removed,
   };
 }
 export async function matchRoutineEntries(
@@ -238,6 +253,7 @@ export async function matchRoutineEntries(
     unknownFaculty: 0,
     missingBatchSection: 0,
     ambiguous: 0,
+    removed: 0,
   };
 
   for (const e of entries) {

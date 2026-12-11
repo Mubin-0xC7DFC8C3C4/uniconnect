@@ -14,6 +14,8 @@ import {
   type RoutineUploadRow,
 } from "@/lib/routine/routine.functions";
 
+import type { RoutinePublishAccounting } from "@/lib/publish-accounting";
+
 export type { MyRoutine, RoutinePreview, RoutineUploadRow };
 
 export function fetchMyRoutine(): Promise<MyRoutine> {
@@ -55,13 +57,13 @@ export function resolveRoutineConflict(
   return resolveRoutineConflictFn({ data: { entryId, action, newRoom, reason } });
 }
 
-export function publishRoutine(uploadId: string): Promise<{ versionNo: number; entries: number }> {
+export function publishRoutine(uploadId: string): Promise<{ versionNo: number; entries: number; sessionActivated: boolean; accounting: RoutinePublishAccounting }> {
   return publishRoutineFn({ data: { uploadId } });
 }
 
 export function restoreRoutine(
   versionId: string,
-): Promise<{ versionNo: number; sourceVersionNo: number; entries: number }> {
+): Promise<{ versionNo: number; sourceVersionNo: number; entries: number; accounting: RoutinePublishAccounting }> {
   return restoreRoutineFn({ data: { versionId } });
 }
 

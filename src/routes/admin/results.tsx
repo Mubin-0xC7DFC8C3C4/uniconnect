@@ -1,14 +1,14 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import { classifyGate } from "@/lib/auth/session-gate";
-import { SESSION_EXPIRED_ADMIN_LOGIN_HREF } from "@/lib/auth/session-expired";
+import { adminAreaRedirect } from "@/lib/auth/gate-redirects";
 import { AdminHeader } from "@/components/admin/admin-header";
 import { AdminResultsPage } from "@/components/admin/admin-results";
 
 /**
  * Route-level admin guard (same as `/admin`): a verified session AND an
  * `admin_roles` row. Signed-out visitors go to `/admin/login`; a
- * signed-in non-admin goes to `/dashboard`.
+ * signed-in non-admin goes to `/admin/login`.
  */
 export const Route = createFileRoute("/admin/results")({
   beforeLoad: async () => {
@@ -18,9 +18,8 @@ export const Route = createFileRoute("/admin/results")({
     } catch {
       throw redirect({ to: "/admin/login" });
     }
-    const decision = classifyGate(gate, "admin");
-    if (decision === "login") throw redirect({ href: SESSION_EXPIRED_ADMIN_LOGIN_HREF });
-    if (decision === "dashboard") throw redirect({ to: "/dashboard" });
+    const href = adminAreaRedirect(classifyGate(gate, "admin"));
+    if (href) throw redirect({ href });
   },
   component: AdminResultsRoutePage,
 });

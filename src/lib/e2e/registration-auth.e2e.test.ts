@@ -1506,7 +1506,7 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     assert.equal((await getSessionUserId(fresh.token))?.userId, userId);
     const gate = await gateFor(userId);
     assert.equal(classifyGate(gate, "student"), "login");
-    assert.equal(classifyGate(gate, "admin"), "dashboard");
+    assert.equal(classifyGate(gate, "admin"), "admin-login");
     await signOut(fresh.token);
     // Second suspend is a no-op reported as already suspended.
     await assert.rejects(
@@ -1953,9 +1953,9 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     assert.equal(classifyGate(adminGate, "student"), "admin");
     assert.equal(classifyGate(adminGate, "admin"), "allow");
     // A student (active) and a rejected student are barred from the
-    // admin area: the gate sends them to /dashboard, never /admin.
-    assert.equal(classifyGate(await gateFor(ctx.three.userId), "admin"), "dashboard");
-    assert.equal(classifyGate(await gateFor(ctx.five.userId), "admin"), "dashboard");
+    // admin area: the gate sends them to /admin/login, never /admin.
+    assert.equal(classifyGate(await gateFor(ctx.three.userId), "admin"), "admin-login");
+    assert.equal(classifyGate(await gateFor(ctx.five.userId), "admin"), "admin-login");
     // (a) A forged / unknown activation LINK token: the SAME generic
     // 404 as an expired one — no oracle.
     await assert.rejects(

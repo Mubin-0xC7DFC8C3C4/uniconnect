@@ -1,0 +1,402 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { classifyGate, type SessionGate } from "./session-gate.ts";
+import {
+  adminAreaRedirect,
+  facultyAreaRedirect,
+  studentAreaRedirect,
+} from "./gate-redirects.ts";
+import {
+  SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+  SESSION_EXPIRED_LOGIN_HREF,
+} from "./session-expired.ts";
+import {
+  resolvePostLoginDecision,
+  type PostLoginDecision,
+} from "./login-destination.ts";
+import {
+  classifyFacultyGate,
+  type FacultyGateInput,
+  type FacultyStatus,
+} from "../faculty/route-gate.server.ts";
+
+/**
+ * Full authorization matrix (owner report 2026-12-11): every session
+ * type × every protected area -> the exact destination, composed from
+ * the pure classifiers (`classifyGate`, `classifyFacultyGate`,
+ * `resolvePostLoginDecision`) through the single redirect mapping
+ * (`gate-redirects.ts`) the route guards use — so a route that maps a
+ * decision to the wrong page fails here before it ships.
+ *
+ * Destination legend (null = the route renders):
+ * - `/login?session=expired` — student login + "session expired" notice
+ * - `/admin/login?session=expired` — admin login + notice
+ * - `/admin/login` — admin login, plain: the page detects the live
+ *   student session and explains the account has no admin access
+ * - `/register`, `/faculty/register`, `/admin` — as named
+ * - Post-login decisions are the `resolvePostLoginDecision` outcomes
+ *   the `/login` page acts on: `dashboard` -> /dashboard,
+ *   `faculty-dashboard` -> /faculty/dashboard, `register` -> /register,
+ *   `sign-out-admin` / `sign-out-denial` -> stay on /login, session
+ *   revoked, message shown.
+ */
+
+function gate(overrides: Partial<SessionGate>): SessionGate {
+  return {
+    mode: "live",
+    devMode: false,
+    signedIn: false,
+    userId: null,
+    studentStatus: null,
+    isAdmin: false,
+    ...overrides,
+  };
+}
+
+function facultyInput(overrides: Partial<FacultyGateInput>): FacultyGateInput {
+  return {
+    devMode: false,
+    signedIn: false,
+    isAdmin: false,
+    facultyStatus: null,
+    ...overrides,
+  };
+}
+
+function decidePostLogin(input: {
+  signedIn: boolean;
+  devMode: boolean;
+  studentStatus: string | null;
+  isAdmin: boolean;
+  facultyStatus: FacultyStatus | null;
+}): PostLoginDecision {
+  return resolvePostLoginDecision(input);
+}
+
+describe("gate redirect mapping (each route guard's destination)", () => {
+  it("admin area: allow renders; admin-login -> /admin/login; everything else fails closed to /admin/login?session=expired", () => {
+    assert.equal(adminAreaRedirect("allow"), null);
+    assert.equal(adminAreaRedirect("admin-login"), "/admin/login");
+    assert.equal(adminAreaRedirect("login"), SESSION_EXPIRED_ADMIN_LOGIN_HREF);
+    // Decisions the admin area never produces still fail closed
+    // instead of admitting the visitor.
+    assert.equal(adminAreaRedirect("register"), SESSION_EXPIRED_ADMIN_LOGIN_HREF);
+    assert.equal(adminAreaRedirect("admin"), SESSION_EXPIRED_ADMIN_LOGIN_HREF);
+  });
+
+  it("student area: allow renders; register -> /register; admin -> /admin; login fails closed to /login?session=expired", () => {
+    assert.equal(studentAreaRedirect("allow"), null);
+    assert.equal(studentAreaRedirect("register"), "/register");
+    assert.equal(studentAreaRedirect("admin"), "/admin");
+    assert.equal(studentAreaRedirect("login"), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(studentAreaRedirect("admin-login"), SESSION_EXPIRED_LOGIN_HREF);
+  });
+
+  it("faculty area: allow renders; admin -> /admin; register -> /faculty/register; login fails closed to /login?session=expired", () => {
+    assert.equal(facultyAreaRedirect("allow"), null);
+    assert.equal(facultyAreaRedirect("admin"), "/admin");
+    assert.equal(facultyAreaRedirect("register"), "/faculty/register");
+    assert.equal(facultyAreaRedirect("login"), SESSION_EXPIRED_LOGIN_HREF);
+  });
+});
+
+describe("authorization matrix: session type x student/admin area", () => {
+  type Row = {
+    label: string;
+    gate: Partial<SessionGate>;
+    studentArea: string | null;
+    adminArea: string | null;
+    postLogin: PostLoginDecision;
+  };
+  const rows: Row[] = [
+    {
+      label: "signed out",
+      gate: {},
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      // The /login mount effect never calls the decision unsigned-in;
+      // onSubmit keeps this historical default.
+      postLogin: "dashboard",
+    },
+    {
+      label: "active student",
+      gate: { signedIn: true, userId: "u1", studentStatus: "active" },
+      studentArea: null,
+      adminArea: "/admin/login",
+      postLogin: "dashboard",
+    },
+    {
+      label: "pending_review student",
+      gate: { signedIn: true, userId: "u1", studentStatus: "pending_review" },
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: "/admin/login",
+      postLogin: "sign-out-denial",
+    },
+    {
+      label: "rejected student",
+      gate: { signedIn: true, userId: "u1", studentStatus: "rejected" },
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: "/admin/login",
+      postLogin: "sign-out-denial",
+    },
+    {
+      label: "suspended student",
+      gate: { signedIn: true, userId: "u1", studentStatus: "suspended" },
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: "/admin/login",
+      postLogin: "sign-out-denial",
+    },
+    {
+      label: "approved-but-not-activated student (profile still pending_review, request approved)",
+      gate: {
+        signedIn: true,
+        userId: "u1",
+        studentStatus: "pending_review",
+        requestStatus: "approved",
+      },
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: "/admin/login",
+      postLogin: "sign-out-denial",
+    },
+    {
+      label: "signed-in user with no student profile",
+      gate: { signedIn: true, userId: "u1", studentStatus: null },
+      studentArea: "/register",
+      adminArea: "/admin/login",
+      postLogin: "register",
+    },
+    {
+      label: "admin (no student profile)",
+      gate: { signedIn: true, userId: "u1", isAdmin: true, studentStatus: null },
+      studentArea: "/admin",
+      adminArea: null,
+      postLogin: "sign-out-admin",
+    },
+    {
+      label: "admin who is also an active student",
+      gate: {
+        signedIn: true,
+        userId: "u1",
+        isAdmin: true,
+        studentStatus: "active",
+      },
+      studentArea: null,
+      adminArea: null,
+      postLogin: "dashboard",
+    },
+    {
+      label: "admin who is also a pending student",
+      gate: {
+        signedIn: true,
+        userId: "u1",
+        isAdmin: true,
+        studentStatus: "pending_review",
+      },
+      studentArea: "/admin",
+      adminArea: null,
+      postLogin: "sign-out-admin",
+    },
+    {
+      label: "dev mode (no VITE_DEV_ADMIN opt-in)",
+      gate: { mode: "dev", devMode: true, signedIn: true, userId: "dev-user", studentStatus: "active" },
+      studentArea: null,
+      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      postLogin: "dashboard",
+    },
+    {
+      label: "dev mode with the VITE_DEV_ADMIN opt-in",
+      gate: {
+        mode: "dev",
+        devMode: true,
+        devAdminAllowed: true,
+        signedIn: true,
+        userId: "dev-user",
+        studentStatus: "active",
+      },
+      studentArea: null,
+      adminArea: null,
+      postLogin: "dashboard",
+    },
+    {
+      label: "auth misconfigured (DB set, auth off) — fail closed",
+      gate: { authMisconfigured: true, signedIn: true, userId: "dev-user" },
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      // The live gate resolves a misconfigured visitor as signed out,
+      // so the decision is never reached signed-in; the default holds.
+      postLogin: "dashboard",
+    },
+  ];
+
+  for (const row of rows) {
+    it(row.label, () => {
+      const g = gate(row.gate);
+      assert.equal(
+        studentAreaRedirect(classifyGate(g, "student")),
+        row.studentArea,
+        `${row.label}: student area`,
+      );
+      assert.equal(
+        adminAreaRedirect(classifyGate(g, "admin")),
+        row.adminArea,
+        `${row.label}: admin area`,
+      );
+      // A misconfigured visitor is resolved as signed OUT by the live
+      // gate (`session.server.ts`), so the post-login decision is
+      // never reached signed-in for them.
+      const postLoginSignedIn = g.authMisconfigured ? false : g.signedIn;
+      assert.equal(
+        decidePostLogin({
+          signedIn: postLoginSignedIn,
+          devMode: g.devMode,
+          studentStatus: g.studentStatus,
+          isAdmin: g.isAdmin,
+          facultyStatus: null,
+        }),
+        row.postLogin,
+        `${row.label}: post-login`,
+      );
+    });
+  }
+
+  it("a signed-in non-admin NEVER lands on the student /login page from any /admin/* route", () => {
+    // The owner report (2026-12-11): a student hitting /admin was
+    // auto-sent to the student login page. The admin-area destination
+    // for every non-admin standing is /admin/login — never /login, and
+    // never /dashboard (which re-gated them to /login).
+    for (const studentStatus of [
+      "active",
+      "pending_review",
+      "rejected",
+      "suspended",
+      null,
+    ] as const) {
+      const href = adminAreaRedirect(
+        classifyGate(
+          gate({ signedIn: true, userId: "u1", studentStatus }),
+          "admin",
+        ),
+      );
+      assert.equal(href, "/admin/login", `studentStatus=${studentStatus}`);
+    }
+  });
+});
+
+describe("authorization matrix: session type x faculty area", () => {
+  type Row = {
+    label: string;
+    input: Partial<FacultyGateInput>;
+    facultyArea: string | null;
+    postLogin: PostLoginDecision;
+  };
+  const rows: Row[] = [
+    {
+      label: "signed out",
+      input: {},
+      facultyArea: SESSION_EXPIRED_LOGIN_HREF,
+      postLogin: "dashboard",
+    },
+    ...(["PENDING", "APPROVED", "REJECTED", "SUSPENDED"] as const).map(
+      (facultyStatus): Row => ({
+        label: `faculty ${facultyStatus}`,
+        input: { signedIn: true, facultyStatus },
+        facultyArea: null,
+        postLogin: "faculty-dashboard",
+      }),
+    ),
+    {
+      label: "admin with no faculty profile",
+      input: { signedIn: true, isAdmin: true },
+      facultyArea: "/admin",
+      postLogin: "sign-out-admin",
+    },
+    {
+      label: "signed-in user with no faculty profile",
+      input: { signedIn: true },
+      facultyArea: "/faculty/register",
+      postLogin: "register",
+    },
+    {
+      label: "faculty APPROVED who is also an admin",
+      input: { signedIn: true, isAdmin: true, facultyStatus: "APPROVED" },
+      facultyArea: null,
+      postLogin: "faculty-dashboard",
+    },
+    {
+      label: "dev mode",
+      input: { devMode: true },
+      facultyArea: null,
+      postLogin: "dashboard",
+    },
+    {
+      label: "auth misconfigured — fail closed",
+      input: { authMisconfigured: true, signedIn: true },
+      facultyArea: SESSION_EXPIRED_LOGIN_HREF,
+      // The live gate resolves a misconfigured visitor as signed out,
+      // so the post-login decision is never reached signed-in.
+      postLogin: "dashboard",
+    },
+  ];
+
+  for (const row of rows) {
+    it(row.label, () => {
+      const input = facultyInput(row.input);
+      assert.equal(
+        facultyAreaRedirect(classifyFacultyGate(input)),
+        row.facultyArea,
+        `${row.label}: faculty area`,
+      );
+      // A misconfigured visitor is resolved as signed OUT by the live
+      // gate, so the post-login decision is never reached signed-in
+      // for them.
+      const postLoginSignedIn = input.authMisconfigured ? false : input.signedIn;
+      assert.equal(
+        decidePostLogin({
+          signedIn: postLoginSignedIn,
+          devMode: input.devMode,
+          studentStatus: null,
+          isAdmin: input.isAdmin,
+          facultyStatus: input.facultyStatus,
+        }),
+        row.postLogin,
+        `${row.label}: post-login`,
+      );
+    });
+  }
+
+  it("faculty APPROVED who is also an active student: admitted to both student and faculty areas, never to /admin from /login", () => {
+    const input = facultyInput({
+      signedIn: true,
+      facultyStatus: "APPROVED",
+    });
+    assert.equal(facultyAreaRedirect(classifyFacultyGate(input)), null);
+    assert.equal(
+      studentAreaRedirect(
+        classifyGate(
+          gate({ signedIn: true, userId: "u1", studentStatus: "active" }),
+          "student",
+        ),
+      ),
+      null,
+    );
+    assert.equal(
+      adminAreaRedirect(
+        classifyGate(
+          gate({ signedIn: true, userId: "u1", studentStatus: "active" }),
+          "admin",
+        ),
+      ),
+      "/admin/login",
+    );
+    assert.equal(
+      decidePostLogin({
+        signedIn: true,
+        devMode: false,
+        studentStatus: "active",
+        isAdmin: false,
+        facultyStatus: "APPROVED",
+      }),
+      "faculty-dashboard",
+    );
+  });
+});

@@ -43,18 +43,29 @@ describe("admin route guard — /admin redirects to the dedicated admin login", 
     );
   });
 
-  it("signed-in non-admins go to /dashboard (which re-gates them)", () => {
+  it("signed-in non-admins go to /admin/login (never /dashboard or the student /login)", () => {
     const route = read("src/routes/admin/index.tsx");
-    assert.ok(route.includes('throw redirect({ to: "/dashboard" })'));
-    assert.ok(route.includes('classifyGate(gate, "admin")'));
+    // The guard maps the gate decision through the shared redirect
+    // helper — a signed-in non-admin lands on the admin sign-in page,
+    // where the page detects the live session and explains the account
+    // has no admin access (owner report 2026-12-11).
+    assert.ok(route.includes('adminAreaRedirect(classifyGate(gate, "admin"))'));
+    assert.ok(
+      !route.includes('throw redirect({ to: "/dashboard" })'),
+      "the /admin guard must NOT bounce a signed-in user to /dashboard (which re-gated them to /login)",
+    );
+    assert.ok(
+      !route.includes('throw redirect({ to: "/login" })'),
+      "the /admin guard must NOT redirect to the student /login page",
+    );
   });
 
-  it("the gate's admin decision is 'login' for signed-out and 'dashboard' for non-admin", () => {
+  it("the gate's admin decision is 'login' for signed-out and 'admin-login' for non-admin", () => {
     const gate = read("src/lib/auth/session-gate.ts");
     const body = functionBody(gate, "classifyGate");
     assert.match(body, /area === "admin"/);
     assert.ok(body.includes('"login"'), "admin area must yield a login decision");
-    assert.ok(body.includes('"dashboard"'), "admin area must yield a dashboard decision for non-admins");
+    assert.ok(body.includes('"admin-login"'), "admin area must yield an admin-login decision for non-admins");
     // Dev mode alone NEVER opens admin — it needs the explicit opt-in.
     assert.ok(body.includes("devAdminAllowed"), "dev-mode admin access must require the VITE_DEV_ADMIN opt-in");
   });

@@ -424,6 +424,7 @@ export async function resolveRoutineRecipients(
        and (e.batch_id, e.section_id) in (
          select batch_id, section_id from routine_entries
          where routine_upload_id = $1 and batch_id is not null and section_id is not null
+           and match_status <> 'removed'
        )`,
     [uploadId],
   );
@@ -437,6 +438,7 @@ export async function resolveRoutineRecipients(
        and e.course_offering_id in (
          select course_offering_id from routine_entries
          where routine_upload_id = $1 and course_offering_id is not null
+           and match_status <> 'removed'
        )`,
     [uploadId],
   );
@@ -447,6 +449,7 @@ export async function resolveRoutineRecipients(
      join faculty_profiles fp on fp.id = re.faculty_profile_id and fp.approval_status = 'APPROVED'
      join "user" u on u.id = fp.user_id
      where re.routine_upload_id = $1 and re.faculty_profile_id is not null
+       and re.match_status <> 'removed'
      union
      select distinct fp.user_id as user_id, u.email, u."name" as name
      from routine_entries re
@@ -455,6 +458,7 @@ export async function resolveRoutineRecipients(
      join "user" u on u.id = fp.user_id
      where re.routine_upload_id = $1 and re.course_offering_id is not null
        and co.faculty_profile_id is not null
+       and re.match_status <> 'removed'
      union
      -- Phase 2C (A12): faculty linked to an affected offering through
      -- the 0022 fac_section_courses link — notified even when neither
@@ -469,7 +473,8 @@ export async function resolveRoutineRecipients(
      join fac_faculty_profiles ffp on ffp.id = sc.faculty_profile_id and ffp.approval_status = 'APPROVED'
      join "user" u on u.id = ffp.user_id
      where re.routine_upload_id = $1 and re.course_offering_id is not null
-       and sc.active = true`,
+       and sc.active = true
+       and re.match_status <> 'removed'`,
     [uploadId],
   );
   const merged = new Map<string, NotificationRecipient>();

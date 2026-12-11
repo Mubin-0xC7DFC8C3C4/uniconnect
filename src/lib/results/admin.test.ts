@@ -25,6 +25,7 @@ import {
   getResultUploadImpl,
   publishResultsImpl,
   runResultExtraction,
+  voidResultRecordImpl,
   type ResultStorage,
 } from "./admin.server.ts";
 import { getMyResultsImpl } from "./student.server.ts";
@@ -351,6 +352,126 @@ describe("student results access", () => {
     const other = await getMyResultsImpl("stu-b", { db });
     assert.equal(other.semesters.length, 0);
     assert.equal(other.overallCgpa, null);
+    await t.pg.close();
+  });
+});
+
+describe("publish completeness (Part 3)", () => {
+  beforeEach(seed);
+
+  /** Two matched records plus one unknown-student record (mirrors the earlier suite's helper). */
+  async function syntheticUpload(): Promise<string> {
+    const { uploadId } = await createResultUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
+    await t.pg.exec(`
+      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
+        values ('rr-1','${uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
+               ('rr-2','${uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'F','0','regular','sem1','as1',1,95,'matched'),
+               ('rr-3','${uploadId}',null,'232-115-999','c-134','CSE-134','Data Structure Lab',1.5,'B','3','regular','sem1','as1',1,40,'unknown_student');
+    `);
+    return uploadId;
+  }
+
+  async function mkMatchedUpload(): Promise<string> {
+    const { uploadId } = await createResultUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
+    await t.pg.exec(`
+      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
+        values ('rp-1','${uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
+               ('rp-2','${uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'F','0','regular','sem1','as1',1,95,'matched');
+    `);
+    return uploadId;
+  }
+
+  it("a voided record is counted, never published, and stops keeping its student 'with issues'", async () => {
+    const uploadId = await syntheticUpload();
+    await voidResultRecordImpl(ADMIN, { recordId: "rr-3", reason: "row belongs to another sheet" }, { db });
+    const preview = await getResultUploadImpl(ADMIN, uploadId, { db });
+    // Before the fix no count anywhere named the voided record: the
+    // buckets summed to the live total while the header total
+    // included it.
+    assert.equal(preview.validation.voided, 1);
+    assert.equal(preview.validation.total, 2);
+    assert.equal(preview.publication.voided, 1);
+    assert.equal(preview.publication.totalRecords, 3);
+    assert.equal(preview.publication.distinctStudents, 1);
+    assert.equal(preview.publication.studentsWithIssues, 0);
+    assert.equal(preview.accounting.total, 3);
+    assert.equal(preview.accounting.voided, 1);
+    assert.equal(preview.accounting.ready, 2);
+    assert.equal(preview.accounting.publishable, true);
+    const published = await publishResultsImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.published, 2);
+    assert.equal(published.accounting.published, 2);
+    assert.equal(published.accounting.voided, 1);
+    assert.equal(published.accounting.total, 3);
+    const rows = await t.sql.query<{ is_published: boolean }>(
+      `select is_published from result_records where id = 'rr-3'`,
+    );
+    assert.equal(rows[0].is_published, false);
+    const mine = await getMyResultsImpl("stu-a", { db });
+    assert.equal(mine.semesters.length, 1);
+    assert.equal(mine.semesters[0].records.length, 2);
+    await t.pg.close();
+  });
+
+  it("a blocked publish is audited with the full accounting — and nothing is published", async () => {
+    const uploadId = await syntheticUpload();
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db, tx }), (err: unknown) => {
+      assert.match(String((err as Error).message), /PUBLISH_BLOCKED/);
+      assert.match(String((err as Error).message), /3 records in total/);
+      assert.match(String((err as Error).message), /1 unknown student/);
+      assert.match(String((err as Error).message), /re-match the skipped records/);
+      return true;
+    });
+    const audit = await t.sql.query<{ metadata: { accounting: { total: number; pendingUnknownStudent: number } } }>(
+      `select metadata from audit_logs where action = 'results.publish_blocked' and target_id = $1`,
+      [uploadId],
+    );
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].metadata.accounting.total, 3);
+    assert.equal(audit[0].metadata.accounting.pendingUnknownStudent, 1);
+    const pubs = await t.sql.query(`select count(*)::int as n from result_publications where result_upload_id = $1`, [uploadId]);
+    assert.equal(Number(pubs[0]?.n), 0);
+    await t.pg.close();
+  });
+
+  it("publishing while reading is in progress or has failed is refused — a partial sheet never publishes", async () => {
+    const uploadId = await mkMatchedUpload();
+    await t.pg.exec(`update result_uploads set status = 'processing' where id = '${uploadId}'`);
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db, tx }), /still in progress/);
+    await t.pg.exec(`update result_uploads set status = 'failed' where id = '${uploadId}'`);
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db, tx }), /Reading this file failed/);
+    const pubs = await t.sql.query(`select count(*)::int as n from result_publications where result_upload_id = $1`, [uploadId]);
+    assert.equal(Number(pubs[0]?.n), 0);
+    await t.pg.exec(`update result_uploads set status = 'extracted' where id = '${uploadId}'`);
+    const published = await publishResultsImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.published, 2);
+    await t.pg.close();
+  });
+
+  it("a duplicate stays pending in the accounting until the Admin confirms or replaces it", async () => {
+    const uploadId = await syntheticUpload();
+    // Correct rr-3 onto rr-1's identity: it becomes a parked duplicate.
+    const corrected = await correctResultRecordImpl(
+      ADMIN,
+      { recordId: "rr-3", studentIdRaw: "232-115-001", reason: "roll number misread" },
+      { db, resultDb: createSqlResultDb(async () => t.sql) },
+    );
+    assert.equal(corrected.matchStatus, "duplicate");
+    const preview = await getResultUploadImpl(ADMIN, uploadId, { db });
+    assert.equal(preview.accounting.pendingDuplicate, 1);
+    assert.equal(preview.accounting.publishable, false);
+    assert.equal(preview.publication.duplicateIdentities, 1);
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db, tx }), /duplicate/);
     await t.pg.close();
   });
 });

@@ -29,14 +29,20 @@ async function seed(pg: PGlite): Promise<void> {
       ('stu-1','Student One','one@e2e-test.example', true),
       ('stu-2','Student Two','two@e2e-test.example', true),
       ('stu-3','Student Three','three@e2e-test.example', true),
-      ('stu-4','Student Four','four@e2e-test.example', true);
+      ('stu-4','Student Four','four@e2e-test.example', true),
+      ('stu-5','Student Five','five@e2e-test.example', true),
+      ('stu-6','Student Six','six@e2e-test.example', true),
+      ('stu-7','Student Seven','seven@e2e-test.example', true);
      insert into admin_roles (user_id, role, university, granted_by)
        values ('admin-1','platform_admin', null, null);
      insert into student_profiles(user_id, full_name, phone, personal_email, student_id, status)
        values ('stu-1','Student One','01000000001','one@e2e-test.example','232-115-001','active'),
               ('stu-2','Student Two','01000000002','two@e2e-test.example','232-115-002','active'),
               ('stu-3','Student Three','01000000003','three@e2e-test.example','232-115-003','rejected'),
-              ('stu-4','Student Four','01000000004','four@e2e-test.example','232-115-004','suspended');
+              ('stu-4','Student Four','01000000004','four@e2e-test.example','232-115-004','suspended'),
+              ('stu-5','Student Five','01000000005','five@e2e-test.example','232-115-005','active'),
+              ('stu-6','Student Six','01000000006','six@e2e-test.example','232-115-006','active'),
+              ('stu-7','Student Seven','01000000007','seven@e2e-test.example','232-115-007','active');
      insert into departments(id, name, code) values ('d1','CSE','CSE');
      insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
      insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th'), ('b61','p1',61,'61st');
@@ -53,11 +59,17 @@ async function seed(pg: PGlite): Promise<void> {
      -- stu-2: approved with a selection for 61/A (no offerings yet).
      -- stu-3: rejected with a selection for 60/A.
      -- stu-4: suspended, no selection at all.
+     -- stu-5: approved with a PENDING free-text selection CSE/60/A (Part 2).
+     -- stu-6: approved with a PENDING free-text selection CSE/99/A (no such batch).
+     -- stu-7: approved with a PENDING free-text selection Physics/60/A (no such department).
      insert into verification_requests(id, user_id, status, submitted_at, academic_selection) values
        ('req-1','stu-1','approved', now() - interval '2 days', '{"departmentId":"d1","batchId":"b60","sectionId":"s60a","departmentName":"CSE","batchNo":60,"batchName":"60th","sectionName":"A"}'::jsonb),
        ('req-2','stu-2','approved', now() - interval '2 days', '{"departmentId":"d1","batchId":"b61","sectionId":"s61a","departmentName":"CSE","batchNo":61,"batchName":"61st","sectionName":"A"}'::jsonb),
        ('req-3','stu-3','rejected', now() - interval '2 days', '{"departmentId":"d1","batchId":"b60","sectionId":"s60a","departmentName":"CSE","batchNo":60,"batchName":"60th","sectionName":"A"}'::jsonb),
-       ('req-4','stu-4','approved', now() - interval '2 days', '{}'::jsonb)`,
+       ('req-4','stu-4','approved', now() - interval '2 days', '{}'::jsonb),
+       ('req-5','stu-5','approved', now() - interval '2 days', '{"departmentName":"CSE","batchNo":60,"sectionName":"A","pending":true}'::jsonb),
+       ('req-6','stu-6','approved', now() - interval '2 days', '{"departmentName":"CSE","batchNo":99,"sectionName":"A","pending":true}'::jsonb),
+       ('req-7','stu-7','approved', now() - interval '2 days', '{"departmentName":"Physics","batchNo":60,"sectionName":"A","pending":true}'::jsonb)`,
   );
 }
 
@@ -138,6 +150,76 @@ describe("resolvePendingEnrollment", () => {
       () => resolvePendingEnrollment(db, { studentUserId: "stu-nope" }),
       /student not found/i,
     );
+  });
+
+  // ── Part 2: pending free-text selections ──────────────────────────
+
+  it("resolves a pending free-text selection (CSE/60/A) and persists the resolved shape", async () => {
+    const result = await resolvePendingEnrollment(db, { studentUserId: "stu-5" });
+    assert.equal(result.batchId, "b60");
+    assert.equal(result.sectionId, "s60a");
+    assert.deepEqual(result.createdOfferingIds.sort(), ["o-ai", "o-dsp"]);
+    assert.equal(result.enrollmentPending, false);
+    // The application record now carries the resolved shape — a
+    // second resolution is a plain id-selection read.
+    const row = await pg.query<{ academic_selection: Record<string, unknown> }>(
+      `select academic_selection from verification_requests where id = 'req-5'`,
+    );
+    assert.equal(row.rows[0].academic_selection.departmentId, "d1");
+    assert.equal(row.rows[0].academic_selection.batchId, "b60");
+    assert.equal(row.rows[0].academic_selection.sectionId, "s60a");
+    assert.equal(row.rows[0].academic_selection.pending, undefined);
+    const again = await resolvePendingEnrollment(db, { studentUserId: "stu-5" });
+    assert.deepEqual(again.createdOfferingIds, []);
+    assert.deepEqual(again.alreadyEnrolledOfferingIds.sort(), ["o-ai", "o-dsp"]);
+  });
+
+  it("409 UNRESOLVED_SELECTION naming the batch, when no such batch is set up", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollment(db, { studentUserId: "stu-6" }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).code, "UNRESOLVED_SELECTION");
+        assert.equal((err as EnrollmentError).status, 409);
+        assert.match((err as Error).message, /No batch 99 is set up for CSE/);
+        return true;
+      },
+    );
+    const rows = await pg.query<{ n: number }>(
+      `select count(*)::int as n from enrollments where student_user_id = 'stu-6'`,
+    );
+    assert.equal(rows.rows[0].n, 0);
+    // The pending shape is untouched — the admin configures batch 99
+    // (or corrects the application) and tries again.
+    const row = await pg.query<{ academic_selection: Record<string, unknown> }>(
+      `select academic_selection from verification_requests where id = 'req-6'`,
+    );
+    assert.equal(row.rows[0].academic_selection.pending, true);
+  });
+
+  it("409 UNRESOLVED_SELECTION naming the department, when no such department is set up", async () => {
+    await assert.rejects(
+      () => resolvePendingEnrollment(db, { studentUserId: "stu-7" }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).code, "UNRESOLVED_SELECTION");
+        assert.match((err as Error).message, /No department "Physics"/);
+        return true;
+      },
+    );
+  });
+
+  it("resolves the same student once the missing batch is created (pending -> enrolled)", async () => {
+    await assert.rejects(() => resolvePendingEnrollment(db, { studentUserId: "stu-6" }), /No batch 99/);
+    await pg.exec(
+      `insert into batches(id,program_id,batch_no,name) values('b99','p1',99,'99th');
+       insert into sections(id,batch_id,name) values('s99a','b99','A');
+       insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id)
+         values ('o-99ai','c-ai','as1','b99','s99a')`,
+    );
+    const after = await resolvePendingEnrollment(db, { studentUserId: "stu-6" });
+    assert.deepEqual(after.createdOfferingIds, ["o-99ai"]);
+    assert.equal(after.enrollmentPending, false);
   });
 });
 

@@ -405,14 +405,19 @@ export function AdminReviewDetail({
     // profile's display column; the selection below is what the
     // approval enrols from. "—" when the application predates
     // collection (no selection was collected, none invented).
-    ["Section", application.academicSelection?.sectionName ?? null],
+    // Part 2: a PENDING free-text selection shows its section name
+    // here too, so the Registrar sees what the student submitted
+    // before the university set its records up.
+    ["Section", application.academicSelection?.sectionName ?? application.pendingAcademicSelection?.sectionName ?? null],
     [
       "Enrolment",
-      application.academicSelection
+      application.academicSelection || application.pendingAcademicSelection
         ? application.enrollmentCount > 0
           ? `Enrolled in ${application.enrollmentCount} course${application.enrollmentCount === 1 ? "" : "s"}`
           : application.enrollmentPending
-            ? "Enrolment pending — no offering yet for this batch and section in the active session"
+            ? application.pendingAcademicSelection
+              ? "Enrolment pending — the submitted batch and section are not set up yet, or no offering exists for them in the active session"
+              : "Enrolment pending — no offering yet for this batch and section in the active session"
             : "Not enrolled yet"
         : "Batch and section not submitted",
     ],
@@ -476,7 +481,11 @@ export function AdminReviewDetail({
               APPROVED application whose approval created no enrolment
               (no offering existed yet). The approval itself enrols
               when offerings exist; this button resolves the pending
-              state once the offering is created. */}
+              state once the offering is created. Part 2: it also
+              resolves a PENDING free-text selection — the batch and
+              section the student submitted at sign-up before the
+              university set its records up — matching them to the
+              configured rows first. */}
           {application.status === "approved" && application.enrollmentPending ? (
             <section>
               <h3 className="type-xs font-semibold uppercase tracking-wider text-muted mb-2">
@@ -484,11 +493,26 @@ export function AdminReviewDetail({
               </h3>
               <div className="rounded-lg border border-amber-500/30 bg-amber-50 px-3 py-3 space-y-2 dark:bg-amber-950/40">
                 <p className="type-sm text-fg">
-                  No offering exists yet for batch{" "}
-                  {application.academicSelection?.batchLabel ?? "—"} in the
-                  active session, so no enrolment was created at approval.
-                  Resolve it once the offering is created — the student is
-                  enrolled in every offering of that batch and section.
+                  {application.pendingAcademicSelection ? (
+                    <>
+                      The student submitted batch{" "}
+                      {application.pendingAcademicSelection.batchNo}{" "}
+                      {application.pendingAcademicSelection.sectionName} at
+                      sign-up, before the university set up departments,
+                      batches and sections. Resolve it once those records
+                      exist — the submitted values are matched to the
+                      university&apos;s records and the student is enrolled
+                      in every offering of that batch and section.
+                    </>
+                  ) : (
+                    <>
+                      No offering exists yet for batch{" "}
+                      {application.academicSelection?.batchLabel ?? "—"} in the
+                      active session, so no enrolment was created at approval.
+                      Resolve it once the offering is created — the student is
+                      enrolled in every offering of that batch and section.
+                    </>
+                  )}
                 </p>
                 <Button
                   variant="secondary"

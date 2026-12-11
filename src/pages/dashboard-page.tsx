@@ -502,7 +502,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       <header className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
         <div className="measure">
           <p className="type-label">
-            {profile.sessionName ?? "METROPOLITAN UNIVERSITY"} · METROPOLITAN UNIVERSITY
+            {profile.sessionName ? `${profile.sessionName} · ` : ""}METROPOLITAN UNIVERSITY
           </p>
           <h1 className="mt-2 type-3xl font-semibold tracking-tight text-fg">
             Academic Overview
@@ -1340,7 +1340,11 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
           >
             <div className="flex items-start justify-between gap-4 border-b border-line pb-5">
               <div>
-                <p className="type-label text-muted">Metropolitan University · Department of CSE</p>
+                <p className="type-label text-muted">
+                  {profile.department
+                    ? `Metropolitan University · Department of ${profile.department}`
+                    : "Metropolitan University"}
+                </p>
                 <Dialog.Title className="mt-1.5 type-xl font-medium text-fg">
                   Class Schedule
                 </Dialog.Title>

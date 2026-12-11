@@ -91,18 +91,36 @@ describe("classifyGate", () => {
     }
   });
 
-  it("admin route: admin -> allow; signed-in non-admin -> /dashboard", () => {
+  it("admin route: admin -> allow; signed-in non-admin -> /admin/login, never /dashboard or /login", () => {
     assert.equal(
       classifyGate(gate({ signedIn: true, userId: "u1", isAdmin: true }), "admin"),
       "allow",
     );
+    // A signed-in non-admin is sent to the admin sign-in page, where
+    // the page detects the live session and explains the account has
+    // no admin access — never bounced to the student /login page, and
+    // never via /dashboard (owner report 2026-12-11). This holds for
+    // every student standing, including an active student.
+    for (const studentStatus of [
+      "active",
+      "pending_review",
+      "rejected",
+      "suspended",
+      null,
+    ] as const) {
+      assert.equal(
+        classifyGate(gate({ signedIn: true, userId: "u1", studentStatus }), "admin"),
+        "admin-login",
+        `studentStatus=${studentStatus}`,
+      );
+    }
+    // An admin is admitted whatever their student standing is.
     assert.equal(
-      classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: "active" }), "admin"),
-      "dashboard",
-    );
-    assert.equal(
-      classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: "pending_review" }), "admin"),
-      "dashboard",
+      classifyGate(
+        gate({ signedIn: true, userId: "u1", isAdmin: true, studentStatus: "pending_review" }),
+        "admin",
+      ),
+      "allow",
     );
   });
 });

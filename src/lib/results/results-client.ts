@@ -26,6 +26,7 @@ import {
 } from "@/lib/results/results.functions";
 import { fileToBase64 } from "@/lib/routine/routine-client";
 import type { ResultPairRow } from "@/lib/results/pairing-rows.server";
+import type { ResultPublishAccounting } from "@/lib/publish-accounting";
 
 export type { MyResults, ReplacementRequestRow, ResultPreview, ResultUploadRow, ResultPairRow, SkippedResultRecordRow };
 export { fileToBase64 };
@@ -116,7 +117,7 @@ export function rejectReplacement(requestId: string, reason: string): Promise<{ 
   return rejectReplacementFn({ data: { requestId, reason } });
 }
 
-export function publishResults(uploadId: string): Promise<{ published: number }> {
+export function publishResults(uploadId: string): Promise<{ published: number; accounting: ResultPublishAccounting }> {
   return publishResultsFn({ data: { uploadId } });
 }
 

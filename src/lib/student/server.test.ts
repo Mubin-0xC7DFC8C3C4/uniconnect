@@ -142,6 +142,16 @@ describe("student dashboard", () => {
     assert.deepEqual(dash.routine.entries, []);
     assert.equal(dash.courses.enrolled, false);
     assert.equal(dash.notifications.unreadCount, 0);
+    // Part 4: every per-student section is empty — no published
+    // routine, no published results, no attendance. The university-wide
+    // published notice + event still appear (real published data, not
+    // per-student), while the draft notice never does.
+    assert.deepEqual(dash.results.semesters, []);
+    assert.deepEqual(dash.attendance.courses, []);
+    assert.equal(dash.notices.length, 1);
+    assert.equal(dash.notices[0].title, "Midterm routine published");
+    assert.equal(dash.events.length, 1);
+    assert.equal(dash.events[0].title, "Programming contest");
   });
 
   it("a suspended student is refused", async () => {

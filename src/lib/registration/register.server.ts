@@ -51,12 +51,17 @@
  *   one-open-request partial unique index already admits a new
  *   pending_review request once the previous one is 'rejected'.
  *
- * NOTE — department/batch: the briefed Step 1/2 field list (fullName,
+ * NOTE — department/batch/section: the briefed Step 1/2 field list (fullName,
  * studentId / phone, personalEmail, password) does not include department or
  * batch. They are accepted as OPTIONAL inputs and stored when the frontend
  * sends them; when absent, verification treats them as unconfirmed (never as
- * a conflict). If the owner wants them collected at registration, the
- * frontend step must be extended — see the report.
+ * a conflict). Part 2 (owner directive 2026-12-11): the frontend now
+ * collects Department + Batch + Section at sign-up — as id-selections when
+ * the university has configured academic rows, as validated free text
+ * (a PENDING selection on the application record) when it has not.
+ * The pending values enrol nobody until they resolve against the
+ * configured rows (`readOrResolveAcademicSelection`); enrollment stays
+ * authoritative and the Registrar confirms/corrects at review.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
@@ -117,6 +122,16 @@ export const step1Schema = z.object({
   department: z.string().trim().max(120).optional(),
   batch: z.string().trim().max(32).optional(),
   /**
+   * Part 2: the applicant's section as free text, collected only when
+   * the university has NOT configured academic rows (no dropdowns to
+   * pick from). Stored, with `department` + `batch`, as a PENDING
+   * academic selection on the application record — see
+   * `parsePendingAcademicSelectionInput` in
+   * `./academic-options.server.ts`. Max 32 chars; the shape
+   * (A, B+I B, D+E+F+G F, A/B) is enforced there, not here.
+   */
+  section: z.string().trim().max(32).optional(),
+  /**
    * Phase 2a (A5): the applicant's Department + Batch + Section,
    * picked from the admin-configured academic rows (dependent
    * dropdowns). All three together or none — a partial selection is
@@ -176,6 +191,7 @@ export function normalizeRegistrationInput(input: RegistrationInput): Registrati
     phone: input.phone.trim(),
     department: input.department?.trim() || undefined,
     batch: input.batch?.trim() || undefined,
+    section: input.section?.trim() || undefined,
     departmentId: input.departmentId?.trim() || undefined,
     batchId: input.batchId?.trim() || undefined,
     sectionId: input.sectionId?.trim() || undefined,
@@ -443,9 +459,24 @@ export async function registerStudent(
     const resolvedSelection = selection
       ? await academic.validateAcademicSelection(db, selection)
       : null;
+    // Part 2 (owner directive 2026-12-11): when the university has
+    // NOT configured academic rows there are no ids to pick — the
+    // applicant's validated free-text trio (department + batch +
+    // section) is stored as a PENDING selection on the application
+    // record instead. It enrols nobody until the Registrar has
+    // configured the rows and it resolves (see
+    // `readOrResolveAcademicSelection`); a partial or malformed trio
+    // is a 400, exactly like a partial id-selection. When neither ids
+    // nor free text were submitted, registration proceeds without a
+    // selection, as before (the admin completes it at review).
+    const pendingSelection = resolvedSelection
+      ? null
+      : academic.parsePendingAcademicSelectionInput(input);
     const academicSelectionJson = resolvedSelection
       ? JSON.stringify(academic.academicSelectionJson(resolvedSelection))
-      : JSON.stringify({});
+      : pendingSelection
+        ? JSON.stringify(academic.pendingAcademicSelectionJson(pendingSelection))
+        : JSON.stringify({});
     // Display text for the profile's existing free-text columns
     // (display-only, retained per A5): the resolved department name
     // and batch number when a selection was validated, else whatever

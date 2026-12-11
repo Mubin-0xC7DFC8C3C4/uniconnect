@@ -1,11 +1,16 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  ACADEMIC_BATCH_RE,
+  ACADEMIC_SECTION_RE,
   assertPasswordLength,
+  FACULTY_SHORT_FORM_RE,
   MAX_PASSWORD_LENGTH,
   normalizeRequestResetInput,
+  normalizeSubmitFacultyReregistrationInput,
   normalizeVerifyResetInput,
   parseRegistrationFormData,
+  UNIVERSITY_DEPARTMENTS,
 } from "./registration-inputs.ts";
 
 function validForm(): FormData {
@@ -56,6 +61,14 @@ describe("parseRegistrationFormData", () => {
     assert.equal(parsed.fields.batch, undefined);
   });
 
+  it("optional section passes through only when present (Part 2)", () => {
+    const form = validForm();
+    form.append("section", "A");
+    assert.equal(parseRegistrationFormData(form).fields.section, "A");
+    const bare = validForm();
+    assert.equal(parseRegistrationFormData(bare).fields.section, undefined);
+  });
+
   it("drops a manipulated role field — registration can never assign ADMIN", () => {
     // Escalation attempt (Req 3, scenario 8): a crafted multipart submit
     // that adds role=admin (and variants) must not reach the server
@@ -100,6 +113,63 @@ describe("password-reset input normalizers", () => {
     assert.throws(
       () => normalizeVerifyResetInput({ email: "a@b.co", code: "123456", newPassword: "short" }),
       /at least 8/,
+    );
+  });
+});
+
+describe("Part 2 — sign-up matching constants", () => {
+  it("UNIVERSITY_DEPARTMENTS is the repo's department list (CSE, EEE, BBA, English, Law, Economics)", () => {
+    assert.deepEqual([...UNIVERSITY_DEPARTMENTS], ["CSE", "EEE", "BBA", "English", "Law", "Economics"]);
+  });
+
+  it("FACULTY_SHORT_FORM_RE accepts the routine's short forms, rejects the rest", () => {
+    for (const ok of ["SAS", "AH", "AAB", "New1", "SRC"]) assert.ok(FACULTY_SHORT_FORM_RE.test(ok), ok);
+    for (const bad of ["S", "SASSE", "SA1S", "S-1", "SAS12", ""]) assert.ok(!FACULTY_SHORT_FORM_RE.test(bad), bad);
+  });
+
+  it("ACADEMIC_BATCH_RE accepts 1–3 digits only", () => {
+    for (const ok of ["58", "60", "67", "100"]) assert.ok(ACADEMIC_BATCH_RE.test(ok), ok);
+    for (const bad of ["2023", "abc", "60A", ""]) assert.ok(!ACADEMIC_BATCH_RE.test(bad), bad);
+  });
+
+  it("ACADEMIC_SECTION_RE accepts the routine's section labels (upper-cased first)", () => {
+    for (const ok of ["A", "B", "B+I B", "C+G C", "D+E+F+G F", "I+J J", "A/B"]) {
+      assert.ok(ACADEMIC_SECTION_RE.test(ok), ok);
+    }
+    for (const bad of ["AB", "A1", "A+", "A B C", ""]) assert.ok(!ACADEMIC_SECTION_RE.test(bad), bad);
+  });
+});
+
+describe("normalizeSubmitFacultyReregistrationInput — shortForm (Part 2)", () => {
+  const base = {
+    email: "teacher@e2e-test.example",
+    token: "t".repeat(43),
+    fullName: "Test Faculty",
+    designation: "Lecturer",
+    department: "CSE",
+    phone: null,
+    password: "password123",
+  };
+
+  it("passes a valid short form through, upper-cased", () => {
+    assert.equal(
+      normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "sas" }).shortForm,
+      "SAS",
+    );
+  });
+
+  it("absent short form normalises to null", () => {
+    assert.equal(normalizeSubmitFacultyReregistrationInput(base).shortForm, null);
+  });
+
+  it("rejects a malformed short form", () => {
+    assert.throws(
+      () => normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "S" }),
+      /routine short form/,
+    );
+    assert.throws(
+      () => normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "SASSE" }),
+      /routine short form/,
     );
   });
 });

@@ -5,7 +5,7 @@ import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
 import { mapProfile, requireAdmin, getLiveFacultyProfileRow } from './guards.ts';
 import { sendFacultyActivationEmail, sendFacultyRejectionEmail } from '../activation.server.ts';
-import { upsertHostFacultyProfile } from './linking.ts';
+import { FACULTY_SHORT_FORM_RE, upsertHostFacultyProfile } from './linking.ts';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -16,6 +16,20 @@ export async function registerFaculty(deps: Deps, body: unknown) {
   const designation = str(b.designation, 'Designation', { max: 100 });
   const department = str(b.department, 'Department', { max: 100 });
   const phone = str(b.phone, 'Phone', { optional: true, max: 30 }) || null;
+  // Part 2 (owner directive 2026-12-11): the applicant's own routine
+  // short form — the code the university prints for them on the class
+  // routine, which is what routine matching keys faculty by. OPTIONAL:
+  // blank stays NULL and the admin can still assign one at approval.
+  // Format-checked here; a clash with another faculty member is NOT
+  // checked at sign-up (that would tell an anonymous caller the code
+  // is taken — SEC-29) — the admin's approval still clash-checks via
+  // `resolveShortForm` (Q-002, verified-only), and the value is never
+  // auto-derived from a name.
+  const shortFormRaw = str(b.shortForm, 'Short form', { optional: true, max: 5 });
+  const shortForm = shortFormRaw ? shortFormRaw.trim().toUpperCase() : null;
+  if (shortForm !== null && !FACULTY_SHORT_FORM_RE.test(shortForm)) {
+    throw validation('Short form must be 2–4 letters with an optional trailing digit (for example SAS)');
+  }
   if (typeof b.password !== 'string' || b.password.length < 8 || b.password.length > 128) throw validation('Password must be 8–128 characters');
   if (!EMAIL_RE.test(email)) throw validation('Email address is not valid');
   const domain = email.split('@')[1];
@@ -35,8 +49,8 @@ export async function registerFaculty(deps: Deps, body: unknown) {
   try {
     await deps.db.transaction(async (tx) => {
       await tx.run(
-        `INSERT INTO fac_faculty_profiles(id,user_id,designation,department,phone,approval_status,created_at,updated_at) VALUES (?,?,?,?,?,'PENDING',?,?)`,
-        [id, userId, designation, department, phone, now, now],
+        `INSERT INTO fac_faculty_profiles(id,user_id,designation,department,phone,short_form,approval_status,created_at,updated_at) VALUES (?,?,?,?,?,?,'PENDING',?,?)`,
+        [id, userId, designation, department, phone, shortForm, now, now],
       );
       await tx.run('INSERT INTO fac_approval_history(id,faculty_profile_id,from_status,to_status,actor_user_id,reason,created_at) VALUES (?,?,?,?,?,?,?)',
         [newId(), id, null, 'PENDING', userId, 'Registered', now]);
@@ -45,7 +59,7 @@ export async function registerFaculty(deps: Deps, body: unknown) {
     await deps.identity.deleteUser?.(userId).catch(() => undefined); // compensate host user so the email is not orphaned
     throw e;
   }
-  await deps.audit.write({ actorUserId: userId, actorRole: 'FACULTY', action: 'FACULTY_REGISTERED', entityType: 'faculty_profile', entityId: id, metadata: { department } });
+  await deps.audit.write({ actorUserId: userId, actorRole: 'FACULTY', action: 'FACULTY_REGISTERED', entityType: 'faculty_profile', entityId: id, metadata: { department, ...(shortForm ? { shortForm } : {}) } });
   return { profileId: id, approvalStatus: 'PENDING' as const };
 }
 

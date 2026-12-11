@@ -20,6 +20,10 @@ import {
 } from "@/lib/routine/routine-client";
 import { displayServerError } from "@/lib/routine/routine-errors";
 import {
+  routineAccountingLine,
+  routinePublishedSummary,
+} from "@/lib/publish-accounting";
+import {
   fetchExtractionJobStatus,
   resumeExtractionJob,
   type ExtractionJobStatus,
@@ -33,6 +37,8 @@ function matchBadge(status: string): string {
       return "border-emerald-500/30 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400";
     case "ambiguous":
       return "border-amber-500/30 bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400";
+    case "removed":
+      return "border-line bg-sunken text-muted";
     default:
       return "border-rose-500/30 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400";
   }
@@ -236,7 +242,7 @@ export function AdminRoutinePage() {
     setPublishing(true);
     try {
       const res = await publishRoutine(selectedId);
-      toast.success(`Routine published as version ${res.versionNo} (${res.entries} entries).`);
+      toast.success(routinePublishedSummary(res.accounting, res.versionNo));
       void loadUploads();
       void loadPreview(selectedId);
     } catch (err) {
@@ -402,7 +408,7 @@ export function AdminRoutinePage() {
                       always agree on them. No counts before extraction
                       (no entries yet). */}
                   {preview.entries.length > 0
-                    ? ` · ${preview.matchSummary.total} entries · ${preview.matchSummary.matched} matched · ${preview.matchSummary.unknownCourse} unknown course · ${preview.matchSummary.unknownFaculty} unknown faculty · ${preview.matchSummary.missingBatchSection} missing batch/section`
+                    ? ` · ${preview.matchSummary.total} entries · ${preview.matchSummary.matched} matched · ${preview.matchSummary.unknownCourse} unknown course · ${preview.matchSummary.unknownFaculty} unknown faculty · ${preview.matchSummary.missingBatchSection} missing batch/section${preview.matchSummary.removed > 0 ? ` · ${preview.matchSummary.removed} removed` : ""}`
                     : ""}
                   {preview.conflictTypes.length > 0
                     ? ` · ${preview.conflictTypes.map((t) => `${t.count} ${t.label}`).join(" · ")}`
@@ -429,6 +435,12 @@ export function AdminRoutinePage() {
                 {preview.validation.warnings > 0 ? (
                   <p className="mt-2 type-sm text-muted">{preview.validation.warnings} warning(s) — ambiguous entries need review but do not block publishing on their own.</p>
                 ) : null}
+                {preview.entries.length > 0 ? (
+                  <p className="mt-2 type-sm text-muted">
+                    {routineAccountingLine(preview.accounting)}
+                    {preview.accounting.removed > 0 ? " — removed classes stay listed below and are never published." : ""}
+                  </p>
+                ) : null}
               </div>
               <div className="flex flex-wrap gap-2">
                 {isStalled || isFailed ? (
@@ -436,8 +448,8 @@ export function AdminRoutinePage() {
                 ) : null}
                 <Button
                   className="h-9 px-3.5 text-xs"
-                  disabled={publishing || !preview.validation.publishable || preview.upload.status === "published"}
-                  title={!preview.validation.publishable ? "Resolve all errors before publishing" : undefined}
+                  disabled={publishing || !preview.accounting.publishable || preview.upload.status === "published" || preview.upload.status === "processing" || preview.upload.status === "failed"}
+                  title={!preview.accounting.publishable ? "Resolve all errors before publishing" : preview.upload.status === "processing" || preview.upload.status === "failed" ? "Wait for reading to finish before publishing" : undefined}
                   onClick={() => void handlePublish()}
                 >
                   {preview.upload.status === "published" ? "Published" : publishing ? "Publishing…" : "Publish routine"}
@@ -556,6 +568,7 @@ export function AdminRoutinePage() {
                   <option value="unknown_faculty">Unknown faculty</option>
                   <option value="missing_batch_section">Missing batch/section</option>
                   <option value="ambiguous">Ambiguous</option>
+                  <option value="removed">Removed</option>
                 </select>
               </div>
             </div>
@@ -629,7 +642,7 @@ export function AdminRoutinePage() {
                         <Button
                           variant="secondary"
                           className="h-8 px-3 text-xs"
-                          disabled={preview.upload.status === "published"}
+                          disabled={preview.upload.status === "published" || e.matchStatus === "removed"}
                           onClick={() => {
                             setCorrecting(e.id);
                             setCorrectForm({ course: e.courseShortForm ?? "", room: e.room ?? "", faculty: e.facultyShortForm ?? "", reason: "" });
@@ -740,7 +753,7 @@ export function AdminRoutinePage() {
               <input value={newRoom} onChange={(e) => setNewRoom(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. 504" />
             </label>
           ) : (
-            <p className="type-sm text-muted">The class entry is removed from this upload. The removal is recorded in the audit log.</p>
+            <p className="type-sm text-muted">The class stays in the list as removed, is never published, and is still counted in the totals above. The removal is recorded in the audit log.</p>
           )}
           <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
             <input value={conflictReason} onChange={(e) => setConflictReason(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />

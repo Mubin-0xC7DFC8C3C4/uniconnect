@@ -10,7 +10,7 @@
  * Stage B wires this page to /admin/faculty — see
  * hidden_files/stage-b-integration-notes.md.
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
@@ -30,6 +30,8 @@ interface FacultyRow {
   phone: string | null;
   approvalStatus: string;
   createdAt: string;
+  /** Part 2: the routine short form the applicant supplied at sign-up (null when not supplied). */
+  shortForm: string | null;
 }
 
 const STATUSES = ["PENDING", "APPROVED", "REJECTED", "SUSPENDED"];
@@ -63,6 +65,21 @@ export function AdminFacultyPage() {
   // that faculty stays blocked until an admin sets it).
   const [shortForm, setShortForm] = useState("");
   const [shortFormError, setShortFormError] = useState("");
+
+  // Part 2: prefill the approval short-form box with the short form
+  // the applicant supplied at sign-up, so approving as-is confirms
+  // it (the value still lands only through the admin's approval
+  // submit — it is never applied automatically). Prefilled once per
+  // selected profile, so the admin's own edits are never clobbered
+  // by a detail reload.
+  const lastPrefilledProfileId = useRef<string | null>(null);
+  useEffect(() => {
+    const profile = detail.data?.profile;
+    if (!profile || profile.approvalStatus !== "PENDING") return;
+    if (lastPrefilledProfileId.current === profile.id) return;
+    lastPrefilledProfileId.current = profile.id;
+    setShortForm(profile.shortForm ?? "");
+  }, [detail.data]);
 
   async function decide(id: string, action: "approve" | "reject" | "suspend", r?: string, opts?: { shortForm?: string }) {
     if (action === "approve" && opts?.shortForm !== undefined) {
@@ -245,6 +262,12 @@ export function AdminFacultyPage() {
                 <dd>{detail.data.profile.phone ?? "—"}</dd>
                 <dt className="text-muted">Status</dt>
                 <dd>{detail.data.profile.approvalStatus}</dd>
+                {/* Part 2: the short form the applicant supplied at
+                    sign-up, shown next to the assigned host value so
+                    the admin can confirm, correct, or clear it in the
+                    approval box below. */}
+                <dt className="text-muted">Short form (from application)</dt>
+                <dd>{detail.data.profile.shortForm ?? "—"}</dd>
                 {/* Phase 2a (A3/D-1): the host profile's assigned short
                     form, when one exists. */}
                 <dt className="text-muted">Short form</dt>

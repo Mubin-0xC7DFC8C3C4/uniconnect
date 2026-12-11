@@ -1,0 +1,23 @@
+-- 0043: faculty short form supplied at sign-up (Part 2, owner directive 2026-12-11 ~20:57 +06).
+--
+-- Routine matching keys faculty by short form (`faculty_profiles.short_form`,
+-- src/lib/routine/match.server.ts), and the faculty member is the one
+-- person who knows their own university short form (it is printed on the
+-- class routine). Until now the sign-up form never asked for it, so the
+-- short form could only be supplied by the admin at approval time — and
+-- when the admin left it blank, the faculty member's classes stayed
+-- `unknown_faculty` until someone set it later. This migration adds the
+-- applicant-supplied value to the module approval record
+-- (`fac_faculty_profiles.short_form`, nullable): the admin sees it
+-- prefilled in the approval box, confirms or corrects it, and the
+-- existing `resolveShortForm` (Q-002, verified-only) still carries the
+-- submitted value onto the host row at approval — never auto-derived
+-- from a name, and a colliding short form still fails the approval
+-- (409) rather than silently overwriting. Blank stays NULL.
+--
+-- Additive only, IF NOT EXISTS, idempotent. No existing data is
+-- rewritten: every existing row keeps short_form NULL until an admin
+-- assigns one (or the applicant re-registers with one).
+--
+-- NUMBERING: 0043 lands after 0042, in sequence.
+alter table fac_faculty_profiles add column if not exists short_form text;

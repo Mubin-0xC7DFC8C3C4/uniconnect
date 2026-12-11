@@ -10,6 +10,11 @@ import {
   type AcademicOptions,
 } from "@/lib/registration-api";
 import { isBangladeshiMobileNumber, isEmail } from "@/lib/format";
+import {
+  ACADEMIC_BATCH_RE,
+  ACADEMIC_SECTION_RE,
+  UNIVERSITY_DEPARTMENTS,
+} from "@/lib/registration/registration-inputs";
 import { Button } from "@/components/ui/button";
 import { Field, SelectInput, TextInput } from "@/components/ui/field";
 import { FileUpload } from "@/components/ui/file-upload";
@@ -82,6 +87,18 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
   const [batchId, setBatchId] = useState("");
   const [sectionId, setSectionId] = useState("");
 
+  // Part 2 (owner directive 2026-12-11): when the university has NOT
+  // configured departments/batches/sections, the student types their
+  // own Department + Batch + Section instead of picking from lists.
+  // These are the values routine/results matching needs — without
+  // them no enrolment can ever be created and the student's routine
+  // stays empty after publishing. They are stored as a PENDING
+  // selection on the application; the admin confirms them against
+  // the university's records at review.
+  const [departmentText, setDepartmentText] = useState("");
+  const [batchText, setBatchText] = useState("");
+  const [sectionText, setSectionText] = useState("");
+
   useEffect(() => {
     let cancelled = false;
     getAcademicOptions()
@@ -97,6 +114,11 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
   }, []);
 
   const academicConfigured = (academicOptions?.departments.length ?? 0) > 0;
+  // Part 2: the free-text trio is offered exactly when the dropdowns
+  // are not — nothing configured (or the options failed to load, so
+  // the student can still register with their own details).
+  const showFreeTextAcademic =
+    (academicOptions !== null || academicOptionsFailed) && !academicConfigured;
   const batchOptions = academicConfigured
     ? academicOptions!.batches.filter((b) =>
         academicOptions!.programs.some((p) => p.id === b.programId && p.departmentId === departmentId),
@@ -215,6 +237,27 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
       if (!departmentId) next.departmentId = "Select your department.";
       if (!batchId) next.batchId = "Select your batch.";
       if (!sectionId) next.sectionId = "Select your section.";
+    } else if (showFreeTextAcademic) {
+      // Part 2: when nothing is configured, the typed Department +
+      // Batch + Section are required — they are what routine and
+      // result matching need, and the server refuses a partial or
+      // malformed trio with a 400, exactly like a partial dropdown
+      // selection.
+      if (!departmentText) {
+        next.departmentText = "Select your department.";
+      } else if (!(UNIVERSITY_DEPARTMENTS as readonly string[]).includes(departmentText)) {
+        next.departmentText = "Select your department.";
+      }
+      if (!batchText.trim()) {
+        next.batchText = "Enter your batch number.";
+      } else if (!ACADEMIC_BATCH_RE.test(batchText.trim())) {
+        next.batchText = "Enter your batch number (for example 60).";
+      }
+      if (!sectionText.trim()) {
+        next.sectionText = "Enter your section.";
+      } else if (!ACADEMIC_SECTION_RE.test(sectionText.trim().toUpperCase())) {
+        next.sectionText = "Enter your section (for example A).";
+      }
     }
     if (!idFront) next.idFront = "Upload the front of your student ID card.";
     if (!idBack) next.idBack = "Upload the back of your student ID card.";
@@ -261,6 +304,14 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
         form.append("departmentId", departmentId);
         form.append("batchId", batchId);
         form.append("sectionId", sectionId);
+      } else if (showFreeTextAcademic) {
+        // Part 2: the typed trio, when nothing is configured. The
+        // server validates the shapes and stores them as a pending
+        // selection on the application (the admin confirms them
+        // against the university's records at review).
+        form.append("department", departmentText);
+        form.append("batch", batchText.trim());
+        form.append("section", sectionText.trim().toUpperCase());
       }
       form.append("phone", phone.trim());
       // Field names match the backend registration schema
@@ -316,7 +367,7 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                 : err.code === "ID_CARD_BACK_REQUIRED"
                   ? "Upload the back of your student ID card."
                   : err.code === "INVALID_ACADEMIC_SELECTION"
-                    ? "That department, batch or section does not match our records. Please pick them again from the lists."
+                    ? "That department, batch or section does not match our records. Please check them and try again."
                     : "Registration failed. Please check your details and try again.",
           });
         }
@@ -509,10 +560,11 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                 dropdowns from the admin-configured academic rows. A
                 section belongs to its batch, a batch to its
                 department's programme — the server re-checks all of
-                it. When nothing is configured yet, this block is an
-                honest empty state: no invented options, no free-text
-                fallback, and registration still works (the admin
-                completes the batch and section at review). */}
+                it. Part 2: when nothing is configured yet, the student
+                types their own Department + Batch + Section instead
+                (validated free text, stored as a pending selection) —
+                without these, no enrolment can ever be created and the
+                student's routine stays empty after publishing. */}
             {academicOptions === null && !academicOptionsFailed ? (
               <p role="status" className="type-sm text-muted">
                 Loading departments, batches and sections…
@@ -584,12 +636,56 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                 </Field>
               </>
             ) : (
-              <p role="status" className="type-sm text-muted">
-                Batch and section selection is not available yet — the
-                university has not set up departments, batches or
-                sections. You can still register; an administrator will
-                assign your batch and section during review.
-              </p>
+              <>
+                <p className="type-sm text-muted">
+                  The university has not set up departments, batches and
+                  sections yet, so tell us yours — your routine and results
+                  are matched to your account from these details.
+                </p>
+                <Field label="Department" htmlFor="departmentText" error={errors.departmentText}>
+                  <SelectInput
+                    id="departmentText"
+                    name="departmentText"
+                    value={departmentText}
+                    onChange={(event) => setDepartmentText(event.target.value)}
+                    aria-invalid={Boolean(errors.departmentText)}
+                  >
+                    <option value="">Select your department</option>
+                    {UNIVERSITY_DEPARTMENTS.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </SelectInput>
+                </Field>
+
+                <Field label="Batch" htmlFor="batchText" error={errors.batchText}>
+                  <TextInput
+                    id="batchText"
+                    name="batchText"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    placeholder="e.g. 60"
+                    value={batchText}
+                    onChange={(event) => setBatchText(event.target.value)}
+                    aria-invalid={Boolean(errors.batchText)}
+                  />
+                </Field>
+
+                <Field label="Section" htmlFor="sectionText" error={errors.sectionText}>
+                  <TextInput
+                    id="sectionText"
+                    name="sectionText"
+                    type="text"
+                    autoComplete="off"
+                    placeholder="e.g. A"
+                    value={sectionText}
+                    onChange={(event) => setSectionText(event.target.value)}
+                    aria-invalid={Boolean(errors.sectionText)}
+                  />
+                </Field>
+              </>
             )}
 
             <FileUpload

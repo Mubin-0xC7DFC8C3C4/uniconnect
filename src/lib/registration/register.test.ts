@@ -142,6 +142,57 @@ describe("registerStudent (fake transactional db)", () => {
     assert.equal(user?.params[2], "student@example.com");
   });
 
+  it("stores the pending free-text trio on the verification request when nothing was picked (Part 2)", async () => {
+    const { run, inserts } = fakeRunner();
+    const result = await registerStudent(
+      { ...validInput, department: "CSE", batch: "60", section: "A" },
+      { db: run },
+    );
+    assert.equal(result.status, "pending_review");
+    const request = inserts.find((q) =>
+      q.text.includes("insert into verification_requests"),
+    );
+    assert.ok(request, "verification request insert must exist");
+    assert.deepEqual(JSON.parse(String(request.params[3])), {
+      departmentName: "CSE",
+      batchNo: 60,
+      sectionName: "A",
+      pending: true,
+    });
+    // Display text still lands on the profile columns.
+    const profile = inserts.find((q) => q.text.includes("insert into student_profiles"));
+    assert.equal(profile?.params[4], "CSE");
+    assert.equal(profile?.params[5], "60");
+  });
+
+  it("refuses a section without its department + batch with 400 (Part 2, partial trio)", async () => {
+    const { run } = fakeRunner();
+    await assert.rejects(
+      () =>
+        registerStudent(
+          { ...validInput, department: undefined, batch: undefined, section: "A" },
+          { db: run },
+        ),
+      (err: unknown) => {
+        assert.equal((err as { code: string }).code, "INVALID_ACADEMIC_SELECTION");
+        assert.equal((err as { status: number }).status, 400);
+        return true;
+      },
+    );
+  });
+
+  it("legacy display-only department/batch without a section still registers with no selection (Part 2)", async () => {
+    // validInput already carries department "CSE" + batch "2023" and
+    // no section — the trio rule must not break it: no selection is
+    // stored and the admin completes it at review, as before.
+    const { run, inserts } = fakeRunner();
+    await registerStudent(validInput, { db: run });
+    const request = inserts.find((q) =>
+      q.text.includes("insert into verification_requests"),
+    );
+    assert.equal(request?.params[3], "{}");
+  });
+
   it("ignores a stale geminiConsent field — it is never stored (Gemini removed 2026-11-29)", async () => {
     // A client still sending the removed checkbox field must not break
     // registration, and nothing about it may be recorded: the schema

@@ -23,6 +23,18 @@
  *   re-registration). When ANY of the three is present, ALL THREE are
  *   required and must validate together — a partial selection is a
  *   400, never silently completed.
+ * - PENDING free-text selection (Part 2, owner directive 2026-12-11):
+ *   when the university has NOT configured academic rows, the form
+ *   collects Department + Batch + Section as validated free text
+ *   (department from the repo's list, batch 1–3 digits, section in
+ *   the routine's label shape). It is stored on the APPLICATION
+ *   record as `{departmentName, batchNo, sectionName, pending: true}`
+ *   — no ids, so every existing consumer reads it as "no selection"
+ *   and nothing enrols from it until `resolvePendingAcademicSelection`
+ *   matches it against the configured rows (naming the unmatched
+ *   part) and `readOrResolveAcademicSelection` persists the resolved
+ *   shape. Enrollment stays authoritative; the pending values are
+ *   only the INITIAL values that make matching automatic.
  * - The resolved selection is stored on the APPLICATION record
  *   (`verification_requests.academic_selection`, migration 0027) —
  *   never on `student_profiles` (no `batch_id` / `section_id` profile
@@ -32,6 +44,11 @@
  */
 import { getSql } from "../db.ts";
 import { RegistrationError, type DbPort } from "./register.server.ts";
+import {
+  ACADEMIC_BATCH_RE,
+  ACADEMIC_SECTION_RE,
+  UNIVERSITY_DEPARTMENTS,
+} from "./registration-inputs.ts";
 
 export interface AcademicDepartmentOption {
   id: string;
@@ -288,4 +305,277 @@ export function parseStoredAcademicSelection(
         ? `${v.batchNo} ${typeof v.sectionName === "string" ? v.sectionName : ""}`.trim()
         : "",
   };
+}
+
+// ── Pending free-text selection (Part 2, owner directive 2026-12-11) ────────
+
+/**
+ * A Department + Batch + Section collected at sign-up while the
+ * university has NOT configured academic rows yet, so there are no ids
+ * to store. The three values are the applicant's own words — the
+ * Registrar confirms them against the configured rows at resolution
+ * (`resolvePendingAcademicSelection`), never guessed.
+ *
+ * Stored on the SAME `verification_requests.academic_selection` jsonb
+ * column as the resolved shape, but WITHOUT ids and WITH `pending:
+ * true` — so `parseStoredAcademicSelection` reads it as "no selection"
+ * (null) and no existing consumer can mistake it for a resolved
+ * selection or invent an enrollment from it. Only the helpers below
+ * read the pending shape.
+ */
+export interface PendingAcademicSelection {
+  departmentName: string;
+  batchNo: number;
+  sectionName: string;
+}
+
+/** The JSON stored for a pending selection (`pending: true`, no ids). */
+export function pendingAcademicSelectionJson(
+  pending: PendingAcademicSelection,
+): Record<string, string | number | boolean> {
+  return {
+    departmentName: pending.departmentName,
+    batchNo: pending.batchNo,
+    sectionName: pending.sectionName,
+    pending: true,
+  };
+}
+
+/**
+ * Parse the pending shape back out of the stored jsonb (null when the
+ * stored value is a resolved selection, `{}`/empty, or anything else).
+ * A half-resolved shape (some ids, some display text) parses as
+ * neither — it is a data inconsistency, never silently treated as a
+ * pending selection.
+ */
+export function parsePendingAcademicSelection(
+  value: unknown,
+): PendingAcademicSelection | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (v.pending !== true) return null;
+  if (
+    typeof v.departmentId === "string" ||
+    typeof v.batchId === "string" ||
+    typeof v.sectionId === "string"
+  ) {
+    return null;
+  }
+  if (
+    typeof v.departmentName !== "string" ||
+    typeof v.batchNo !== "number" ||
+    typeof v.sectionName !== "string"
+  ) {
+    return null;
+  }
+  return {
+    departmentName: v.departmentName,
+    batchNo: v.batchNo,
+    sectionName: v.sectionName,
+  };
+}
+
+/**
+ * Pull a (possibly partial) free-text trio out of a registration
+ * input. Returns null when no selection was submitted. Throws 400
+ * when the trio is incomplete or a value fails its shape check — a
+ * partial or malformed trio is never silently completed and never
+ * stored as a pending selection.
+ *
+ * SECTION-GATED (backward compatibility): `department` / `batch`
+ * predate the trio as display-only profile columns, and callers
+ * still send them alone — that stays legal and stores no selection
+ * (the admin completes it at review, as before). Only a submitted
+ * `section` signals a selection attempt: `section` is new, has no
+ * display-only use, and a section without its department + batch
+ * cannot match anything — so when `section` is present, all three
+ * are required. The sign-up form always sends all three together,
+ * so the trio is enforced exactly where it is collected.
+ *
+ * Shape checks (the values the routine actually carries — see
+ * `ACADEMIC_BATCH_RE` / `ACADEMIC_SECTION_RE` in
+ * `./registration-inputs.ts`):
+ * - department must be one of the university's departments as known
+ *   in the repo (`UNIVERSITY_DEPARTMENTS`) — a free-typed department
+ *   would fail to resolve later ("Computer Science" vs the "CSE"
+ *   row), so the form offers the list and the server enforces it;
+ * - batch must be 1–3 digits (real batches are 58–67);
+ * - section must match the routine's section labels (A, B+I B,
+ *   D+E+F+G F, A/B).
+ */
+export function parsePendingAcademicSelectionInput(input: {
+  department?: string | null;
+  batch?: string | null;
+  section?: string | null;
+}): PendingAcademicSelection | null {
+  const department = input.department?.trim() || null;
+  const batch = input.batch?.trim() || null;
+  const section = input.section?.trim() || null;
+  if (!section) return null;
+  if (!department || !batch) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      "Enter your department, batch and section together.",
+    );
+  }
+  // Department is matched case-insensitively and stored in its
+  // canonical list form ("cse" -> "CSE"), so the stored value always
+  // resolves against the configured department code/name.
+  const departmentCanonical = (UNIVERSITY_DEPARTMENTS as readonly string[]).find(
+    (d) => d.toUpperCase() === department.toUpperCase(),
+  );
+  if (!departmentCanonical) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      "Select your department from the list.",
+    );
+  }
+  if (!ACADEMIC_BATCH_RE.test(batch)) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      "Enter your batch number (for example 60).",
+    );
+  }
+  const sectionName = section.toUpperCase();
+  if (!ACADEMIC_SECTION_RE.test(sectionName)) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      "Enter your section (for example A).",
+    );
+  }
+  return { departmentName: departmentCanonical, batchNo: Number(batch), sectionName };
+}
+
+/**
+ * Resolve a pending free-text selection against the configured
+ * academic rows, inside the caller's transaction (read-only):
+ * department by code-or-name (case-insensitive, the same rule as the
+ * faculty department mapping), then the batch by number under that
+ * department's programmes, then the section by name under that batch.
+ * A failure names the part that did not match — the admin (or the
+ * student, via the completion prompt) then knows exactly what to
+ * configure or correct. Nothing is ever invented: an unmatched part
+ * throws instead of creating a row.
+ */
+export async function resolvePendingAcademicSelection(
+  db: DbPort,
+  pending: PendingAcademicSelection,
+): Promise<AcademicSelectionResolved> {
+  const departments = await queryRows<{ id: string; name: string }>(
+    db,
+    `select id, name from departments
+      where upper(btrim(code)) = $1 or upper(btrim(name)) = $1 limit 1`,
+    [pending.departmentName.trim().toUpperCase()],
+  );
+  const department = departments[0];
+  if (!department) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      `No department "${pending.departmentName}" is set up yet — the university must add it first.`,
+    );
+  }
+  const batches = await queryRows<{
+    id: string;
+    program_id: string;
+    batch_no: number;
+    name: string;
+  }>(
+    db,
+    `select b.id, b.program_id, b.batch_no, b.name
+       from batches b join programs p on p.id = b.program_id
+      where p.department_id = $1 and b.batch_no = $2 limit 1`,
+    [department.id, pending.batchNo],
+  );
+  const batch = batches[0];
+  if (!batch) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      `No batch ${pending.batchNo} is set up for ${pending.departmentName} yet — the university must add it first.`,
+    );
+  }
+  const sections = await queryRows<{ id: string; name: string }>(
+    db,
+    `select id, name from sections
+      where batch_id = $1 and upper(btrim(name)) = $2 limit 1`,
+    [batch.id, pending.sectionName.trim().toUpperCase()],
+  );
+  const section = sections[0];
+  if (!section) {
+    throw new RegistrationError(
+      INVALID_ACADEMIC_SELECTION,
+      400,
+      `No section "${pending.sectionName}" is set up for batch ${pending.batchNo} yet — the university must add it first.`,
+    );
+  }
+  return {
+    departmentId: String(department.id),
+    batchId: String(batch.id),
+    sectionId: String(section.id),
+    programId: String(batch.program_id),
+    departmentName: String(department.name),
+    batchNo: typeof batch.batch_no === "number" ? batch.batch_no : Number(batch.batch_no),
+    batchName: String(batch.name),
+    sectionName: String(section.name),
+  };
+}
+
+/**
+ * Persist a resolved selection onto the student's LATEST application
+ * record, replacing the pending shape with the canonical id shape —
+ * the same JSON `registerStudent` stores for a configured sign-up.
+ * The pending values are gone once resolved: the resolved row is the
+ * single source every consumer reads (approval CTE, pending-placement
+ * queue, completion status). Returns false when no application row
+ * exists (a data inconsistency, never silently skipped by callers
+ * that need the row).
+ */
+export async function persistResolvedAcademicSelection(
+  db: DbPort,
+  userId: string,
+  resolved: AcademicSelectionResolved,
+): Promise<boolean> {
+  const updated = await db.query(
+    `update verification_requests vr set academic_selection = $2::jsonb
+      where vr.id = (select id from verification_requests
+                     where user_id = $1 order by submitted_at desc limit 1)
+      returning vr.id`,
+    [userId, JSON.stringify(academicSelectionJson(resolved))],
+  );
+  return updated.length > 0;
+}
+
+/**
+ * Read the student's stored selection, resolving a pending free-text
+ * selection in place when one is on file: a resolved selection is
+ * returned as-is; a pending one is resolved against the configured
+ * rows and the resolved shape is persisted (so the next read is a
+ * plain resolved selection); nothing on file returns null. Throws
+ * the resolver's 400 when the pending values match no configured
+ * rows — the caller reports which part is missing instead of
+ * inventing an enrollment.
+ */
+export async function readOrResolveAcademicSelection(
+  db: DbPort,
+  userId: string,
+): Promise<AcademicSelectionResolved | null> {
+  const requests = await queryRows<{ academic_selection: unknown }>(
+    db,
+    `select academic_selection from verification_requests
+      where user_id = $1 order by submitted_at desc limit 1`,
+    [userId],
+  );
+  const stored = requests[0]?.academic_selection ?? null;
+  const resolved = parseStoredAcademicSelection(stored);
+  if (resolved) return resolved;
+  const pending = parsePendingAcademicSelection(stored);
+  if (!pending) return null;
+  const fresh = await resolvePendingAcademicSelection(db, pending);
+  await persistResolvedAcademicSelection(db, userId, fresh);
+  return fresh;
 }

@@ -69,6 +69,12 @@ import {
   type ResultsCorrectedInput,
   type ResultsPublishedInput,
 } from "../notifications.server.ts";
+import {
+  buildResultPublishAccounting,
+  markResultsPublished,
+  resultsBlockedSummary,
+  type ResultPublishAccounting,
+} from "../publish-accounting.ts";
 import { maybeActivateSession } from "../academic/session.server.ts";
 
 export type { DbPort };
@@ -593,12 +599,20 @@ export interface ResultValidation {
   invalidCourse: number;
   wrongSemester: number;
   inconsistent: number;
+  /**
+   * Part 3: records the Admin set aside as spurious. They are kept
+   * for audit but excluded from `total` and from every other count
+   * here — and counted here, so they are never invisible.
+   */
+  voided: number;
   publishable: boolean;
 }
 
 export interface PublicationSummary {
   /** Stored records in this upload. */
   totalRecords: number;
+  /** Records the Admin set aside as spurious (kept, never published). */
+  voided: number;
   /** Distinct Roll Numbers in this upload. */
   distinctStudents: number;
   /** Distinct students whose every record is `matched`. */
@@ -622,6 +636,13 @@ export interface ResultPreview {
   /** Odd/even page-pairing report from extraction (null for uploads extracted before Phase 2D). */
   pairing: PairingReport | null;
   publication: PublicationSummary;
+  /**
+   * Completeness accounting (Part 3): every stored record in exactly
+   * one bucket — published, ready, waiting for review (by reason),
+   * or set aside (voided) — with the total. The publish button and
+   * the publish summary read this.
+   */
+  accounting: ResultPublishAccounting;
   publications: {
     id: string;
     publishedAt: string | null;
@@ -672,12 +693,19 @@ export async function getResultUploadImpl(
     invalidCourse: 0,
     wrongSemester: 0,
     inconsistent: 0,
+    voided: 0,
     publishable: false,
   };
   // 0032: voided records are kept for audit but never counted and
-  // never publishable — they are excluded from every count below.
+  // never publishable — they are excluded from every count below,
+  // and counted in `voided` so they are never invisible (Part 3:
+  // before this, no count anywhere named them — the buckets summed
+  // to the live total while the header total included them).
   for (const r of records) {
-    if (r.isVoided) continue;
+    if (r.isVoided) {
+      validation.voided += 1;
+      continue;
+    }
     if (r.matchStatus === "matched") validation.matched += 1;
     else if (r.matchStatus === "ambiguous") validation.ambiguous += 1;
     else if (r.matchStatus === "unknown_student") validation.unknownStudent += 1;
@@ -701,7 +729,10 @@ export async function getResultUploadImpl(
       ? (summaryRaw as PairingReport)
       : null;
   const byStudent = new Map<string, ResultRecordRow[]>();
-  for (const r of records) {
+  // Part 3: student-level counts run over LIVE records only — a
+  // voided record must not keep its student in "with issues" (or
+  // count toward a duplicate identity) after the Admin set it aside.
+  for (const r of liveRecords) {
     const list = byStudent.get(r.studentIdRaw) ?? [];
     list.push(r);
     byStudent.set(r.studentIdRaw, list);
@@ -711,7 +742,7 @@ export async function getResultUploadImpl(
     if (list.every((r) => r.matchStatus === "matched")) studentsAllMatched += 1;
   }
   const identityGroups = new Map<string, number>();
-  for (const r of records) {
+  for (const r of liveRecords) {
     const key = `${r.studentIdRaw} :: ${r.courseCodeRaw ?? ""}`;
     identityGroups.set(key, (identityGroups.get(key) ?? 0) + 1);
   }
@@ -719,6 +750,7 @@ export async function getResultUploadImpl(
   for (const n of identityGroups.values()) if (n > 1) duplicateIdentities += 1;
   const publication: PublicationSummary = {
     totalRecords: records.length,
+    voided: records.filter((r) => r.isVoided).length,
     distinctStudents: byStudent.size,
     studentsAllMatched,
     studentsWithIssues: byStudent.size - studentsAllMatched,
@@ -736,12 +768,29 @@ export async function getResultUploadImpl(
     `select key from academic_policies where key in ('grading_scale','pass_mark','retake_policy')`,
   );
   const have = new Set(policyRows.map((r) => String(r.key)));
+  // Part 3: completeness accounting over ALL stored rows (live +
+  // voided), with the live pair-gate blockers counted alongside —
+  // the invariant total = published + ready + pending + voided is
+  // checked inside the builder.
+  const pairGate = await checkPairPublishGate(db, uploadId);
+  const accounting = buildResultPublishAccounting(
+    records.map((r) => ({
+      matchStatus: r.matchStatus,
+      isPublished: r.isPublished,
+      isVoided: r.isVoided,
+    })),
+    {
+      pairBlockers: pairGate.blockers.length,
+      missingCourseCells: pairing ? pairing.missingCourseCells : null,
+    },
+  );
   return {
     upload,
     records,
     validation,
     pairing,
     publication,
+    accounting,
     publications: pubRows.map((p) => ({
       id: String(p.id),
       publishedAt: toIso(p.published_at),
@@ -1063,7 +1112,7 @@ export async function publishResultsImpl(
   adminUserId: string,
   uploadId: string,
   deps: ResultAdminDeps = {},
-): Promise<{ published: number }> {
+): Promise<{ published: number; accounting: ResultPublishAccounting }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const runTx = deps.tx ?? withTransaction;
@@ -1086,16 +1135,46 @@ export async function publishResultsImpl(
     // mid-publish cannot slip between the check and the flip).
     const preview = await getResultUploadImpl(adminUserId, uploadId, { db: txDb });
     const { upload, records, validation } = preview;
+    // Part 3: validation / D7 / status refusals are RETURNED, not
+    // thrown — a throw would roll the transaction back and take the
+    // `results.publish_blocked` audit row with it (same pattern as
+    // the pair gate below). The caller writes the audit row on the
+    // outer connection and then throws PUBLISH_BLOCKED with the
+    // complete accounting.
+    const blocked = (extraReasons: string[]): { blocked: true; accounting: ResultPublishAccounting } => ({
+      blocked: true as const,
+      accounting: buildResultPublishAccounting(
+        records.map((r) => ({
+          matchStatus: r.matchStatus,
+          isPublished: r.isPublished,
+          isVoided: r.isVoided,
+        })),
+        {
+          pairBlockers: preview.accounting.pairBlockers,
+          missingCourseCells: preview.accounting.missingCourseCells,
+          extraBlockedReasons: extraReasons,
+        },
+      ),
+    });
+    // Part 3: never publish from an upload whose reading has not
+    // finished. Extraction stores one page at a time; a publish
+    // during `processing` could publish the pages read so far, and
+    // a publish after `failed` could publish the surviving pages of
+    // a crashed run as if the sheet were complete. (An `uploaded`
+    // upload has no records in production — extraction is the only
+    // writer of records — so it is refused by the publishable check
+    // below, not here.)
+    if (String(upload.status) === "processing") {
+      return blocked(["Reading is still in progress — wait for it to finish before publishing."]);
+    }
+    if (String(upload.status) === "failed") {
+      return blocked(["Reading this file failed, so the stored records may be incomplete. Resume reading and wait for it to finish before publishing."]);
+    }
     if (!upload.academicSessionId || !upload.semesterId) {
-      throw new Error("PUBLISH_BLOCKED: no academic session and semester were derived from this result PDF — the extraction must determine them from the PDF header before publishing results.");
+      return blocked(["No academic session and semester were derived from this result PDF — the reading must determine them from the PDF header before publishing results."]);
     }
     if (!validation.publishable) {
-      throw new Error(
-        `PUBLISH_BLOCKED: ${validation.total - validation.matched} of ${validation.total} records are not matched ` +
-          `(ambiguous ${validation.ambiguous}, unknown student ${validation.unknownStudent}, duplicate ${validation.duplicate}, ` +
-          `missing field ${validation.missingField}, invalid course ${validation.invalidCourse}, ` +
-          `wrong semester ${validation.wrongSemester}, inconsistent ${validation.inconsistent}) — correct them before publishing.`,
-      );
+      return blocked([]);
     }
     // D7 guard: a record in this upload must never silently replace
     // an already-published record with the SAME identity (student,
@@ -1120,9 +1199,9 @@ export async function publishResultsImpl(
       [uploadId],
     );
     if (collisions.length > 0) {
-      throw new Error(
-        "PUBLISH_BLOCKED: this upload contains a record for an attempt that is already published — a published result can only be replaced through the replacement-approval flow (request a replacement for the published record and wait for Super Admin approval).",
-      );
+      return blocked([
+        "This upload contains a record for an attempt that is already published — a published result can only be replaced through the replacement-approval flow (request a replacement for the published record and wait for Super Admin approval).",
+      ]);
     }
     // CB-2 / 0031 pair gate (in-transaction, after the
     // all-`matched` gate): duplicates / unknowns / a roll split
@@ -1184,6 +1263,10 @@ export async function publishResultsImpl(
     // 0032: the published count is live records only — voided
     // records are kept for audit but never published.
     const liveCount = records.filter((r) => !r.isVoided).length;
+    // Part 3: the success accounting is the preview accounting with
+    // every ready record moved to published — it still adds up to
+    // the same total, including any voided records.
+    const accounting = markResultsPublished(preview.accounting);
     await txDb.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
        values ($1, 'results.published', null, 'result_upload', $2, $3::jsonb, now())`,
@@ -1195,6 +1278,7 @@ export async function publishResultsImpl(
           sessionId: upload.academicSessionId,
           semesterId: upload.semesterId,
           sessionActivated: activation.activated,
+          accounting,
         }),
       ],
     );
@@ -1249,12 +1333,13 @@ export async function publishResultsImpl(
       sessionId: upload.academicSessionId,
       semesterId: upload.semesterId,
       sessionActivated: activation.activated,
+      accounting,
     };
   });
   // CB-2 refusal (see the NOTE at the pair gate): the gate returned
   // `blocked` instead of throwing so this audit row survives. Write
   // it on the outer connection, then refuse.
-  if ("blocked" in result && result.blocked) {
+  if ("blocked" in result && result.blocked && "blockers" in result) {
     await db
       .query(
         `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
@@ -1269,6 +1354,23 @@ export async function publishResultsImpl(
     throw new Error(
       `PUBLISH_BLOCKED: page pairing blocks publication — ${result.blockers.map((b) => b.reason).join("; ")}`,
     );
+  }
+  // Part 3 refusal (validation / D7 / status): audited the same way,
+  // with the complete accounting — what is blocking it, and where
+  // the Admin acts on each bucket.
+  if ("blocked" in result && result.blocked) {
+    await db
+      .query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'results.publish_blocked', null, 'result_upload', $2, $3::jsonb, now())`,
+        [
+          adminUserId,
+          uploadId,
+          JSON.stringify({ accounting: result.accounting }),
+        ],
+      )
+      .catch(() => undefined);
+    throw new Error(`PUBLISH_BLOCKED: ${resultsBlockedSummary(result.accounting)}`);
   }
   // Notifications AFTER the publish committed (publication + records
   // + audit rows above). Best effort only: a dispatcher failure is
@@ -1297,7 +1399,7 @@ export async function publishResultsImpl(
       detail: `result_published ${result.published} records`,
     },
   );
-  return { published: result.published };
+  return { published: result.published, accounting: result.accounting };
 }
 
 /**

@@ -39,8 +39,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { getSql } from "../db.ts";
-import { parseStoredAcademicSelection } from "../registration/academic-options.server.ts";
-import type { DbPort } from "../registration/register.server.ts";
+import { readOrResolveAcademicSelection } from "../registration/academic-options.server.ts";
+import { RegistrationError, type DbPort } from "../registration/register.server.ts";
 import { isAdminRole, type AdminRole } from "./review-decisions.ts";
 
 export class EnrollmentError extends Error {
@@ -476,6 +476,17 @@ export interface ResolvePendingEnrollmentResult {
  * it); with no offering yet it reports zero created and the pending
  * flag stays true.
  *
+ * Part 2: a PENDING free-text selection (collected at sign-up while
+ * the university had not configured academic rows) is resolved
+ * against the NOW-configured rows first (`readOrResolveAcademicSelection`
+ * — the resolved shape is persisted on the application record, so
+ * the next read is a plain resolved selection). When the pending
+ * values match no configured rows yet, this is a 409
+ * `UNRESOLVED_SELECTION` naming the unmatched part — the admin
+ * configures that department/batch/section (or corrects the
+ * application) and tries again. Enrollment stays authoritative: the
+ * pending values are only the initial values, never a bypass.
+ *
  * The caller authorizes (admin-only) and audits; this pure helper
  * takes a `DbPort` and assumes the caller already checked.
  */
@@ -490,14 +501,18 @@ export async function resolvePendingEnrollment(
   if (students.length === 0) {
     throw new EnrollmentError("NOT_FOUND", 404, "Student not found.");
   }
-  const requests = await queryRows<{ academic_selection: unknown }>(db,
-    `select academic_selection from verification_requests
-      where user_id = $1 order by submitted_at desc limit 1`,
-    [input.studentUserId],
-  );
-  const selection = parseStoredAcademicSelection(
-    requests[0]?.academic_selection ?? null,
-  );
+  let selection: Awaited<ReturnType<typeof readOrResolveAcademicSelection>>;
+  try {
+    selection = await readOrResolveAcademicSelection(db, input.studentUserId);
+  } catch (err) {
+    // The pending values match no configured rows yet — report which
+    // part is missing (the resolver's message names it) instead of
+    // the generic "no selection": the admin knows what to configure.
+    if (err instanceof RegistrationError) {
+      throw new EnrollmentError("UNRESOLVED_SELECTION", 409, err.message);
+    }
+    throw err;
+  }
   if (!selection) {
     throw new EnrollmentError(
       "NO_SELECTION",

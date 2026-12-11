@@ -2,7 +2,7 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import { classifyGate } from "@/lib/auth/session-gate";
-import { SESSION_EXPIRED_ADMIN_LOGIN_HREF } from "@/lib/auth/session-expired";
+import { adminAreaRedirect } from "@/lib/auth/gate-redirects";
 import { AdminHeader, type AdminTab } from "@/components/admin/admin-header";
 import { AdminOverview } from "@/components/admin/admin-overview";
 import { AdminReview } from "@/components/admin/admin-review";
@@ -15,7 +15,7 @@ import { AdminActivity } from "@/components/admin/admin-activity";
  * Route-level admin guard (server-side, not component-only): `/admin`
  * requires a verified session AND an `admin_roles` row. Signed-out
  * visitors go to `/admin/login` (the dedicated admin sign-in page);
- * a signed-in non-admin goes to `/dashboard` (which re-gates them).
+ * a signed-in non-admin goes to `/admin/login`.
  * The component-level access check inside `AdminReview` remains as
  * defence in depth for the review tab itself.
  *
@@ -43,9 +43,8 @@ export const Route = createFileRoute("/admin/")({
     } catch {
       throw redirect({ to: "/admin/login" });
     }
-    const decision = classifyGate(gate, "admin");
-    if (decision === "login") throw redirect({ href: SESSION_EXPIRED_ADMIN_LOGIN_HREF });
-    if (decision === "dashboard") throw redirect({ to: "/dashboard" });
+    const href = adminAreaRedirect(classifyGate(gate, "admin"));
+    if (href) throw redirect({ href });
   },
   component: AdminControlCenterPage,
 });
