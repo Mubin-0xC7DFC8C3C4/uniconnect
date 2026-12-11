@@ -57,32 +57,27 @@
  * to false — a fresh approval sends a fresh 7-day link + OTP
  * exactly as for a first-time applicant).
  *
- * ── STOP — SCHEMA BLOCKER FOR THE SUBMIT (Phase 2F, 2026-12-08) ──
- * The submit half of this flow is NOT implemented in this stage,
- * deliberately: `fac_faculty_profiles.user_id` carries a UNIQUE
- * constraint (`fac_faculty_profiles_user_id_key`, migration 0015),
- * verified empirically against PGLite with all migrations applied
- * (a second row for the same user is refused with 23505). The
- * A13-specified submit — a NEW PENDING row on the SAME user row
- * with the old REJECTED row preserved — is therefore impossible
- * against the current schema. No migration was improvised (per the
- * Phase 2F brief). What is needed, for owner authorization, is a
- * migration that drops that UNIQUE and replaces it with a partial
- * unique index admitting at most one LIVE application per user,
- * e.g. `create unique index … on fac_faculty_profiles (user_id)
- * where approval_status in ('PENDING','APPROVED','SUSPENDED')`
- * (REJECTED rows accumulate as history), plus a live-row rule for
- * the read paths that assume one row per user (`getMyProfile`,
- * `registerFaculty`'s duplicate check). Until that migration is
- * authorized and applied, the OTP gate below is complete and
- * tested, but no new faculty application can be submitted — the
- * Faculty tab keeps its current duplicate-409 behaviour, and the
- * rejection email (no link, by owner-specified contract) is
- * unchanged. The submit design is recorded in the Phase 2F report
- * (`hidden_files/phase2f-*.md`); do not wire a submit path until
- * the migration lands.
+ * ── SUBMIT (P-10 / 0029, final completion 2026-12-11) ──
+ * Migration 0029 landed: the UNIQUE is dropped and the partial
+ * unique index `uq_fac_faculty_profiles_live_user` admits at most
+ * one LIVE application per user, so the submit below is now
+ * possible. `submitFacultyReregistration` consumes the token minted
+ * by `verifyFacultyReregistrationOtp` and creates the NEW PENDING
+ * row on the SAME user row (old REJECTED row preserved, full
+ * `fac_approval_history` kept), records the ledger attempt in the
+ * same transaction (P-10 cap: 3 new attempts, consumed at submit),
+ * and enforces the cap + the M-18 pending-deletion guard. The
+ * previous "SCHEMA BLOCKER" test in
+ * `faculty-reregistration.test.ts` was replaced by submit tests when
+ * 0029 landed (a named, owner-authorized behaviour change).
  */
 import { randomBytes, randomUUID } from "node:crypto";
+import { hashPassword } from "better-auth/crypto";
+import {
+  assignReRegistrationAttempt,
+  RE_REGISTRATION_LIMIT_REACHED,
+  ReRegistrationError,
+} from "../registration/reregistration-ledger.server.ts";
 import {
   evaluateOtpAttempt,
   generateOtpCode,
@@ -96,6 +91,7 @@ import {
 import { hashOtpCode, incrementOtpAttemptAtomic } from "../otp.server.ts";
 import { generateReregistrationToken } from "../registration/reregistration-otp.server.ts";
 import {
+  consumeReregistrationToken,
   hashReregistrationToken,
   withTransaction,
   type DbPort,
@@ -116,6 +112,10 @@ export const EMAIL_SEND_FAILED = "EMAIL_SEND_FAILED";
 export const OTP_INVALID_OR_EXPIRED = "OTP_INVALID_OR_EXPIRED";
 export const OTP_ATTEMPTS_EXCEEDED = "OTP_ATTEMPTS_EXCEEDED";
 export const REREGISTRATION_TOKEN_TTL_MINUTES = 30;
+/** Generic duplicate (SEC-29): same code/status/message as any other taken email. */
+export const FACULTY_DUPLICATE_REGISTRATION = "DUPLICATE_REGISTRATION";
+export const FACULTY_DUPLICATE_REGISTRATION_MESSAGE =
+  "An account with this email already exists";
 
 /**
  * SEC-29 generic message: the ONLY thing the request step ever tells
@@ -219,7 +219,7 @@ export async function isFacultyReRegistrationEligible(
   );
   if (students.length > 0) return false;
   const admins = await db.query(
-    `select user_id from admin_roles where user_id = $1 limit 1`,
+    `select user_id from admin_roles where user_id = $1 and role = 'platform_admin' limit 1`,
     [userId],
   );
   if (admins.length > 0) return false;
@@ -539,3 +539,238 @@ export async function verifyFacultyReregistrationOtp(
   }
 }
 
+
+// ── Submit ──────────────────────────────────────────────────────────────────
+
+export type SubmitFacultyReregistrationInput = {
+  email: string;
+  /** Single-use token from `verifyFacultyReregistrationOtp`. */
+  token: string;
+  fullName: string;
+  designation: string;
+  department: string;
+  phone?: string | null;
+  password: string;
+};
+
+export type SubmitFacultyReregistrationResult = {
+  profileId: string;
+  userId: string;
+  approvalStatus: "PENDING";
+  /** Ledger attempt number (1–3, or higher after an admin grant). */
+  attemptNo: number;
+  attemptsRemaining: number;
+};
+
+const FACULTY_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function duplicate(): FacultyReregistrationError {
+  // SEC-29: the submit failure for a non-eligible email, a missing /
+  // invalid / expired / wrong-user token, or a concurrent submit is
+  // the EXACT generic duplicate — never confirming the email is
+  // rejected, never naming the violated constraint.
+  return new FacultyReregistrationError(
+    FACULTY_DUPLICATE_REGISTRATION,
+    409,
+    FACULTY_DUPLICATE_REGISTRATION_MESSAGE,
+  );
+}
+
+/**
+ * Submit a faculty re-registration (P-10 / 0029).
+ *
+ * Requires migration 0029 (the UNIQUE on
+ * `fac_faculty_profiles.user_id` is dropped; the partial unique index
+ * admits one live row per user). Everything runs in ONE transaction:
+ * user row locked `FOR UPDATE`, eligibility re-checked (all faculty
+ * profiles REJECTED, no student profile, no admin role), token
+ * consumed atomically (a missing/invalid/expired/used/wrong-user
+ * token → generic 409), ledger attempt assigned (cap → 409
+ * `RE_REGISTRATION_LIMIT_REACHED` with the "contact the admin"
+ * message — raised only after the token proved inbox ownership, so
+ * it leaks nothing new; the failed submit rolls the token consume
+ * back, so the token stays usable after an admin grant), pending
+ * deletion-request guard (M-18: a deletion request must be decided
+ * before any re-approval path), then the new PENDING profile row +
+ * history row, credential password replaced, `emailVerified` reset
+ * to false, sessions revoked, live activation OTPs consumed, and
+ * audit `FACULTY_REREGISTERED` with the previous profile id +
+ * attempt number.
+ *
+ * What does NOT carry over (same as the student flow): no host
+ * `faculty_profiles` row (a rejected applicant never had one), no
+ * assignments, no activation state. The new application goes through
+ * the normal approval flow.
+ */
+export async function submitFacultyReregistration(
+  rawInput: SubmitFacultyReregistrationInput,
+  opts: {
+    db?: DbPort;
+    tx?: (fn: (db: DbPort) => Promise<SubmitFacultyReregistrationResult>) => Promise<SubmitFacultyReregistrationResult>;
+  } = {},
+): Promise<SubmitFacultyReregistrationResult> {
+  const email = rawInput.email.trim().toLowerCase();
+  const fullName = rawInput.fullName.trim();
+  const designation = rawInput.designation.trim();
+  const department = rawInput.department.trim();
+  const phone = (rawInput.phone ?? "").trim() || null;
+  if (!FACULTY_EMAIL_RE.test(email)) {
+    throw new FacultyReregistrationError("INVALID_INPUT", 400, "Email address is not valid");
+  }
+  if (fullName.length < 2 || fullName.length > 120) {
+    throw new FacultyReregistrationError("INVALID_INPUT", 400, "Full name must be 2–120 characters");
+  }
+  if (!designation || designation.length > 100) {
+    throw new FacultyReregistrationError("INVALID_INPUT", 400, "Designation is required (max 100 characters)");
+  }
+  if (!department || department.length > 100) {
+    throw new FacultyReregistrationError("INVALID_INPUT", 400, "Department is required (max 100 characters)");
+  }
+  if (phone !== null && phone.length > 30) {
+    throw new FacultyReregistrationError("INVALID_INPUT", 400, "Phone must be at most 30 characters");
+  }
+  if (
+    typeof rawInput.password !== "string" ||
+    rawInput.password.length < 8 ||
+    rawInput.password.length > 128
+  ) {
+    throw new FacultyReregistrationError(
+      "INVALID_INPUT",
+      400,
+      "Password must be 8–128 characters",
+    );
+  }
+  // Hash OUTSIDE the transaction: scrypt is CPU-heavy and must not
+  // hold a pooled client while it runs (same trade as registerStudent).
+  const passwordHash = await hashPassword(rawInput.password);
+  const db =
+    opts.db ??
+    (await (async (): Promise<DbPort> => {
+      const { getSql } = await import("../db.ts");
+      const sql = await getSql();
+      return { query: async (text, params = []) => sql.query(text, params) };
+    })());
+  const run = opts.tx ?? withTransaction;
+  try {
+    return await run(async (tx) => {
+      const users = await tx.query(
+        `select id from "user" where lower(email) = $1 limit 1 for update`,
+        [email],
+      );
+      if (users.length === 0) throw duplicate();
+      const userId = String((users[0] as Record<string, unknown>).id);
+      // Eligibility re-checked in-transaction, under the lock: a
+      // re-registration since the token was issued must not mint a
+      // second live application.
+      if (!(await isFacultyReRegistrationEligible(tx, userId))) throw duplicate();
+      const tokenOk = await consumeReregistrationToken(tx, rawInput.token, userId);
+      if (!tokenOk) throw duplicate();
+      // M-18: a pending deletion request must be decided before any
+      // re-approval path. (Unreachable for eligible users — a
+      // deletion request requires APPROVED/SUSPENDED — but the guard
+      // is cheap and must hold even if eligibility ever widens.)
+      const pendingDeletion = await tx.query(
+        `select id from faculty_deletion_requests where user_id = $1 and status = 'pending' limit 1`,
+        [userId],
+      );
+      if (pendingDeletion.length > 0) {
+        throw new FacultyReregistrationError(
+          "DELETION_REQUEST_PENDING",
+          409,
+          "Your deletion request must be decided before you can re-register. Please contact the admin.",
+        );
+      }
+      // P-10 cap: attempt assigned in this transaction, consumed at
+      // submit. A cap refusal throws before any write below, and the
+      // token consume rolls back with it.
+      let attempt: { attemptNo: number; attemptsRemaining: number };
+      try {
+        attempt = await assignReRegistrationAttempt(tx, {
+          userId,
+          applicantKind: "faculty",
+          verificationRequestId: null,
+        });
+      } catch (err) {
+        if (err instanceof ReRegistrationError && err.code === RE_REGISTRATION_LIMIT_REACHED) {
+          throw new FacultyReregistrationError(err.code, err.status, err.message);
+        }
+        throw err;
+      }
+      // The previous (REJECTED) profile id, for the audit row.
+      const prevRows = await tx.query(
+        `select id from fac_faculty_profiles where user_id = $1 order by created_at desc, id desc limit 1`,
+        [userId],
+      );
+      const previousProfileId = String((prevRows[0] as Record<string, unknown> | undefined)?.id ?? "");
+      const profileId = randomUUID();
+      const now = new Date().toISOString();
+      await tx.query(
+        `insert into fac_faculty_profiles
+           (id, user_id, designation, department, phone, approval_status, created_at, updated_at)
+         values ($1, $2, $3, $4, $5, 'PENDING', $6, $6)`,
+        [profileId, userId, designation, department, phone, now],
+      );
+      await tx.query(
+        `insert into fac_approval_history
+           (id, faculty_profile_id, from_status, to_status, actor_user_id, reason, created_at)
+         values ($1, $2, null, 'PENDING', $3, 'Re-registered', $4)`,
+        [randomUUID(), profileId, userId, now],
+      );
+      // Ledger rows point at the application they are; a faculty
+      // re-registration has no `verification_requests` row, so the
+      // attempt row references the new profile instead via the audit
+      // row below. (The ledger's verification_request_id stays NULL
+      // for faculty attempts by design.)
+      await tx.query(
+        `update "user" set name = $2, "emailVerified" = false, "updatedAt" = $3 where id = $1`,
+        [userId, fullName, now],
+      );
+      const accountRows = await tx.query(
+        `update "account" set password = $2, "updatedAt" = $3
+          where "userId" = $1 and "providerId" = 'credential' returning id`,
+        [userId, passwordHash, now],
+      );
+      if (accountRows.length === 0) {
+        await tx.query(
+          `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
+           values ($1, $2, 'credential', $3, $4, $5, $5)`,
+          [randomUUID(), userId, userId, passwordHash, now],
+        );
+      }
+      await tx.query(`delete from "session" where "userId" = $1`, [userId]);
+      await tx.query(
+        `update otp_codes set consumed_at = now()
+          where purpose = 'activation' and consumed_at is null
+            and (user_id = $1 or identifier = $2)`,
+        [userId, email],
+      );
+      await tx.query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'FACULTY_REREGISTERED', $1, 'faculty_profile', $2, $3::jsonb, $4)`,
+        [
+          userId,
+          profileId,
+          JSON.stringify({
+            previousProfileId,
+            attemptNo: attempt.attemptNo,
+          }),
+          now,
+        ],
+      );
+      return {
+        profileId,
+        userId,
+        approvalStatus: "PENDING" as const,
+        attemptNo: attempt.attemptNo,
+        attemptsRemaining: attempt.attemptsRemaining,
+      };
+    });
+  } catch (err) {
+    if (err instanceof FacultyReregistrationError) throw err;
+    // Race backstop: a concurrent re-registration (ledger unique
+    // index, live-row index, or token consume) collides — generic
+    // duplicate, never the constraint name.
+    if (err instanceof Error && /duplicate key|unique/i.test(err.message)) throw duplicate();
+    throw err;
+  }
+}

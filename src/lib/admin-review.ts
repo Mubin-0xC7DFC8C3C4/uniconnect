@@ -37,7 +37,10 @@ import {
   type ReviewStatus,
 } from "@/lib/admin/review.functions";
 import {
+  listPendingPlacements as listPendingPlacementsFn,
   resolvePendingEnrollment as resolvePendingEnrollmentFn,
+  type ListPendingPlacementsResult,
+  type PendingPlacementReason,
   type ResolvePendingEnrollmentResult,
 } from "@/lib/admin/enrollments.functions";
 import {
@@ -48,6 +51,20 @@ import {
   type DeletionRequestDetail,
   type DeletionRequestListItem,
 } from "@/lib/admin/deletion-requests.functions";
+import {
+  getAdminAttendanceCourse as getAdminAttendanceCourseFn,
+  getAdminAttendanceOverview as getAdminAttendanceOverviewFn,
+  type AdminAttendanceCourseDetail,
+  type AdminAttendanceCourseRow,
+  type AdminAttendanceFilters,
+  type AdminAttendanceOverview,
+} from "@/lib/admin/attendance.functions";
+import {
+  getAdminReview as getAdminReviewFn,
+  listAdminReviews as listAdminReviewsFn,
+  type AdminReviewListItem,
+  type AdminReviewRecord,
+} from "@/lib/admin/review-record.functions";
 import type { ReviewDecision } from "@/lib/admin/review-decisions";
 
 export type {
@@ -65,11 +82,19 @@ export type {
 };
 export type { ReviewDecision };
 export type { ResolvePendingEnrollmentResult };
+export type { ListPendingPlacementsResult, PendingPlacementReason };
 export type {
   DecideDeletionRequestResult,
   DeletionRequestDetail,
   DeletionRequestListItem,
 };
+export type {
+  AdminAttendanceCourseDetail,
+  AdminAttendanceCourseRow,
+  AdminAttendanceFilters,
+  AdminAttendanceOverview,
+};
+export type { AdminReviewListItem, AdminReviewRecord };
 
 export async function fetchReviewQueue(
   input: GetReviewQueueInput,
@@ -164,6 +189,17 @@ export async function resolvePendingEnrollment(
   return resolvePendingEnrollmentFn({ data: { studentUserId } });
 }
 
+/**
+ * The pending-placement queue: students with a batch + section on
+ * their latest application but no enrollment in the ACTIVE session,
+ * with the derived reason (platform admin only).
+ */
+export async function fetchPendingPlacements(
+  filters: { reason?: PendingPlacementReason | "all"; limit?: number; offset?: number } = {},
+): Promise<ListPendingPlacementsResult> {
+  return listPendingPlacementsFn({ data: filters });
+}
+
 // ── Faculty account-deletion requests (Phase 2g, A8) ────────────────────────
 
 /** List deletion requests, pending first (platform admin only). */
@@ -191,4 +227,40 @@ export async function decideDeletionRequest(
   return decideDeletionRequestFn({
     data: { id, decision: input.decision, reason: input.reason ?? "" },
   });
+}
+
+// ── Admin Review records (Q-011; read-only, no migration) ──────────────────
+
+/** One Admin Review record with its audit trail (platform admin only). */
+export async function fetchAdminReview(id: string): Promise<AdminReviewRecord> {
+  return getAdminReviewFn({ data: { id } });
+}
+
+/** Review records, newest first (platform admin only). */
+export async function fetchAdminReviews(
+  input: {
+    verificationRequestId?: string;
+    reviewerId?: string;
+    decision?: string;
+    page?: number;
+  } = {},
+): Promise<{ items: AdminReviewListItem[]; page: number }> {
+  return listAdminReviewsFn({ data: input });
+}
+
+// ── Admin attendance oversight (read-only; no migration) ────────────────────
+
+/** Per-course attendance aggregates with totals (platform admin only). */
+export async function fetchAdminAttendanceOverview(
+  filters: AdminAttendanceFilters = {},
+): Promise<AdminAttendanceOverview> {
+  return getAdminAttendanceOverviewFn({ data: filters });
+}
+
+/** One course in detail: sessions + per-student summary (platform admin only). */
+export async function fetchAdminAttendanceCourse(
+  sectionCourseId: string,
+  filters: AdminAttendanceFilters = {},
+): Promise<AdminAttendanceCourseDetail> {
+  return getAdminAttendanceCourseFn({ data: { ...filters, sectionCourseId } });
 }

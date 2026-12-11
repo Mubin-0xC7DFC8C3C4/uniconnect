@@ -103,6 +103,45 @@ export const publishResults = createServerFn({ method: "POST" })
     return publishResultsImpl(context.userId, data.uploadId);
   });
 
+/** CB-2: list an upload's page pairs with their override state (admin-only). */
+export const listResultPairs = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ uploadId: asId(asRecord(data).uploadId, "upload id") }))
+  .handler(async ({ data, context }) => {
+    const { listResultPairsImpl } = await import("./pairing-rows.server");
+    const { getSql } = await import("../db.ts");
+    const sql = await getSql();
+    const db = { query: async (text: string, params: unknown[] = []) => sql.query(text, params) };
+    return listResultPairsImpl(context.userId, data.uploadId, { db });
+  });
+
+/** CB-2: per-pair audited override (admin-only, reason required). */
+export const createPairOverride = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = asRecord(data);
+    return { pairId: asId(d.pairId, "pair id"), reason: asString(d.reason) };
+  })
+  .handler(async ({ data, context }) => {
+    const { createPairOverrideImpl } = await import("./pairing-rows.server");
+    const { getSql } = await import("../db.ts");
+    const sql = await getSql();
+    const db = { query: async (text: string, params: unknown[] = []) => sql.query(text, params) };
+    return createPairOverrideImpl(context.userId, data, { db });
+  });
+
+/** 0032: void one unpublished result record (admin-only, reason required). */
+export const voidResultRecord = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = asRecord(data);
+    return { recordId: asId(d.recordId, "record id"), reason: asString(d.reason) };
+  })
+  .handler(async ({ data, context }) => {
+    const { voidResultRecordImpl } = await import("./admin.server");
+    return voidResultRecordImpl(context.userId, data);
+  });
+
 export const finalizeCgpa = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator((data: unknown) => {

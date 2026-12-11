@@ -68,8 +68,13 @@ export async function resolveFacultyStatus(
   sqlProvider: () => Promise<import("../db.ts").Sql>,
 ): Promise<FacultyStatus | null> {
   const sql = await sqlProvider();
+  // Live-row rule (P-10 / 0029): prefer the live row
+  // (PENDING/APPROVED/SUSPENDED) over a REJECTED historical row; when
+  // no live row exists, the newest row still reports its status.
   const rows = await sql.query<{ approval_status: string }>(
-    `(select approval_status from fac_faculty_profiles where user_id = $1 limit 1)
+    `(select approval_status from fac_faculty_profiles where user_id = $1
+       order by (approval_status in ('PENDING', 'APPROVED', 'SUSPENDED')) desc,
+                created_at desc, id desc limit 1)
      union all
      (select approval_status from faculty_profiles where user_id = $1 limit 1)`,
     [userId],

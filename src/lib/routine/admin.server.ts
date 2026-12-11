@@ -25,6 +25,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DbPort } from "../registration/register.server.ts";
+import { withTransaction } from "../registration/register.server.ts";
 import { requireAdmin, type JsonValue } from "../admin/control-center.server.ts";
 import {
   extractRoutinePdf,
@@ -58,6 +59,15 @@ export interface RoutineAdminDeps {
   storage?: RoutineStorage;
   extractRoutine?: (pdfPath: string) => Promise<RoutineExtraction>;
   routineDb?: RoutineDb;
+  /**
+   * Injectable transaction runner for the publish (tests). Defaults
+   * to `withTransaction` (real Postgres pool in production, PGLite
+   * fallback otherwise). Tests MUST inject a runner over their own
+   * PGLite instance — the default would write to the shared preview
+   * PGLite instead of the test DB (same rule as
+   * `activation-otp.server.ts`).
+   */
+  tx?: <T>(fn: (db: DbPort) => Promise<T>) => Promise<T>;
   /**
    * Test seam for the post-publish notification step. Defaults to the
    * real dispatcher (`notifyRoutinePublished`). The publish itself
@@ -612,6 +622,20 @@ export async function resolveRoutineConflictImpl(
  * any entry is unmatched, or while any entry has no course offering.
  * On success a new `routine_versions` row becomes the session's current
  * version; the previous current version stays in history.
+ *
+ * TRANSACTIONALITY: the five writes (version insert, current flip,
+ * entry link, upload status, audit row) run in ONE transaction. Before
+ * the fix they were five separate autocommits: a failure after the
+ * flip left the new version live for students while the upload still
+ * said `extracted`, with no audit row and no notification — and a
+ * retry then created a second version while the entries stayed linked
+ * to the orphan. The upload row is locked (`FOR UPDATE`) first, so a
+ * concurrent second publish blocks, then re-reads the committed
+ * status and reports ALREADY_PUBLISHED instead of a raw duplicate-key
+ * error. Notifications still run AFTER the transaction commits
+ * (`runNotificationBestEffort` below) — a dispatcher failure is
+ * audited as `notification.failed` and can never roll the publish
+ * back.
  */
 export async function publishRoutineImpl(
   adminUserId: string,
@@ -620,84 +644,101 @@ export async function publishRoutineImpl(
 ): Promise<{ versionNo: number; entries: number }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
-  const preview = await getRoutineUploadImpl(adminUserId, uploadId, { db });
-  const { upload, entries, validation } = preview;
-  if (upload.status === "published") {
-    throw new Error("ALREADY_PUBLISHED: this upload is already published.");
-  }
-  if (!upload.academicSessionId) {
-    throw new Error("PUBLISH_BLOCKED: no academic session is set for this upload — set one before publishing.");
-  }
-  if (entries.length === 0) {
-    throw new Error("PUBLISH_BLOCKED: this upload has no entries to publish.");
-  }
-  if (!validation.publishable) {
-    const first = validation.issues
-      .filter((i) => i.severity === "error")
-      .slice(0, 5)
-      .map((i) => i.message)
-      .join("; ");
-    throw new Error(
-      `PUBLISH_BLOCKED: ${validation.errors} error(s) remain — resolve them before publishing. ${first}`,
+  const runTx = deps.tx ?? withTransaction;
+  const result = await runTx(async (txDb) => {
+    // Serialize concurrent publishes of the same upload and make the
+    // status check see the committed state: a second publish blocks
+    // on this lock, then finds `published` and reports
+    // ALREADY_PUBLISHED. A missing upload is a 404 here, before any
+    // validation read.
+    const locked = await txDb.query(
+      `select status from routine_uploads where id = $1 for update`,
+      [uploadId],
     );
-  }
-  const unmatched = entries.filter((e) => e.matchStatus !== "matched");
-  if (unmatched.length > 0) {
-    throw new Error(
-      `PUBLISH_BLOCKED: ${unmatched.length} entr${unmatched.length === 1 ? "y is" : "ies are"} not matched — correct them before publishing. Uncertain records are never auto-published.`,
+    if (!locked[0]) throw new Error("NOT_FOUND: routine upload not found.");
+    if (String(locked[0].status) === "published") {
+      throw new Error("ALREADY_PUBLISHED: this upload is already published.");
+    }
+    // Validation reads run on the same transaction, so the guard and
+    // the writes see one consistent snapshot (a correction landing
+    // mid-publish cannot slip between the check and the flip).
+    const preview = await getRoutineUploadImpl(adminUserId, uploadId, { db: txDb });
+    const { upload, entries, validation } = preview;
+    if (!upload.academicSessionId) {
+      throw new Error("PUBLISH_BLOCKED: no academic session is set for this upload — set one before publishing.");
+    }
+    if (entries.length === 0) {
+      throw new Error("PUBLISH_BLOCKED: this upload has no entries to publish.");
+    }
+    if (!validation.publishable) {
+      const first = validation.issues
+        .filter((i) => i.severity === "error")
+        .slice(0, 5)
+        .map((i) => i.message)
+        .join("; ");
+      throw new Error(
+        `PUBLISH_BLOCKED: ${validation.errors} error(s) remain — resolve them before publishing. ${first}`,
+      );
+    }
+    const unmatched = entries.filter((e) => e.matchStatus !== "matched");
+    if (unmatched.length > 0) {
+      throw new Error(
+        `PUBLISH_BLOCKED: ${unmatched.length} entr${unmatched.length === 1 ? "y is" : "ies are"} not matched — correct them before publishing. Uncertain records are never auto-published.`,
+      );
+    }
+    const noOffering = entries.filter((e) => !e.courseOfferingId);
+    if (noOffering.length > 0) {
+      throw new Error(
+        `PUBLISH_BLOCKED: ${noOffering.length} matched entr${noOffering.length === 1 ? "y has" : "ies have"} no course offering — create the offering in Academic management first.`,
+      );
+    }
+    const maxRows = await txDb.query(
+      `select coalesce(max(version_no), 0)::int as max_no from routine_versions where academic_session_id = $1`,
+      [upload.academicSessionId],
     );
-  }
-  const noOffering = entries.filter((e) => !e.courseOfferingId);
-  if (noOffering.length > 0) {
-    throw new Error(
-      `PUBLISH_BLOCKED: ${noOffering.length} matched entr${noOffering.length === 1 ? "y has" : "ies have"} no course offering — create the offering in Academic management first.`,
+    const versionNo = (toNum(maxRows[0]?.max_no) ?? 0) + 1;
+    // Insert the new version as NOT current first, then flip current in
+    // ONE statement. The old sequence (clear-all-current, then insert)
+    // left a window with no current version — and if the insert failed
+    // (e.g. a concurrent publish won the same version_no), the session
+    // was left with NO current version at all. With the flip, a failed
+    // insert changes nothing and exactly one version is current.
+    const inserted = await txDb.query(
+      `insert into routine_versions (academic_session_id, routine_upload_id, version_no, published_by, is_current)
+       values ($1, $2, $3, $4, false) returning id`,
+      [upload.academicSessionId, uploadId, versionNo, adminUserId],
     );
-  }
-  const maxRows = await db.query(
-    `select coalesce(max(version_no), 0)::int as max_no from routine_versions where academic_session_id = $1`,
-    [upload.academicSessionId],
-  );
-  const versionNo = (toNum(maxRows[0]?.max_no) ?? 0) + 1;
-  // Insert the new version as NOT current first, then flip current in
-  // ONE statement. The old sequence (clear-all-current, then insert)
-  // left a window with no current version — and if the insert failed
-  // (e.g. a concurrent publish won the same version_no), the session
-  // was left with NO current version at all. With the flip, a failed
-  // insert changes nothing and exactly one version is current.
-  const inserted = await db.query(
-    `insert into routine_versions (academic_session_id, routine_upload_id, version_no, published_by, is_current)
-     values ($1, $2, $3, $4, false) returning id`,
-    [upload.academicSessionId, uploadId, versionNo, adminUserId],
-  );
-  const newVersionId = String(inserted[0].id);
-  await db.query(
-    `update routine_versions set is_current = (id = $2) where academic_session_id = $1`,
-    [upload.academicSessionId, newVersionId],
-  );
-  // A14 (0026): link this upload's entries to the new version. Entries
-  // are created at extraction, before any version row exists, so they
-  // start NULL; publish is the moment the link becomes knowable.
-  // Rows left NULL (e.g. an older published upload's entries, or a
-  // future re-extraction) keep working: readers derive the version via
-  // the shared routine_upload_id as before.
-  await db.query(
-    `update routine_entries set routine_version_id = $2
-      where routine_upload_id = $1 and routine_version_id is null`,
-    [uploadId, newVersionId],
-  );
-  await db.query(
-    `update routine_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
-    [uploadId, adminUserId],
-  );
-  await db.query(
-    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
-     values ($1, 'routine.published', null, 'routine_upload', $2, $3::jsonb, now())`,
-    [
-      adminUserId,
-      uploadId,
-      JSON.stringify({ versionNo, entries: entries.length, sessionId: upload.academicSessionId }),
-    ],
-  );
+    const newVersionId = String(inserted[0].id);
+    await txDb.query(
+      `update routine_versions set is_current = (id = $2) where academic_session_id = $1`,
+      [upload.academicSessionId, newVersionId],
+    );
+    // A14 (0026): link this upload's entries to the new version. Entries
+    // are created at extraction, before any version row exists, so they
+    // start NULL; publish is the moment the link becomes knowable.
+    // Rows left NULL (e.g. an older published upload's entries, or a
+    // future re-extraction) keep working: readers derive the version via
+    // the shared routine_upload_id as before.
+    await txDb.query(
+      `update routine_entries set routine_version_id = $2
+        where routine_upload_id = $1 and routine_version_id is null`,
+      [uploadId, newVersionId],
+    );
+    await txDb.query(
+      `update routine_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
+      [uploadId, adminUserId],
+    );
+    await txDb.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+       values ($1, 'routine.published', null, 'routine_upload', $2, $3::jsonb, now())`,
+      [
+        adminUserId,
+        uploadId,
+        JSON.stringify({ versionNo, entries: entries.length, sessionId: upload.academicSessionId }),
+      ],
+    );
+    return { versionNo, entries: entries.length, sessionId: upload.academicSessionId };
+  });
   // Notification AFTER the publish committed (version + upload +
   // audit rows above). Best effort only: a dispatcher failure is
   // audited as `notification.failed` and swallowed — it can never
@@ -708,16 +749,16 @@ export async function publishRoutineImpl(
     () =>
       notify(db, {
         uploadId,
-        versionNo,
-        entries: entries.length,
-        sessionId: upload.academicSessionId,
+        versionNo: result.versionNo,
+        entries: result.entries,
+        sessionId: result.sessionId,
       }),
     {
       actorUserId: adminUserId,
       targetType: "routine_upload",
       targetId: uploadId,
-      detail: `routine_published version ${versionNo}`,
+      detail: `routine_published version ${result.versionNo}`,
     },
   );
-  return { versionNo, entries: entries.length };
+  return { versionNo: result.versionNo, entries: result.entries };
 }

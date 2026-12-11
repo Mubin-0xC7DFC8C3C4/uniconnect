@@ -13,14 +13,14 @@
  * FLOW: a rejected faculty member requests a code for their email
  * (`requestFacultyReregistrationOtp` — always the generic message,
  * SEC-29) and verifies it (`verifyFacultyReregistrationOtp` —
- * returns the single-use 30-minute token once). The SUBMIT that
- * would consume that token is STOPPED on a schema blocker (see
- * `./faculty-reregistration.server.ts` header): no submit wrapper
- * exists in this stage, and no token consumer is wired.
+ * returns the single-use 30-minute token once). The SUBMIT
+ * (`submitFacultyReregistration`) consumes that token and creates
+ * the new PENDING application on the same user row (P-10 / 0029).
  */
 import { createServerFn } from "@tanstack/react-start";
 import {
   normalizeRequestResetInput,
+  normalizeSubmitFacultyReregistrationInput,
   normalizeVerifyReregistrationInput,
 } from "../registration/registration-inputs.ts";
 
@@ -115,6 +115,45 @@ export const verifyFacultyReregistrationOtp = createServerFn({ method: "POST" })
     try {
       const result = await verify(data.email, data.code);
       return { ok: true, token: result.token };
+    } catch (err) {
+      return toFailure(err);
+    }
+  });
+
+export type SubmitFacultyReregistrationFnResult =
+  | {
+      ok: true;
+      profileId: string;
+      attemptNo: number;
+      attemptsRemaining: number;
+    }
+  | FacultyReregistrationFailure;
+
+/**
+ * Submit a faculty re-registration (P-10 / 0029): consume the
+ * single-use token from `verifyFacultyReregistrationOtp` and create
+ * the new PENDING application on the same user row. 409
+ * `DUPLICATE_REGISTRATION` for a non-eligible email or a bad token
+ * (SEC-29 generic); 409 `RE_REGISTRATION_LIMIT_REACHED` when the
+ * 3-attempt cap is reached (the caller then shows "contact the
+ * admin" — the token stays usable after an admin grant).
+ */
+export const submitFacultyReregistration = createServerFn({ method: "POST" })
+  .validator((data: unknown) => normalizeSubmitFacultyReregistrationInput(data))
+  .handler(async ({ data }): Promise<SubmitFacultyReregistrationFnResult> => {
+    const { assertSameSiteRequest } = await import("@/lib/auth/isolation.server");
+    assertSameSiteRequest();
+    const { submitFacultyReregistration: submit } = await import(
+      "./faculty-reregistration.server"
+    );
+    try {
+      const result = await submit(data);
+      return {
+        ok: true,
+        profileId: result.profileId,
+        attemptNo: result.attemptNo,
+        attemptsRemaining: result.attemptsRemaining,
+      };
     } catch (err) {
       return toFailure(err);
     }

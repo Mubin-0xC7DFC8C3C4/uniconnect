@@ -6,8 +6,12 @@
  * a fresh PGLite DB and never needs a live database. Every function takes
  * the already-authenticated admin `userId` and calls `requireAdmin`,
  * which reads the role from `admin_roles` — never from a client flag.
- * A `university_moderator` is scoped to their university wherever a
- * university column exists; a `platform_admin` is unscoped.
+ * Historical note: a `university_moderator` used to be scoped to their
+ * university wherever a university column existed; a `platform_admin`
+ * is unscoped. The `university_moderator` role was removed by
+ * migration 0034 (2026-12-10); exactly one role value,
+ * `platform_admin`, remains, so no university scoping exists any more
+ * and the dead moderator comparisons were deleted.
  *
  * Nothing here invents data: every count, row and warning comes from a
  * real table. Tables that do not exist yet in a given deployment surface
@@ -486,10 +490,6 @@ export async function listStudentsImpl(
   const page = Math.max(1, Math.floor(input.page ?? 1));
   const conditions: string[] = [];
   const params: unknown[] = [];
-  if (admin.role === "university_moderator" && admin.university) {
-    params.push(admin.university);
-    conditions.push(`sp.university = $${params.length}`);
-  }
   if (status !== "all") {
     params.push(status);
     conditions.push(`sp.status = $${params.length}`);
@@ -608,13 +608,6 @@ export async function getStudentDetailImpl(
   );
   const row = rows[0];
   if (!row) throw new Error("STUDENT_NOT_FOUND: no student profile for this user.");
-  if (
-    admin.role === "university_moderator" &&
-    admin.university &&
-    (row.university as string | null) !== admin.university
-  ) {
-    throw new AdminForbiddenError();
-  }
   const requests = await db.query(
     `select id, status, submitted_at, decided_at, decision_reason, academic_selection
      from verification_requests where user_id = $1 order by submitted_at desc`,
@@ -753,13 +746,6 @@ export async function setStudentStatusImpl(
   );
   const target = targetRows[0];
   if (!target) throw new Error("STUDENT_NOT_FOUND: no student profile for this user.");
-  if (
-    admin.role === "university_moderator" &&
-    admin.university &&
-    (target.university as string | null) !== admin.university
-  ) {
-    throw new AdminForbiddenError();
-  }
   if (String(target.status) !== "suspended") {
     throw new Error(
       `STUDENT_NOT_SUSPENDED: only a suspended student can be reactivated (current status: ${String(target.status)}).`,
@@ -1130,10 +1116,6 @@ export async function listApprovalsImpl(
   const db = await resolveDb(deps);
   const admin = await requireAdmin(db, adminUserId);
   const items: ApprovalItem[] = [];
-  const modScope =
-    admin.role === "university_moderator" && admin.university
-      ? admin.university
-      : null;
 
   // Registration applications: decidable ones, decided ones, AND
   // approved-awaiting-activation ones (0020). A
@@ -1150,9 +1132,8 @@ export async function listApprovalsImpl(
      from verification_requests vr
      left join student_profiles sp on sp.user_id = vr.user_id
      where vr.status in ('pending_review','manual_review','approved','rejected','pending_email_verification')
-     ${modScope ? `and sp.university = $1` : ""}
      order by vr.submitted_at desc limit 20`,
-    modScope ? [modScope] : [],
+    [],
   );
   for (const r of regs) {
     const pending = String(r.status) === "pending_review" || String(r.status) === "manual_review";

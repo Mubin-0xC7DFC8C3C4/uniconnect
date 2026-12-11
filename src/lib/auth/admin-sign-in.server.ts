@@ -70,6 +70,16 @@
  * revocation and all `/admin` guards + `requireAdmin` stay in place as
  * defence-in-depth.
  *
+ * 3. TOTP second step (Q-006, 2026-12-11): after the role check, an
+ * admin with an ENROLLED TOTP secret must also pass the second
+ * factor (`verifyAdminSecondFactor` — RFC 6238 code or a single-use
+ * recovery code) before any session is created. An unenrolled admin
+ * is unaffected (password-only). A wrong code returns the generic
+ * invalid-credentials error; a missing code returns `TOTP_REQUIRED`
+ * so `/admin/login` can prompt for it; a lockout returns
+ * `TOTP_LOCKED`. No session, cookie, or token is ever produced
+ * before the second factor passes.
+ *
  * IMPORTABILITY: this module is written so plain `node --test` can
  * import it (explicit `.ts` extensions, no `@/` alias, no extensionless
  * relative imports) — the behaviour is proven for real in
@@ -83,6 +93,15 @@ import type { BetterAuthPlugin } from "better-auth";
 import { setSessionCookie } from "better-auth/cookies";
 import { z } from "zod";
 import { getSql } from "../db.ts";
+import {
+  TotpError,
+  verifyAdminSecondFactor,
+} from "./totp.server.ts";
+
+/** Error code the admin login page uses to prompt for the TOTP code. */
+export const ADMIN_TOTP_REQUIRED_CODE = "TOTP_REQUIRED";
+/** Error code while the TOTP step is locked after 5 failed codes. */
+export const ADMIN_TOTP_LOCKED_CODE = "TOTP_LOCKED";
 
 /** Better Auth endpoint path of the shared email sign-in (hook scope). */
 export const SHARED_SIGN_IN_PATH = "/sign-in/email";
@@ -105,31 +124,43 @@ export const ADMIN_ENTRY_POINT_MESSAGE =
 
 /** The role-lookup dependencies, injectable so tests can fake the DB. */
 export type AdminSignInDeps = {
-  /** True when `userId` holds an `admin_roles` row. Throws on lookup error. */
+  /** True when `userId` holds a `platform_admin` row. Throws on lookup error. */
   isAdminByUserId?: (userId: string) => Promise<boolean>;
-  /** True when the user with this email holds an `admin_roles` row. Throws on lookup error. */
+  /** True when the user with this email holds a `platform_admin` row. Throws on lookup error. */
   isAdminByEmail?: (email: string) => Promise<boolean>;
   /** Append-only audit write. Must throw on failure (callers catch + log). */
   audit?: (action: string, userId: string, metadata: Record<string, unknown>) => Promise<void>;
+  /**
+   * Second-factor check (Q-006 TOTP). Defaults to
+   * `verifyAdminSecondFactor` (real DB + env cipher). Returns
+   * `{ required: false }` for an unenrolled admin (password-only,
+   * unchanged); throws `TotpError` (`TOTP_REQUIRED` / `TOTP_LOCKED` /
+   * `TOTP_INVALID_CODE`) when enrolled. Injectable so tests can fake
+   * the TOTP layer without a key or a secret row.
+   */
+  verifySecondFactor?: (
+    userId: string,
+    input: { totpCode?: string | null; recoveryCode?: string | null },
+  ) => Promise<{ required: boolean }>;
 };
 
-/** True when `userId` holds an `admin_roles` row (real DB lookup). */
+/** True when `userId` holds a `platform_admin` row (real DB lookup). */
 export async function isAdminByUserId(userId: string): Promise<boolean> {
   const sql = await getSql();
   const rows = await sql.query<{ user_id: string }>(
-    `select user_id from admin_roles where user_id = $1 limit 1`,
+    `select user_id from admin_roles where user_id = $1 and role = 'platform_admin' limit 1`,
     [userId],
   );
   return rows.length > 0;
 }
 
-/** True when the user with this email holds an `admin_roles` row (real DB lookup). */
+/** True when the user with this email holds a `platform_admin` row (real DB lookup). */
 export async function isAdminByEmail(email: string): Promise<boolean> {
   const sql = await getSql();
   const rows = await sql.query<{ user_id: string }>(
     `select a.user_id from admin_roles a
         join "user" u on u.id = a.user_id
-       where lower(u.email) = lower($1) limit 1`,
+       where lower(u.email) = lower($1) and a.role = 'platform_admin' limit 1`,
     [email.trim()],
   );
   return rows.length > 0;
@@ -261,6 +292,10 @@ const adminSignInBodySchema = z.object({
   email: z.email(),
   password: z.string().min(1),
   rememberMe: z.boolean().optional(),
+  /** 6-digit TOTP code (second step, only when the admin enrolled TOTP). */
+  totpCode: z.string().optional(),
+  /** Single-use recovery code (fallback when the authenticator is lost). */
+  recoveryCode: z.string().optional(),
 });
 
 /**
@@ -402,6 +437,58 @@ export function adminSignInPlugin(deps: AdminSignInDeps = {}): BetterAuthPlugin 
               "UNAUTHORIZED",
               BASE_ERROR_CODES.INVALID_EMAIL_OR_PASSWORD,
             );
+          }
+          // Second step (Q-006 TOTP): required on every NEW admin
+          // login once the admin enrolled TOTP; an unenrolled admin
+          // signs in password-only, unchanged. The check runs AFTER
+          // the password + role checks, so a TOTP error is only ever
+          // reachable with proven-valid admin credentials. A wrong
+          // code maps to the SAME generic invalid-credentials error
+          // as a wrong password (never revealing which step failed);
+          // a missing code returns TOTP_REQUIRED so the login page
+          // can prompt for it, and a lockout returns TOTP_LOCKED.
+          // A missing TOTP_ENCRYPTION_KEY with an enrolled admin
+          // fails CLOSED (500) — sign-in must not silently drop to
+          // password-only.
+          const verifySecondFactor =
+            deps.verifySecondFactor ??
+            ((id: string, input: { totpCode?: string | null; recoveryCode?: string | null }) =>
+              verifyAdminSecondFactor(id, input));
+          try {
+            await verifySecondFactor(user.id, {
+              totpCode: ctx.body.totpCode ?? null,
+              recoveryCode: ctx.body.recoveryCode ?? null,
+            });
+          } catch (err) {
+            if (err instanceof TotpError && err.code === "TOTP_REQUIRED") {
+              throw APIError.from("UNAUTHORIZED", {
+                message: "Enter the 6-digit code from your authenticator app.",
+                code: ADMIN_TOTP_REQUIRED_CODE,
+              });
+            }
+            if (err instanceof TotpError && err.code === "TOTP_LOCKED") {
+              throw APIError.from("FORBIDDEN", {
+                message:
+                  "Too many incorrect codes — TOTP is locked for 15 minutes. Use a recovery code or wait.",
+                code: ADMIN_TOTP_LOCKED_CODE,
+              });
+            }
+            if (err instanceof TotpError) {
+              // TOTP_INVALID_CODE / TOTP_REPLAY: generic, same as a
+              // wrong password — never distinguishing the steps.
+              throw APIError.from(
+                "UNAUTHORIZED",
+                BASE_ERROR_CODES.INVALID_EMAIL_OR_PASSWORD,
+              );
+            }
+            console.error(
+              "[auth] admin TOTP check failed during admin sign-in — refusing session",
+              err,
+            );
+            throw APIError.from("INTERNAL_SERVER_ERROR", {
+              message: "Could not verify the second factor. Please try again.",
+              code: "ADMIN_TOTP_UNAVAILABLE",
+            });
           }
           const session = await ctx.context.internalAdapter.createSession(
             user.id,

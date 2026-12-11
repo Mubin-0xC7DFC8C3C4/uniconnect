@@ -374,9 +374,9 @@ out-of-band SQL seed run by the operator in the Neon console.
    from "user"
    where email = '<admin personal email>';
    ```
-   The `CHECK` constraint enforces the shape: a `platform_admin`
-   must have `university IS NULL`; a `university_moderator` must
-   have exactly one university.
+   The `CHECK` constraint admits `platform_admin` only
+   (`0034_moderator_removal.sql`): the `university_moderator` role
+   was removed 2026-12-10 and no moderator row can exist.
 3. Verify (same SQL Editor):
    ```sql
    select u.email, r.role, r.university, r.granted_at

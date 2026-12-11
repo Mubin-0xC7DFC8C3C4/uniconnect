@@ -52,7 +52,6 @@ add('GET', '/faculty/deletion-request', async ({ deps, principal }) => ok(await 
 
 /* ---- Dashboard & courses ---- */
 add('GET', '/faculty/dashboard', async ({ deps, principal, req }) => ok(await courses.weeklyDashboard(deps, principal, req.query)));
-add('GET', '/faculty/routine.csv', async ({ deps, principal }) => csv(await courses.routineCsv(deps, principal)));
 add('GET', '/faculty/routine', async ({ deps, principal }) => ok(await routineRead.getMyFacultyRoutine(deps, principal)));
 add('GET', '/faculty/results', async ({ deps, principal }) => ok(await resultSummary.getMyFacultyResults(deps, principal)));
 add('GET', '/faculty/courses', async ({ deps, principal }) => ok(await courses.listMyCourses(deps, principal)));

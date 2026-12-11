@@ -1,20 +1,20 @@
 /**
- * Faculty re-registration OTP gate (Phase 2F: A13).
+ * Faculty re-registration OTP gate (Phase 2F: A13) + submit (P-10 / 0029).
  *
  * The OTP gate mirrors the student flow (0021, H1): a rejected
  * faculty member requests a code for their email (always the same
  * generic message, SEC-29), verifies it (6-digit code, 10-min TTL,
  * 5 attempts, single-use) and receives a single-use 30-minute token.
  *
- * STOP — SCHEMA BLOCKER FOR THE SUBMIT (2026-12-08): the submit
- * half is NOT implemented in this stage. `fac_faculty_profiles.
- * user_id` is UNIQUE (migration 0015, `fac_faculty_profiles_
- * user_id_key`), verified empirically below — a NEW PENDING row on
- * the same user row is impossible without a migration, and no
- * migration was improvised. The last test in this file pins that
- * blocker so a future migration flips it loudly. The OTP gate in
- * this file needs no schema change (it reuses `otp_codes` purpose
- * `'reregistration'` + the generic `reregistration_tokens` table).
+ * SUBMIT (P-10 / 0029, 2026-12-11): migration 0029 dropped the
+ * UNIQUE on `fac_faculty_profiles.user_id` and replaced it with the
+ * partial unique index for live applications only, so the submit now
+ * creates a NEW PENDING row on the same user row (old REJECTED row
+ * preserved) and records the ledger attempt in the same transaction.
+ * The old "SCHEMA BLOCKER" test that pinned the UNIQUE refusal was
+ * removed when 0029 landed — a named, owner-authorized behaviour
+ * change (P-10 plan), not a weakening: the refusal it pinned no
+ * longer exists by design.
  *
  * Real PGLite (all migrations applied) via an injected transaction
  * runner. Synthetic data only; the real application c25b3803 is
@@ -28,10 +28,13 @@ import { createTestPglite, type TestPglite } from "../test-pglite.ts";
 import { hashReregistrationToken } from "../registration/register.server.ts";
 import {
   __resetRateLimitsForTests,
+  FACULTY_DUPLICATE_REGISTRATION,
+  FACULTY_DUPLICATE_REGISTRATION_MESSAGE,
   FACULTY_REREGISTRATION_GENERIC_MESSAGE,
   FacultyReregistrationError,
   isFacultyReRegistrationEligible,
   requestFacultyReregistrationOtp,
+  submitFacultyReregistration,
   verifyFacultyReregistrationOtp,
   type DbPort,
 } from "./faculty-reregistration.server.ts";
@@ -466,45 +469,216 @@ describe("faculty re-registration OTP verify step (A13)", () => {
   });
 });
 
-describe("faculty re-registration submit — SCHEMA BLOCKER (A13)", () => {
+/** Run the OTP step for the rejected faculty member and return the single-use token. */
+async function obtainReregistrationToken(email: string): Promise<string> {
+  const sent: EmailMessage[] = [];
+  const code = await requestCode(email, sent, "10.9.9.7");
+  const verified = await verifyFacultyReregistrationOtp(email, code, {
+    db: plainDb(),
+    tx,
+  });
+  assert.equal(verified.ok, true);
+  assert.match(verified.token, /^[A-Za-z0-9_-]{43}$/);
+  return verified.token;
+}
+
+function submitInput(overrides: Record<string, unknown> = {}): import("./faculty-reregistration.server.ts").SubmitFacultyReregistrationInput {
+  return {
+    email: REJECTED_EMAIL,
+    token: "",
+    fullName: "Rejected Faculty",
+    designation: "Lecturer",
+    department: "CSE",
+    phone: "01700000001",
+    password: "NewFacultyPass1",
+    ...overrides,
+  } as import("./faculty-reregistration.server.ts").SubmitFacultyReregistrationInput;
+}
+
+describe("faculty re-registration submit (P-10 / 0029)", () => {
   beforeEach(() => {
     __resetRateLimitsForTests();
     return seed();
   });
 
-  it("BLOCKED: a second fac_faculty_profiles row for the same user is refused by the UNIQUE constraint", async () => {
-    // A13 as specified needs a NEW PENDING row on the same user row
-    // with the old REJECTED row preserved. Migration 0015 declares
-    // `user_id text not null unique` on fac_faculty_profiles, so the
-    // insert below must fail — this test PINS the blocker. When the
-    // owner authorizes the migration (drop the UNIQUE, add a partial
-    // unique index for live applications only), this test MUST start
-    // failing, and that failure is the signal to implement + test the
-    // submit (`reregisterRejectedFaculty`: same user row, new PENDING
-    // row, old REJECTED preserved, no host row/assignments carried,
-    // generic 409 for other states).
+  it("submit creates a NEW PENDING row, preserves the REJECTED row, records attempt 1", async () => {
+    const token = await obtainReregistrationToken(REJECTED_EMAIL);
+    const result = await submitFacultyReregistration(
+      submitInput({ token }),
+      { db: plainDb(), tx },
+    );
+    assert.equal(result.approvalStatus, "PENDING");
+    assert.equal(result.attemptNo, 1);
+    assert.equal(result.attemptsRemaining, 2);
+    assert.equal(result.userId, REJECTED_USER);
+    // Two rows for the same user now exist: the live PENDING one and
+    // the REJECTED history row. The old UNIQUE is gone by design.
+    assert.equal(
+      await count(`select count(*)::int as n from fac_faculty_profiles where user_id = $1`, [
+        REJECTED_USER,
+      ]),
+      2,
+    );
+    const live = await row(
+      `select approval_status from fac_faculty_profiles where user_id = $1
+        order by (approval_status in ('PENDING','APPROVED','SUSPENDED')) desc, created_at desc limit 1`,
+      [REJECTED_USER],
+    );
+    assert.equal(live?.approval_status, "PENDING");
+    const history = await row(
+      `select count(*)::int as n from fac_approval_history where faculty_profile_id = $1 and to_status = 'PENDING'`,
+      [result.profileId],
+    );
+    assert.equal(history?.n, 1);
+    // Ledger: exactly one attempt row, attempt 1, faculty kind.
+    assert.equal(
+      await count(
+        `select count(*)::int as n from re_registration_attempts where user_id = $1 and applicant_kind = 'faculty' and attempt_no = 1`,
+        [REJECTED_USER],
+      ),
+      1,
+    );
+    // Credential password replaced, sessions revoked, email unverified.
+    const account = await row(
+      `select password from "account" where "userId" = $1 and "providerId" = 'credential'`,
+      [REJECTED_USER],
+    );
+    assert.notEqual(account?.password, undefined);
+    assert.equal(
+      await count(`select count(*)::int as n from "session" where "userId" = $1`, [REJECTED_USER]),
+      0,
+      "sessions must be revoked on re-registration",
+    );
+    const user = await row(`select "emailVerified" from "user" where id = $1`, [REJECTED_USER]);
+    assert.equal(user?.emailVerified, false);
+    const audit = await row(
+      `select metadata from audit_logs where action = 'FACULTY_REREGISTERED' and target_user_id = $1`,
+      [REJECTED_USER],
+    );
+    assert.ok(audit, "FACULTY_REREGISTERED audit row must exist");
+    assert.equal(
+      (audit?.metadata as { previousProfileId: string }).previousProfileId,
+      REJECTED_PROFILE,
+    );
+  });
+
+  it("a second live row is refused while the first is PENDING (live-row index)", async () => {
+    const token = await obtainReregistrationToken(REJECTED_EMAIL);
+    await submitFacultyReregistration(submitInput({ token }), { db: plainDb(), tx });
+    // A direct second live insert for the same user is refused by the
+    // partial unique index — the backstop for the live-row rule.
     let caught: unknown = null;
     try {
       await t.sql.query(
         `insert into fac_faculty_profiles (id, user_id, designation, department, phone, approval_status, created_at, updated_at)
-         values ('fp-second', $1, 'Faculty', 'CSE', null, 'PENDING', now(), now())`,
+         values ('fp-third', $1, 'Faculty', 'CSE', null, 'APPROVED', now(), now())`,
         [REJECTED_USER],
       );
     } catch (err) {
       caught = err;
     }
-    assert.ok(caught instanceof Error, "the second row must be refused");
-    assert.match(
-      (caught as Error).message,
-      /duplicate key value violates unique constraint "fac_faculty_profiles_user_id_key"/,
+    assert.ok(caught instanceof Error);
+    assert.match((caught as Error).message, /uq_fac_faculty_profiles_live_user/);
+  });
+
+  it("bad token: generic 409 DUPLICATE_REGISTRATION, no new profile, nothing changed", async () => {
+    let caught: unknown = null;
+    try {
+      await submitFacultyReregistration(submitInput({ token: "bogus-token" }), {
+        db: plainDb(),
+        tx,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assertFacultyError(caught, FACULTY_DUPLICATE_REGISTRATION, 409);
+    assert.equal((caught as FacultyReregistrationError).message, FACULTY_DUPLICATE_REGISTRATION_MESSAGE);
+    assert.equal(
+      await count(`select count(*)::int as n from fac_faculty_profiles where user_id = $1`, [
+        REJECTED_USER,
+      ]),
+      1,
     );
+  });
+
+  it("cap reached (3 ledger attempts): 409 RE_REGISTRATION_LIMIT_REACHED, token NOT consumed", async () => {
+    // Seed the ledger with attempts 1–3 (three prior re-registrations,
+    // all rejected again) — the cap is enforced at submit time.
+    await t.sql.query(
+      `insert into re_registration_attempts (id, user_id, applicant_kind, attempt_no, created_at)
+       values ('att-1', $1, 'faculty', 1, now()), ('att-2', $1, 'faculty', 2, now()), ('att-3', $1, 'faculty', 3, now())`,
+      [REJECTED_USER],
+    );
+    const token = await obtainReregistrationToken(REJECTED_EMAIL);
+    let caught: unknown = null;
+    try {
+      await submitFacultyReregistration(submitInput({ token }), { db: plainDb(), tx });
+    } catch (err) {
+      caught = err;
+    }
+    assertFacultyError(caught, "RE_REGISTRATION_LIMIT_REACHED", 409);
+    assert.equal(
+      await count(`select count(*)::int as n from fac_faculty_profiles where user_id = $1`, [
+        REJECTED_USER,
+      ]),
+      1,
+      "no new profile row on a cap-refused submit",
+    );
+    // The failed submit rolled the token consume back: the token is
+    // still live, so an admin grant + retry can use it.
     assert.equal(
       await count(
-        `select count(*)::int as n from fac_faculty_profiles where user_id = $1`,
+        `select count(*)::int as n from reregistration_tokens where user_id = $1 and consumed_at is null`,
         [REJECTED_USER],
       ),
       1,
-      "exactly the original REJECTED row survives",
     );
+  });
+
+  it("admin grant of one extra attempt lets the 4th submit through (attempt 4)", async () => {
+    const { grantExtraReRegistrationAttempt } = await import(
+      "../registration/reregistration-ledger.server.ts"
+    );
+    await t.sql.query(
+      `insert into re_registration_attempts (id, user_id, applicant_kind, attempt_no, created_at)
+       values ('att-1', $1, 'faculty', 1, now()), ('att-2', $1, 'faculty', 2, now()), ('att-3', $1, 'faculty', 3, now())`,
+      [REJECTED_USER],
+    );
+    const granted = await grantExtraReRegistrationAttempt(
+      ADMIN_USER,
+      { userId: REJECTED_USER, applicantKind: "faculty", reason: "ID was misread at first review" },
+      { db: plainDb(), tx },
+    );
+    assert.equal(granted.attemptsRemaining, 1);
+    const audit = await row(
+      `select metadata from audit_logs where action = 're_registration.grant_extra_attempt' and target_user_id = $1`,
+      [REJECTED_USER],
+    );
+    assert.ok(audit, "grant must be audited");
+    const token = await obtainReregistrationToken(REJECTED_EMAIL);
+    const result = await submitFacultyReregistration(submitInput({ token }), {
+      db: plainDb(),
+      tx,
+    });
+    assert.equal(result.attemptNo, 4);
+    assert.equal(result.attemptsRemaining, 0);
+  });
+
+  it("non-admin cannot grant an extra attempt (403)", async () => {
+    const { grantExtraReRegistrationAttempt } = await import(
+      "../registration/reregistration-ledger.server.ts"
+    );
+    let caught: unknown = null;
+    try {
+      await grantExtraReRegistrationAttempt(
+        REJECTED_USER,
+        { userId: REJECTED_USER, applicantKind: "faculty", reason: "please" },
+        { db: plainDb() },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof Error);
+    assert.equal((caught as { status?: number }).status, 403);
   });
 });

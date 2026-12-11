@@ -26,10 +26,15 @@
  * - Offerings are NEVER auto-created and never invented: a link
  *   requires an existing `course_offerings` row, and a missing one
  *   fails with a clear error naming it (§6.2, §7.2).
- * - `short_form` is NEVER auto-derived from a name (D-1, open): it is
+ * - `short_form` is NEVER auto-derived from a name (Q-002, owner
+ *   decision 2026-12-10 — verified-only Faculty Initial): it is
  *   admin-assigned at approval, or NULL (routine matching then
  *   reports `unknown_faculty` for that person's classes until it is
- *   set). A colliding short form is a 409, never a silent overwrite.
+ *   set). No verified mapping document has been supplied, so there is
+ *   no mapping source to read from — Initial stays unset unless the
+ *   admin supplies it at approval; no placeholder is ever generated
+ *   from a name or email. A colliding short form is a 409, never a
+ *   silent overwrite.
  * - `department_id` is resolved from the module free-text department
  *   against `departments.code`/`name` (case-insensitive); when no
  *   reliable mapping exists the host row is created with
@@ -161,7 +166,7 @@ export interface FacProfileForHost {
 }
 
 /**
- * Validate an admin-assigned short form (D-1): 2–4 letters with an
+ * Validate an admin-assigned short form (Q-002, verified-only): 2–4 letters with an
  * optional trailing digit, stored upper-case. Returns null when the
  * admin left it blank (NULL on the host row — never auto-derived).
  * A short form already held by ANOTHER faculty member is a 409.
@@ -365,6 +370,17 @@ export async function linkSectionCourseToOffering(
     if (other) throw conflict('That course offering is already linked to another assignment — unlink it there first');
     const fac: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [course.faculty_profile_id]);
     if (!fac) throw notFound('Faculty profile not found');
+    // CB-5: linking must never resurrect a suspended (or pending /
+    // rejected) faculty member. The host upsert below hardcodes
+    // APPROVED, so without this guard a link would flip the host
+    // `faculty_profiles` row SUSPENDED → APPROVED, wipe the
+    // suspension reason, and reactivate the `faculty_assignments`
+    // row — while the module profile stays SUSPENDED. Reinstatement
+    // belongs exclusively to `decideFaculty` (SUSPENDED → APPROVED
+    // transition, with history + reactivation); a link for a
+    // non-approved faculty member is refused with 409, mirroring the
+    // guard in `adminCreateAssignment` (courses.ts).
+    if (fac.approval_status !== 'APPROVED') throw conflict('Courses can only be linked for approved faculty');
     const host = await upsertHostFacultyProfile(tx, {
       facProfile: fac as FacProfileForHost,
       adminUserId: admin.userId,

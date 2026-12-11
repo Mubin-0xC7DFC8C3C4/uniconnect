@@ -3,7 +3,7 @@ import { conflict, forbidden, notFound, validation } from '../domain/errors.ts';
 import { oneOf, str } from '../domain/validation.ts';
 import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
-import { mapProfile, requireAdmin } from './guards.ts';
+import { mapProfile, requireAdmin, getLiveFacultyProfileRow } from './guards.ts';
 import { sendFacultyActivationEmail, sendFacultyRejectionEmail } from '../activation.server.ts';
 import { upsertHostFacultyProfile } from './linking.ts';
 
@@ -50,7 +50,9 @@ export async function registerFaculty(deps: Deps, body: unknown) {
 }
 
 export async function getMyProfile(deps: Deps, userId: string) {
-  const row = await deps.db.get('SELECT * FROM fac_faculty_profiles WHERE user_id = ?', [userId]);
+  // Live-row rule (P-10 / 0029): never a bare `WHERE user_id = ?` —
+  // a rejected historical row must not shadow the live profile.
+  const row = await getLiveFacultyProfileRow(deps.db, userId);
   if (!row) throw notFound('No faculty profile');
   const user = await deps.identity.getUserSummary(userId);
   return { ...mapProfile(row), fullName: user?.fullName ?? null, email: user?.email ?? null };
@@ -95,7 +97,7 @@ const TRANSITIONS: Record<string, string[]> = { PENDING: ['APPROVED', 'REJECTED'
 
 export interface DecideFacultyOptions {
   /**
-   * Admin-assigned faculty short form (D-1, Phase 1 final update §6.4):
+   * Admin-assigned faculty short form (Q-002 verified-only, Phase 1 final update §6.4):
    * 2–4 letters + optional trailing digit, e.g. SAS. Only used on
    * APPROVE, for the host `faculty_profiles` row. Blank/absent means
    * NULL — NEVER auto-derived from a name. A colliding short form
@@ -127,6 +129,23 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     const row: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
     if (!row) throw notFound('Faculty profile not found');
     if (!TRANSITIONS[row.approval_status]?.includes(decision)) throw conflict(`Cannot change status from ${row.approval_status} to ${decision}`);
+    // Q-012 / M-18 (D-C10): a PENDING account-deletion request cannot
+    // be bypassed by an unrelated re-approval. APPROVE while a request
+    // is pending is refused (409) until an admin decides the request
+    // itself — approve (anonymize) or reject (reactivate) — in the
+    // Control Center. SUSPENDED/REJECTED decisions are unaffected:
+    // suspending a requester changes nothing about the pending
+    // request, and a rejection never reaches here (no outgoing
+    // transitions from REJECTED).
+    if (decision === 'APPROVED') {
+      const pendingDeletion: any = await tx.get(
+        `SELECT id FROM faculty_deletion_requests WHERE faculty_profile_id = ? AND status = 'pending' LIMIT 1`,
+        [profileId],
+      );
+      if (pendingDeletion) {
+        throw conflict('This faculty member has a pending account-deletion request — decide the deletion request first; re-approval cannot bypass it');
+      }
+    }
     // optimistic guard: only update if status is still what we read (double-click / two admins)
     const r = await tx.run('UPDATE fac_faculty_profiles SET approval_status=?, reviewed_by=?, reviewed_at=?, review_reason=?, updated_at=? WHERE id=? AND approval_status=?',
       [decision, admin.userId, now, reason, now, profileId, row.approval_status]);

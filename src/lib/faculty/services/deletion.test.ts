@@ -316,11 +316,16 @@ describe("faculty account-deletion request (Phase 2g)", () => {
     assert.equal(Number(entries.rows[0].n), 1, "marks-sheet entry was touched");
 
     // A second request from the same (now suspended) account is refused.
+    // Q-012 (owner decision 2026-12-10) changed the refusal code: a
+    // SUSPENDED member now passes the submission guard (they may
+    // submit for case-by-case review), so the duplicate-pending check
+    // refuses with 409 instead of the old guard's 403. The refusal
+    // itself — no second row — is unchanged.
     const second = await h.call("POST", "/faculty/deletion-request", f.userId, {
       password: PASSWORD,
       confirmation: DELETION_CONFIRMATION_TEXT,
     });
-    assert.equal(second.status, 403, `second request: expected 403, got ${second.status}`);
+    assert.equal(second.status, 409, `second request: expected 409, got ${second.status}`);
   });
 
   it("refuses a second PENDING request (409) when the profile is APPROVED again", async () => {
@@ -393,5 +398,67 @@ describe("faculty account-deletion request (Phase 2g)", () => {
       [bareId],
     );
     assert.equal(await identity.verifyPassword!(bareId, PASSWORD), false);
+  });
+
+  it("accepts a deletion request from an already-SUSPENDED faculty member (Q-012, case-by-case review)", async () => {
+    const f = await h.makeFaculty("Suspended Requester");
+    const suspended = await h.call("POST", `/admin/faculty/${f.profileId}/suspend`, "admin-1", { reason: "Under review" });
+    assert.equal(suspended.status, 200, JSON.stringify(suspended.json));
+    const before = await h.pg.query<{ n: string }>(
+      `select count(*) as n from fac_approval_history where faculty_profile_id = $1 and from_status = 'APPROVED' and to_status = 'SUSPENDED'`,
+      [f.profileId],
+    );
+    assert.equal(Number(before.rows[0].n), 1, "the admin suspension wrote one APPROVED->SUSPENDED row");
+    const r = await h.call("POST", "/faculty/deletion-request", f.userId, {
+      password: PASSWORD,
+      confirmation: DELETION_CONFIRMATION_TEXT,
+      reason: "Leaving while suspended",
+    });
+    assert.equal(r.status, 201, `expected 201, got ${r.status}: ${JSON.stringify(r.json)}`);
+    assert.equal((r.json as { status: string }).status, "pending");
+    const prof = await h.pg.query<{ approval_status: string }>(
+      `select approval_status from fac_faculty_profiles where id = $1`,
+      [f.profileId],
+    );
+    assert.equal(prof.rows[0].approval_status, "SUSPENDED", "the request does not change the suspension");
+    const after = await h.pg.query<{ n: string }>(
+      `select count(*) as n from fac_approval_history where faculty_profile_id = $1 and from_status = 'APPROVED' and to_status = 'SUSPENDED'`,
+      [f.profileId],
+    );
+    assert.equal(Number(after.rows[0].n), 1, "no duplicate APPROVED->SUSPENDED history row for an already-suspended profile");
+    const reqs = await h.pg.query<{ n: string }>(
+      `select count(*) as n from faculty_deletion_requests where user_id = $1 and status = 'pending'`,
+      [f.userId],
+    );
+    assert.equal(Number(reqs.rows[0].n), 1);
+    const audit = await h.pg.query<{ n: string }>(
+      `select count(*) as n from audit_logs where action = 'FACULTY_DELETION_REQUESTED' and actor_user_id = $1`,
+      [f.userId],
+    );
+    assert.equal(Number(audit.rows[0].n), 1, "the suspended submission is audited");
+  });
+
+  it("re-approval while a deletion request is pending is refused (M-18/D-C10) and cannot bypass it", async () => {
+    const f = await h.makeFaculty("Bypass Attempt");
+    const r = await h.call("POST", "/faculty/deletion-request", f.userId, {
+      password: PASSWORD,
+      confirmation: DELETION_CONFIRMATION_TEXT,
+      reason: "Leaving the university",
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    // The requester is SUSPENDED by the request itself; an unrelated
+    // re-approval must not resurrect the account while it is pending.
+    const reapprove = await h.call("POST", `/admin/faculty/${f.profileId}/approve`, "admin-1", {});
+    assert.equal(reapprove.status, 409, `expected 409, got ${reapprove.status}: ${JSON.stringify(reapprove.json)}`);
+    const prof = await h.pg.query<{ approval_status: string }>(
+      `select approval_status from fac_faculty_profiles where id = $1`,
+      [f.profileId],
+    );
+    assert.equal(prof.rows[0].approval_status, "SUSPENDED");
+    const reqs = await h.pg.query<{ status: string }>(
+      `select status from faculty_deletion_requests where user_id = $1`,
+      [f.userId],
+    );
+    assert.equal(reqs.rows[0].status, "pending", "the request is untouched by the refused re-approval");
   });
 });

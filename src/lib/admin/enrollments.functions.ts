@@ -12,9 +12,18 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
 import type { RateLimitOptions } from "@/lib/rate-limit.server";
-import type { ResolvePendingEnrollmentResult } from "./enrollments.server";
+import type {
+  ListPendingPlacementsResult,
+  PendingPlacementReason,
+  ResolvePendingEnrollmentResult,
+} from "./enrollments.server";
 
-export type { ResolvePendingEnrollmentResult } from "./enrollments.server";
+export type {
+  ListPendingPlacementsResult,
+  PendingPlacementItem,
+  PendingPlacementReason,
+  ResolvePendingEnrollmentResult,
+} from "./enrollments.server";
 
 /** The sensitive-endpoint limit (60/hr), per IP and per admin user. */
 const ADMIN_ENROLLMENT_RESOLVE_LIMIT: RateLimitOptions = {
@@ -50,4 +59,33 @@ export const resolvePendingEnrollment = createServerFn({ method: "POST" })
     await checkResolveRateLimit(context.userId);
     const { resolvePendingEnrollmentImpl } = await import("./enrollments.server");
     return resolvePendingEnrollmentImpl(data, context.userId);
+  });
+
+/**
+ * List the pending-placement queue: students whose latest
+ * application carries a batch + section but who hold no enrollment
+ * in the ACTIVE session, with the derived reason
+ * (`no_active_session` / `no_offerings` / `unresolved`). Read-only;
+ * no rate limit (a GET list, like the other admin queues). 403
+ * without an admin role.
+ */
+export const listPendingPlacements = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = (data ?? {}) as Record<string, unknown>;
+    const reason = typeof d.reason === "string" ? d.reason : "all";
+    if (reason !== "all" && reason !== "no_active_session" && reason !== "no_offerings" && reason !== "unresolved") {
+      throw new Error("INVALID_INPUT: unknown pending-placement reason filter.");
+    }
+    const limit = Number(d.limit);
+    const offset = Number(d.offset);
+    return {
+      reason: reason as "all" | PendingPlacementReason,
+      limit: Number.isFinite(limit) ? Math.trunc(limit) : undefined,
+      offset: Number.isFinite(offset) ? Math.trunc(offset) : undefined,
+    };
+  })
+  .handler(async ({ data, context }): Promise<ListPendingPlacementsResult> => {
+    const { listPendingPlacementsImpl } = await import("./enrollments.server");
+    return listPendingPlacementsImpl(context.userId, data);
   });

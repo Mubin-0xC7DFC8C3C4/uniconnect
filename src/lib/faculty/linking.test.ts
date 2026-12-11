@@ -426,6 +426,54 @@ describe("explicit link / unlink (A2, D-5)", () => {
     const r = await h.call("POST", `/admin/assignments/${scId}/link`, "admin-1", { courseOfferingId: "o1" });
     assert.equal(r.status, 409, JSON.stringify(r.json));
   });
+
+  it("CB-5: linking refuses a SUSPENDED faculty member and does not resurrect them host-side", async () => {
+    const f = await h.makeFaculty("Suspended Link Teacher");
+    await h.approve(f.profileId, { shortForm: "SLT" });
+    const suspended = await h.call("POST", `/admin/faculty/${f.profileId}/suspend`, "admin-1", { reason: "Investigating a complaint" });
+    assert.equal(suspended.status, 200, JSON.stringify(suspended.json));
+    // The suspension mirrored host-side: host profile SUSPENDED and
+    // any assignment deactivated. The link must not undo any of it.
+    const hostBefore = await h.pg.query<{ approval_status: string; review_reason: string | null }>(
+      `select approval_status, review_reason from faculty_profiles where user_id = $1`,
+      [f.userId],
+    );
+    assert.equal(hostBefore.rows[0].approval_status, "SUSPENDED");
+    assert.equal(hostBefore.rows[0].review_reason, "Investigating a complaint");
+    const scId = await seedUnlinked(f.profileId);
+    const r = await h.call("POST", `/admin/assignments/${scId}/link`, "admin-1", { courseOfferingId: "o1" });
+    assert.equal(r.status, 409, JSON.stringify(r.json));
+    assert.match((r.json as { error: { message: string } }).error.message, /only be linked for approved faculty/i);
+    // Host state unchanged: still SUSPENDED, reason intact, no
+    // assignment created or reactivated, offering unpointed.
+    const hostAfter = await h.pg.query<{ approval_status: string; review_reason: string | null }>(
+      `select approval_status, review_reason from faculty_profiles where user_id = $1`,
+      [f.userId],
+    );
+    assert.equal(hostAfter.rows[0].approval_status, "SUSPENDED");
+    assert.equal(hostAfter.rows[0].review_reason, "Investigating a complaint");
+    const fa = await h.pg.query<{ n: number }>(
+      `select count(*)::int as n from faculty_assignments where course_offering_id = 'o1'`,
+    );
+    assert.equal(fa.rows[0].n, 0, "no assignment row may be created by a refused link");
+    const offering = await h.pg.query<{ faculty_profile_id: string | null }>(
+      `select faculty_profile_id from course_offerings where id = 'o1'`,
+    );
+    assert.equal(offering.rows[0].faculty_profile_id, null);
+    const sc = await h.pg.query<{ course_offering_id: string | null }>(
+      `select course_offering_id from fac_section_courses where id = $1`,
+      [scId],
+    );
+    assert.equal(sc.rows[0].course_offering_id, null);
+  });
+
+  it("CB-5: linking refuses a PENDING faculty member (never approved)", async () => {
+    const f = await h.makeFaculty("Pending Link Teacher");
+    const scId = await seedUnlinked(f.profileId);
+    const r = await h.call("POST", `/admin/assignments/${scId}/link`, "admin-1", { courseOfferingId: "o1" });
+    assert.equal(r.status, 409, JSON.stringify(r.json));
+    assert.match((r.json as { error: { message: string } }).error.message, /only be linked for approved faculty/i);
+  });
 });
 
 describe("host faculty_profiles on approval (A3)", () => {
@@ -540,5 +588,48 @@ describe("host faculty_profiles on approval (A3)", () => {
     assert.equal((r.json as { hostProfileId: string | null }).hostProfileId, null);
     const host = await h.pg.query(`select id from faculty_profiles where user_id = $1`, [f.userId]);
     assert.equal(host.rows.length, 0);
+  });
+});
+
+describe("faculty short form is verified-only (Q-002)", () => {
+  let h: Awaited<ReturnType<typeof makeHarness>>;
+  beforeEach(async () => {
+    h = await makeHarness();
+  });
+
+  async function hostShortForm(userId: string): Promise<string | null> {
+    const rows = await h.pg.query<{ short_form: string | null }>(
+      `select short_form from faculty_profiles where user_id = $1`,
+      [userId],
+    );
+    return rows.rows[0]?.short_form ?? null;
+  }
+
+  it("approval without a short form leaves Initial NULL — never derived from the name or email", async () => {
+    // A name whose initials would be trivially derivable (SAS) must
+    // NOT produce one: no verified mapping document has been supplied.
+    const f = await h.makeFaculty("Sara Ahmed Siddiqui");
+    await h.approve(f.profileId);
+    assert.equal(await hostShortForm(f.userId), null);
+  });
+
+  it("an admin-supplied short form is stored upper-cased; a blank one stays NULL", async () => {
+    const f = await h.makeFaculty("Lowercase Teacher");
+    await h.approve(f.profileId, { shortForm: "sas" });
+    assert.equal(await hostShortForm(f.userId), "SAS");
+    const g = await h.makeFaculty("Blank Teacher");
+    await h.approve(g.profileId, { shortForm: "   " });
+    assert.equal(await hostShortForm(g.userId), null);
+  });
+
+  it("re-approval without a short form preserves the existing Initial (never clears or re-derives it)", async () => {
+    const f = await h.makeFaculty("Preserve Teacher");
+    await h.approve(f.profileId, { shortForm: "PRV" });
+    assert.equal(await hostShortForm(f.userId), "PRV");
+    const suspended = await h.call("POST", `/admin/faculty/${f.profileId}/suspend`, "admin-1", { reason: "Temporary" });
+    assert.equal(suspended.status, 200, JSON.stringify(suspended.json));
+    const reinstated = await h.call("POST", `/admin/faculty/${f.profileId}/approve`, "admin-1", {});
+    assert.equal(reinstated.status, 200, JSON.stringify(reinstated.json));
+    assert.equal(await hostShortForm(f.userId), "PRV");
   });
 });

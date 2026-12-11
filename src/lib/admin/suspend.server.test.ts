@@ -91,9 +91,9 @@ describe("suspendStudentImpl — happy path", () => {
     assert.equal(metadata.reason, null);
   });
 
-  it("university_moderator suspends a student of their own university", async () => {
+  it("platform_admin suspends an active student of any university (no scoping)", async () => {
     const { db } = fakeDb({
-      admin: { role: "university_moderator", university: "Metropolitan University" },
+      admin: { role: "platform_admin", university: null },
     });
     const result = await suspendStudentImpl(input(), "admin-1", { db });
     assert.equal(result.status, "suspended");
@@ -125,31 +125,23 @@ describe("suspendStudentImpl — refusals", () => {
     );
   });
 
-  it("moderator with NULL university -> 403 (never treated as unscoped)", async () => {
-    const { db } = fakeDb({
-      admin: { role: "university_moderator", university: null },
-    });
-    await assert.rejects(
-      () => suspendStudentImpl(input(), "admin-1", { db }),
-      (err: unknown) => {
-        assert.ok(err instanceof AdminForbiddenError);
-        return true;
-      },
-    );
-  });
-
-  it("moderator suspending another university's student -> 403, no write", async () => {
-    const { db, queries } = fakeDb({
-      admin: { role: "university_moderator", university: "Other University" },
-    });
-    await assert.rejects(
-      () => suspendStudentImpl(input(), "admin-1", { db }),
-      (err: unknown) => {
-        assert.ok(err instanceof AdminForbiddenError);
-        return true;
-      },
-    );
-    assert.ok(!queries.some((q) => q.text.includes("update student_profiles")));
+  it("university_moderator is rejected outright (role removed, migration 0034)", async () => {
+    // Absence: the role no longer exists, so no university value can
+    // ever authorize a suspend — own university, NULL, or another
+    // university all fail the same way, with no write.
+    for (const university of ["Metropolitan University", null, "Other University"]) {
+      const { db, queries } = fakeDb({
+        admin: { role: "university_moderator", university },
+      });
+      await assert.rejects(
+        () => suspendStudentImpl(input(), "admin-1", { db }),
+        (err: unknown) => {
+          assert.ok(err instanceof AdminForbiddenError);
+          return true;
+        },
+      );
+      assert.ok(!queries.some((q) => q.text.includes("update student_profiles")));
+    }
   });
 
   it("target has no student profile -> STUDENT_NOT_FOUND, no write", async () => {

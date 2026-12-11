@@ -62,6 +62,17 @@ const FACULTY_USER = "fac-1";
 let t: TestPglite;
 let db: DbPort;
 
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 async function seed() {
   t = await createTestPglite();
   db = { query: async (text, params = []) => t.sql.query(text, params) };
@@ -73,7 +84,11 @@ async function seed() {
       ('stu-b','Student B','b@e2e-test.example', true),
       ('${FACULTY_USER}','Faculty One','fac@e2e-test.example', true);
     insert into admin_roles(user_id, role, university) values
-      ('${ADMIN}','platform_admin', null), ('${ADMIN2}','platform_admin', null);
+      ('${ADMIN}','platform_admin', null);
+    -- NOTE (2026-12-11, migration 0037): the single-admin rule is
+    -- DB-enforced — at most one platform_admin row can exist.
+    -- ADMIN2 stays as a plain user (a former admin) so the
+    -- marks-submit test can assert non-admins are NOT notified.
     insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
       values ('stu-a','Student A','01000000001','a@e2e-test.example','Metropolitan University','CSE','60','232-115-001','active'),
              ('stu-b','Student B','01000000002','b@e2e-test.example','Metropolitan University','CSE','60','232-115-002','active');
@@ -198,7 +213,7 @@ describe("notifications: routine publish", () => {
 
   it("notifies enrolled students + assigned faculty in-app and by email", async () => {
     const uploadId = await makePublishableRoutineUpload();
-    const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
 
     // In-app: the enrolled student and the offering's faculty are
@@ -230,6 +245,7 @@ describe("notifications: routine publish", () => {
     };
     const published = await publishRoutineImpl(ADMIN, uploadId, {
       db,
+      tx,
       notifyPublished: throwing,
     });
     assert.equal(published.versionNo, 1);
@@ -252,7 +268,7 @@ describe("notifications: routine publish", () => {
 
   it("replaying the dispatcher creates no second notification or email", async () => {
     const uploadId = await makePublishableRoutineUpload();
-    await publishRoutineImpl(ADMIN, uploadId, { db });
+    await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(await countNotifications("stu-a", "routine_published"), 1);
     assert.equal(await countOutbox("routine_published", "a@e2e-test.example"), 1);
     // A replay of the same event (e.g. a retried publish handler).
@@ -280,7 +296,7 @@ describe("notifications: result publish", () => {
 
   it("notifies only the students whose results were published", async () => {
     const uploadId = await makePublishableResultUpload();
-    const published = await publishResultsImpl(ADMIN, uploadId, { db });
+    const published = await publishResultsImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.published, 1);
     assert.equal(await countNotifications("stu-a", "result_published"), 1);
     assert.equal(await countNotifications("stu-b", "result_published"), 0);
@@ -295,6 +311,7 @@ describe("notifications: result publish", () => {
     const uploadId = await makePublishableResultUpload();
     const published = await publishResultsImpl(ADMIN, uploadId, {
       db,
+      tx,
       notifyPublished: async (): Promise<DispatchResult> => {
         throw new Error("notification service down");
       },
@@ -316,7 +333,7 @@ describe("notifications: result publish", () => {
 
   it("replaying the dispatcher creates no second notification or email", async () => {
     const uploadId = await makePublishableResultUpload();
-    await publishResultsImpl(ADMIN, uploadId, { db });
+    await publishResultsImpl(ADMIN, uploadId, { db, tx });
     await notifyResultsPublished(db, { uploadId, published: 1, sessionId: "as1", semesterId: "sem1" });
     assert.equal(await countNotifications("stu-a", "result_published"), 1);
     assert.equal(await countOutbox("result_published", "a@e2e-test.example"), 1);
@@ -380,7 +397,7 @@ describe("notifications: suspended faculty are never notified (H-10)", () => {
 describe("notifications: marks submission + decisions", () => {
   beforeEach(seed);
 
-  it("submit notifies admins; approve/return/reopen notify the faculty member", async () => {
+  it("submit notifies the admin; approve/return/reopen notify the faculty member", async () => {
     const moduleDb = createTestPgDb(t.pg);
     const { deps } = makeMarksDeps(createHostMarksNotifier(moduleDb));
     const faculty = { userId: FACULTY_USER, role: "FACULTY" };
@@ -389,12 +406,13 @@ describe("notifications: marks submission + decisions", () => {
     const submitted = await submitSheet(deps, faculty, "sc-1");
     const sheetId = submitted.sheet.id;
     assert.equal(submitted.sheet.status, "SUBMITTED_TO_ADMIN");
-    // Admins (both platform_admins) are notified; faculty is not.
+    // The single platform admin is notified; a former admin (plain
+    // user now) is not; faculty is not.
     assert.equal(await countNotifications(ADMIN, "marks_submitted"), 1);
-    assert.equal(await countNotifications(ADMIN2, "marks_submitted"), 1);
+    assert.equal(await countNotifications(ADMIN2, "marks_submitted"), 0);
     assert.equal(await countNotifications(FACULTY_USER, "marks_submitted"), 0);
     assert.equal(await countOutbox("marks_submitted", "admin@e2e-test.example"), 1);
-    assert.equal(await countOutbox("marks_submitted", "admin2@e2e-test.example"), 1);
+    assert.equal(await countOutbox("marks_submitted", "admin2@e2e-test.example"), 0);
 
     // Approve: the faculty member is notified (in-app + email).
     const approved = await adminApproveSheet(deps, admin, sheetId);
@@ -474,7 +492,7 @@ describe("notifications: inbox, rendering, failure visibility + retry", () => {
 
   it("lists newest first with unread counts; mark one/all read is per-user", async () => {
     const uploadId = await makePublishableRoutineUpload();
-    await publishRoutineImpl(ADMIN, uploadId, { db });
+    await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     const inbox = await listNotifications(db, "stu-a");
     assert.equal(inbox.unreadCount, 1);
     const id = inbox.notifications[0].id;
@@ -485,7 +503,7 @@ describe("notifications: inbox, rendering, failure visibility + retry", () => {
     assert.equal((await listNotifications(db, "stu-a")).unreadCount, 0);
     // A second publish of a different upload adds a second row; mark-all clears both.
     const uploadId2 = await makePublishableRoutineUpload();
-    await publishRoutineImpl(ADMIN, uploadId2, { db });
+    await publishRoutineImpl(ADMIN, uploadId2, { db, tx });
     assert.equal((await listNotifications(db, "stu-a")).unreadCount, 1);
     assert.equal((await markAllNotificationsRead(db, "stu-a")).updated, 1);
     assert.equal((await listNotifications(db, "stu-a")).unreadCount, 0);

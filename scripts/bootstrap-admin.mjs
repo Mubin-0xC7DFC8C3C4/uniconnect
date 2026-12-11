@@ -1,178 +1,113 @@
 #!/usr/bin/env node
 /**
- * First-admin bootstrap (one-time, owner-provisioned).
+ * First-admin bootstrap guard (Q-009, owner decision 2026-12-10).
  *
- * There is deliberately NO admin sign-up page and NO public way to
- * become an admin: the ONLY way an `admin_roles` row is created in
- * production is this script, run by the deploy build (see `package.json`
- * `build`: `vite build && db:migrate && db:bootstrap-admin`) when the
- * owner has set `ADMIN_EMAIL` / `ADMIN_PASSWORD` as Render dashboard
- * secrets. It can also be run by hand (`node scripts/bootstrap-admin.mjs`)
- * with `DATABASE_URL` + the `ADMIN_*` vars set.
+ * The `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME` bootstrap was
+ * REMOVED. This script no longer reads those variables, no longer
+ * creates an admin account from them, and no longer hashes or stores
+ * any credential: there is deliberately NO admin sign-up page, NO
+ * public way to become an admin, and NO default admin credential
+ * anywhere in the code. The only behaviour the normal application
+ * flow needs from this script is the existence check it already had
+ * — exactly one `platform_admin` row — which is preserved verbatim
+ * below (`checkAdminExists`).
  *
- * Rules (all fail-closed, all logged without the password):
- * - Both vars unset -> SKIP silently, exit 0. A deploy without admin
- *   vars is normal (admin already exists, or the owner has not
- *   provisioned one yet).
- * - Exactly one var set -> FAIL (exit 1): a half-provisioned admin is
- *   a misconfiguration, never a silent skip.
- * - Invalid email or password outside 12–128 chars -> FAIL (exit 1).
- *   12 is stricter than the 8-char registration minimum: this is a
- *   privileged account, and the owner chooses the password.
- * - An `admin_roles` row already exists -> SKIP, exit 0 ("an admin
- *   already exists"). The script NEVER creates a second admin and NEVER
- *   overwrites one — it is idempotent, so leaving the vars set through
- *   later deploys is safe (but the owner should still delete them after
- *   the first successful bootstrap + admin login, as hygiene).
- * - The email already belongs to a `user` row -> FAIL (exit 1). An
- *   existing account (e.g. a student) is NEVER converted into an admin
- *   by this script — that would be an escalation path.
- * - Success creates, in ONE transaction: a `user` row (emailVerified
- *   true — the account is owner-provisioned, not self-registered), an
- *   `account` row (`providerId 'credential'`, password hashed with
- *   Better Auth's scrypt `hashPassword`, the same function the e2e
- *   harnesses use to seed admins), and an `admin_roles` row
- *   (`platform_admin`, university NULL, granted_by NULL — there is no
- *   granter yet). The admin then signs in at `/admin/login` with the
- *   provisioned email + password.
+ * What this script does now, as the last step of the deploy build
+ * (`npm run build`: `vite build` → `db:migrate` →
+ * `db:bootstrap-admin`):
+ * - No `DATABASE_URL` → SKIP, exit 0. A build without a database
+ *   cannot verify admin existence, and no admin can be provisioned
+ *   without one. This is the local-build case (no DATABASE_URL is
+ *   set locally) and is unchanged from before: the script touches
+ *   no database here.
+ * - A `platform_admin` row exists → SKIP, exit 0 (idempotent).
+ *   If any obsolete `ADMIN_*` variable is still set in the
+ *   environment, a warning is printed: the vars are ignored, they
+ *   create nothing, and they should be deleted from the dashboard
+ *   once the owner separately authorizes that cleanup (Q-009 does
+ *   NOT authorize deleting or modifying production env vars — this
+ *   script never touches them).
+ * - NO `platform_admin` row exists → FAIL, exit 1, with a clear
+ *   message. The first admin must then be provisioned through an
+ *   owner-authorized out-of-band procedure — never silently created,
+ *   never silently skipped, and never created from `ADMIN_*` vars.
+ *   A fresh database therefore fails the build loudly instead of
+ *   deploying an admin-less platform.
+ *
+ * AMBIGUITY RESOLVED (2026-12-11, Q-009 implementation): the
+ * replacement procedure now exists — `scripts/provision-first-
+ * admin.mjs` + `docs/ADMIN_PROVISIONING.md`. It is an owner-run,
+ * out-of-band script (DATABASE_URL access, password prompted,
+ * never logged) that creates exactly one platform_admin in one
+ * audited transaction and refuses if any admin already exists.
+ * Run it BEFORE the build step that runs this guard, on a fresh
+ * database.
+ * Recovery (Q-008) must not depend on `ADMIN_*`
+ * either: the lockout-recovery design is a separate proposal
+ * (Batch D), and TOTP must not land before it is approved.
  *
  * No credentials are ever written to a file, printed, or committed.
- * The password lives only in the Render dashboard secrets (owner-set)
- * until the owner deletes the vars after bootstrapping.
- *
- * Render Shell is NOT available on free-tier services (Render docs:
- * "Free web services don't support ... Shell access via SSH or the
- * Render Dashboard"), and free services cannot run one-off jobs — so
- * the build-time route above is the only $0 execution path. It needs
- * no shell: the build already runs `db:migrate` against the same
- * DATABASE_URL, so the bootstrap runs in the same step, after the
- * migrations that create `admin_roles`.
  */
-import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { hashPassword } from "better-auth/crypto";
 
-/** Privileged account: stricter than the 8-char registration minimum. */
-export const MIN_ADMIN_PASSWORD_LENGTH = 12;
-export const MAX_ADMIN_PASSWORD_LENGTH = 128;
-export const DEFAULT_ADMIN_NAME = "UniConnect Admin";
+/** The obsolete bootstrap variables. Read ONLY to warn, never to act on. */
+export const OBSOLETE_ADMIN_ENV_VARS = ["ADMIN_EMAIL", "ADMIN_PASSWORD", "ADMIN_NAME"];
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-/**
- * Read + validate the bootstrap input from env. Returns `null` when
- * NEITHER var is set (skip). Throws when exactly one is set, or when
- * the values are invalid. Never includes the password in an error.
- */
-export function validateBootstrapInput(env = process.env) {
-  const emailRaw = env.ADMIN_EMAIL?.trim() || "";
-  const passwordRaw = env.ADMIN_PASSWORD?.trim() || "";
-  const nameRaw = env.ADMIN_NAME?.trim() || "";
-  if (!emailRaw && !passwordRaw) return null;
-  if (!emailRaw) {
-    throw new Error("[bootstrap-admin] ADMIN_EMAIL is missing but ADMIN_PASSWORD is set — refusing to bootstrap a half-provisioned admin.");
-  }
-  if (!passwordRaw) {
-    throw new Error("[bootstrap-admin] ADMIN_PASSWORD is missing but ADMIN_EMAIL is set — refusing to bootstrap a half-provisioned admin.");
-  }
-  const email = emailRaw.toLowerCase();
-  if (!EMAIL_RE.test(email)) {
-    throw new Error("[bootstrap-admin] ADMIN_EMAIL is not a valid email address.");
-  }
-  if (passwordRaw.length < MIN_ADMIN_PASSWORD_LENGTH) {
-    throw new Error(
-      `[bootstrap-admin] ADMIN_PASSWORD must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`,
-    );
-  }
-  if (passwordRaw.length > MAX_ADMIN_PASSWORD_LENGTH) {
-    throw new Error(
-      `[bootstrap-admin] ADMIN_PASSWORD must be at most ${MAX_ADMIN_PASSWORD_LENGTH} characters.`,
-    );
-  }
-  if (nameRaw.length > 120) {
-    throw new Error("[bootstrap-admin] ADMIN_NAME must be at most 120 characters.");
-  }
-  return { email, password: passwordRaw, name: nameRaw || DEFAULT_ADMIN_NAME };
+/** True when at least one obsolete `ADMIN_*` variable is set. */
+export function hasObsoleteAdminEnv(env = process.env) {
+  return OBSOLETE_ADMIN_ENV_VARS.some((k) => (env[k] ?? "").trim() !== "");
 }
 
 /**
- * Create the first admin, or refuse. `db` is a minimal query port
- * (`query(text, params?) => rows[]`) — the same shape the registration
- * `DbPort` uses — so tests inject a fake. `hash` defaults to Better
- * Auth's scrypt `hashPassword`.
+ * Pure decision function (unit-tested): given the environment and
+ * whether a `platform_admin` row exists, what should the script do?
+ * No I/O, no database, no credential handling.
  *
- * Returns `{ created: true, userId, email }` on success, or
- * `{ created: false, reason: "admin-exists" }` when an admin already
- * exists (idempotent skip). Throws when the email already belongs to
- * a user row (never converts an existing account into an admin).
+ * - `{ action: "skip-no-database" }` — no DATABASE_URL; nothing can
+ *   be verified and nothing is provisioned.
+ * - `{ action: "skip-admin-exists", obsoleteVarsPresent }` — an admin
+ *   already exists; obsolete vars (if set) are ignored.
+ * - `{ action: "fail-no-admin", obsoleteVarsPresent }` — no admin
+ *   exists; the build must fail loudly (see the module header).
  */
-export async function bootstrapAdmin(db, input, { hash = hashPassword } = {}) {
+export function resolveBootstrapAction(env = process.env, { adminExists }) {
+  const databaseUrl = (env.DATABASE_URL ?? "").trim();
+  if (!databaseUrl) return { action: "skip-no-database", obsoleteVarsPresent: false };
+  const obsoleteVarsPresent = hasObsoleteAdminEnv(env);
+  if (adminExists) return { action: "skip-admin-exists", obsoleteVarsPresent };
+  return { action: "fail-no-admin", obsoleteVarsPresent };
+}
+
+/**
+ * The preserved existence check (ROL-010): exactly one role value is
+ * admissible, and the check names `platform_admin` specifically. A
+ * non-admin row must never satisfy it.
+ */
+export async function checkAdminExists(db) {
   const existing = await db.query(
-    "select user_id from admin_roles limit 1",
+    "select user_id from admin_roles where role = 'platform_admin' limit 1",
   );
-  if (existing.length > 0) {
-    return { created: false, reason: "admin-exists" };
-  }
-  const users = await db.query(
-    `select id from "user" where email = $1 limit 1`,
-    [input.email],
+  return existing.length > 0;
+}
+
+function warnObsoleteVars() {
+  console.warn(
+    "[bootstrap-admin] WARNING: obsolete ADMIN_EMAIL / ADMIN_PASSWORD / ADMIN_NAME " +
+      "vars are still set. They are IGNORED — no admin is created from them — " +
+      "and they should be deleted from the dashboard once the owner authorizes " +
+      "that cleanup (Q-009). This script never deletes or modifies them.",
   );
-  if (users.length > 0) {
-    throw new Error(
-      "[bootstrap-admin] ADMIN_EMAIL already belongs to a user account — refusing to convert an existing account into an admin.",
-    );
-  }
-  const userId = randomUUID();
-  const hashed = await hash(input.password);
-  const now = new Date().toISOString();
-  await db.query("BEGIN");
-  try {
-    await db.query(
-      `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
-       values ($1, $2, $3, true, $4, $4)`,
-      [userId, input.name, input.email, now],
-    );
-    await db.query(
-      `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
-       values ($1, $2, 'credential', $3, $4, $5, $5)`,
-      [randomUUID(), userId, userId, hashed, now],
-    );
-    await db.query(
-      `insert into admin_roles (user_id, role, university, granted_by)
-       values ($1, 'platform_admin', null, null)`,
-      [userId],
-    );
-    await db.query("COMMIT");
-  } catch (err) {
-    try {
-      await db.query("ROLLBACK");
-    } catch {
-      // ROLLBACK fails when the connection died — keep the original error.
-    }
-    throw err;
-  }
-  return { created: true, userId, email: input.email };
 }
 
 async function main() {
-  let input;
-  try {
-    input = validateBootstrapInput(process.env);
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err));
-    process.exit(1);
-  }
-  if (!input) {
-    console.log("[bootstrap-admin] ADMIN_EMAIL/ADMIN_PASSWORD not set — skipping (no admin to provision).");
-    return;
-  }
-  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const databaseUrl = (process.env.DATABASE_URL ?? "").trim();
   if (!databaseUrl) {
-    console.error(
-      "[bootstrap-admin] ADMIN_* vars are set but DATABASE_URL is not — refusing to bootstrap without a database.",
+    console.log(
+      "[bootstrap-admin] DATABASE_URL is not set — cannot verify admin existence; " +
+        "skipping (no admin provisioned).",
     );
-    process.exit(1);
+    return;
   }
   // Same pg setup as scripts/migrate.mjs: strip sslmode, explicit TLS
   // (rejectUnauthorized false for non-loopback — Supabase pooler chain).
@@ -189,15 +124,23 @@ async function main() {
   const client = await pool.connect();
   try {
     const db = { query: (text, params = []) => client.query(text, params).then((r) => r.rows) };
-    const result = await bootstrapAdmin(db, input);
-    if (!result.created) {
-      console.log("[bootstrap-admin] an admin already exists — nothing created (idempotent skip).");
+    const adminExists = await checkAdminExists(db);
+    const action = resolveBootstrapAction(process.env, { adminExists });
+    if (action.action === "skip-admin-exists") {
+      if (action.obsoleteVarsPresent) warnObsoleteVars();
+      console.log("[bootstrap-admin] a platform_admin already exists — nothing created (idempotent skip).");
       return;
     }
-    console.log(
-      `[bootstrap-admin] first admin created: ${result.email} (user ${result.userId}). ` +
-        "Sign in at /admin/login, then DELETE the ADMIN_EMAIL / ADMIN_PASSWORD / ADMIN_NAME vars from the dashboard.",
+    // fail-no-admin: no platform_admin exists and ADMIN_* bootstrap
+    // was removed (Q-009). Fail loudly; never create one.
+    if (action.obsoleteVarsPresent) warnObsoleteVars();
+    console.error(
+      "[bootstrap-admin] REFUSED: no platform_admin exists and the ADMIN_* " +
+        "bootstrap was removed (Q-009, 2026-12-10). This script creates no admin. " +
+        "Provision the first admin only through an owner-authorized out-of-band " +
+        "procedure, then re-run the build.",
     );
+    process.exit(1);
   } finally {
     client.release();
     await pool.end();

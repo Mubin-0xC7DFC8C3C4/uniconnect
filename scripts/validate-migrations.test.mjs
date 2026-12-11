@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import {
   numberingSequenceFailures,
+  numberingGovernanceNotes,
   assertLiveRow0029,
   assertSessionUniqueness0030,
   assertOfferingLinkIndexH1,
@@ -49,6 +50,50 @@ describe("P-12a W1 — numbering-sequence check", () => {
   it("passes on the current migration sequence", async () => {
     const entries = await realEntries();
     assert.deepEqual(numberingSequenceFailures(entries), []);
+  });
+
+  it("the final chain is contiguous: 0029 → 0031 → 0032 → 0035 → 0036 → 0037", async () => {
+    const entries = await realEntries();
+    for (const n of ["0029", "0031", "0032", "0035", "0036", "0037"]) {
+      assert.ok(
+        entries.some((e) => e.startsWith(`${n}_`)),
+        `migration ${n} is missing from the chain`,
+      );
+    }
+    // No gaps above 0034 other than the reserved 0033/0034 pair
+    // itself: the Q-014 exception is spent, so nothing may sit
+    // above 0034 without 0029/0031/0032 beneath it.
+    assert.deepEqual(numberingSequenceFailures(entries), []);
+    assert.deepEqual(
+      numberingGovernanceNotes(entries),
+      [],
+      "no governance note may fire on the final chain — the Q-014 exception has self-expired",
+    );
+  });
+
+  it("the Q-014 exception no longer applies once 0029 lands", () => {
+    // 0033/0034 without 0029/0031/0032 was the exception; with
+    // 0029 present but 0031/0032 still absent it must fail again
+    // (already covered below) — and with the full chain present no
+    // exception note may appear at all.
+    const full = [
+      "0022_link_section_courses_to_offerings.sql",
+      "0025_portal_read_indexes.sql",
+      "0026_routine_entry_version_link.sql",
+      "0027_application_academic_selection.sql",
+      "0028_faculty_deletion_request.sql",
+      "0029_reregistration_live_row.sql",
+      "0030_session_uniqueness.sql",
+      "0031_pairing_as_rows.sql",
+      "0032_voided_state.sql",
+      "0033_events_news.sql",
+      "0034_moderator_removal.sql",
+      "0035_admin_totp.sql",
+      "0036_identity_references.sql",
+      "0037_single_admin.sql",
+    ];
+    assert.deepEqual(numberingSequenceFailures(full), []);
+    assert.deepEqual(numberingGovernanceNotes(full), []);
   });
 
   it("passes when 0030 is present without 0029 (numbering exception, P-1)", () => {
@@ -110,6 +155,97 @@ describe("P-12a W1 — numbering-sequence check", () => {
       "0030_session_uniqueness.sql",
     ];
     assert.deepEqual(numberingSequenceFailures(entries), []);
+  });
+
+  it("passes when 0033+0034 exist without 0029/0031/0032 (numbering exception, Q-014 Alternative A)", () => {
+    const entries = [
+      "0028_faculty_deletion_requests.sql",
+      "0030_session_uniqueness.sql",
+      "0033_events_news.sql",
+      "0034_moderator_removal.sql",
+    ];
+    assert.deepEqual(numberingSequenceFailures(entries), []);
+    const notes = numberingGovernanceNotes(entries);
+    assert.equal(notes.length, 2);
+    assert.ok(notes.some((n) => n.includes("0029") && n.includes("0031") && n.includes("0032")));
+  });
+
+  it("still fails when only 0033 exists without 0034 (exception needs both)", () => {
+    const entries = [
+      "0028_faculty_deletion_requests.sql",
+      "0030_session_uniqueness.sql",
+      "0033_events_news.sql",
+    ];
+    const failures = numberingSequenceFailures(entries);
+    assert.ok(
+      failures.some((f) => f.includes("0031") && f.includes("unexplained gap")),
+      `expected a 0031 gap failure, got: ${failures.join(" | ")}`,
+    );
+    // The P-1 (0030) governance note still fires — only the 0033/0034
+    // note must be absent, because the Q-014 exception needs both.
+    assert.ok(
+      numberingGovernanceNotes(entries).every((n) => !n.includes("0033/0034")),
+      "the 0033/0034 governance note must not appear when only 0033 exists",
+    );
+  });
+
+  it("still fails when only 0034 exists without 0033 (exception needs both)", () => {
+    const entries = [
+      "0028_faculty_deletion_requests.sql",
+      "0030_session_uniqueness.sql",
+      "0034_moderator_removal.sql",
+    ];
+    const failures = numberingSequenceFailures(entries);
+    assert.ok(
+      failures.some((f) => f.includes("0031") && f.includes("unexplained gap")),
+      `expected a 0031 gap failure, got: ${failures.join(" | ")}`,
+    );
+  });
+
+  it("self-expires: 0033/0034 with 0029 present but 0031/0032 absent fails again", () => {
+    const entries = [
+      "0028_faculty_deletion_requests.sql",
+      "0029_reregistration_live_row.sql",
+      "0030_session_uniqueness.sql",
+      "0033_events_news.sql",
+      "0034_moderator_removal.sql",
+    ];
+    const failures = numberingSequenceFailures(entries);
+    assert.ok(
+      failures.some((f) => f.includes("0031") && f.includes("unexplained gap")),
+      `expected the exception to expire once 0029 lands, got: ${failures.join(" | ")}`,
+    );
+    assert.deepEqual(numberingGovernanceNotes(entries), []);
+  });
+
+  it("still fails when 0031 appears without 0029/0030 even with 0033/0034 (exception is not generalised)", () => {
+    const entries = [
+      "0028_faculty_deletion_requests.sql",
+      "0031_pairing_as_rows.sql",
+      "0033_events_news.sql",
+      "0034_moderator_removal.sql",
+    ];
+    const failures = numberingSequenceFailures(entries);
+    assert.ok(
+      failures.some((f) => f.includes("0031") && f.includes("0029")),
+      `expected a 0031-without-0029 failure, got: ${failures.join(" | ")}`,
+    );
+  });
+
+  it("still fails on an unexplained gap elsewhere while the 0033/0034 exception is in force", () => {
+    const entries = [
+      "0021_reregistration_otp.sql",
+      "0025_portal_read_indexes.sql",
+      "0028_faculty_deletion_requests.sql",
+      "0030_session_uniqueness.sql",
+      "0033_events_news.sql",
+      "0034_moderator_removal.sql",
+    ];
+    const failures = numberingSequenceFailures(entries);
+    assert.ok(
+      failures.some((f) => f.includes("0022") && f.includes("unexplained gap")),
+      `expected an unexplained-gap failure for 0022, got: ${failures.join(" | ")}`,
+    );
   });
 
   it("fails on an unexplained gap (0022 missing)", () => {

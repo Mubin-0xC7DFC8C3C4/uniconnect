@@ -134,12 +134,28 @@
  *   0032 — P-4 voided-state column: additive boolean (e.g. `is_voided
  *     boolean not null default false`) on `result_records`. Do NOT
  *     rewrite the `match_status` CHECK to add a `voided` state.
+ *   0033 — events/news system (one-pass, pushed 2026-12-10 as
+ *     commit 135e7e13). 0034 — moderator removal (one-pass
+ *     completion, 2026-12-10, uncommitted).
+ *   0035 — Admin TOTP secrets + recovery codes (Q-006, final
+ *     completion 2026-12-11): `admin_totp_secrets` +
+ *     `admin_totp_recovery_codes`, AES-256-GCM at rest.
+ *   0036 — restricted identity references (Q-007, final completion
+ *     2026-12-11): `identity_references` (`rir_` + 128-bit token).
+ *   0037 — database-enforced single Platform Admin (Admin Platform
+ *     Spec §1, final completion 2026-12-11): partial unique index
+ *     admitting at most one `role = 'platform_admin'` row in
+ *     `admin_roles`. The next free number after 0037 is 0038; assign
+ *     before implementation, not during.
+ *   RESERVED ORDER (Q-014): 0029 -> 0031 -> 0032 landed first, in
+ *     that order, and only then 0035+. The Q-014 narrow exception for
+ *     0033/0034 self-expired the moment 0029 landed; it does NOT
+ *     excuse any gap and must NOT be extended.
  * Known gaps (allowed by the numbering-sequence check, check 13):
  * 0006–0011 (historical) and 0023–0024 (dropped permanently per
  * A5/A15 — never reused). TBD, NOT reserved: P-8 (only if AUD-D13
  * requires decided-request archival) and P-11 (only if mapping/task
- * tables are needed) — the next free number after 0032 is 0033;
- * assign before implementation, not during. These reservations are
+ * tables are needed). These reservations are
  * numbering only — not authorization for any migration or fold
  * (AUD-D7, AUD-D8, AUD-D9 remain unresolved).
  * Numbering exception (owner 2026-12-09, P-1): 0030 may exist while
@@ -148,6 +164,18 @@
  * applies ONLY to 0030, only while 0029 is absent and no higher
  * reserved number (0031/0032) is present. Once 0029 exists, normal
  * numeric ordering applies. It is NOT generalised to 0031/0032.
+ * Numbering exception (owner 2026-12-10, Q-014 Alternative A):
+ * 0033 and 0034 may exist while 0029, 0031 and 0032 are absent.
+ * Narrow: it applies ONLY to 0033+0034 jointly, only while 0029,
+ * 0031 and 0032 are ALL absent. Self-expiring: the moment any of
+ * 0029/0031/0032 lands, the exception stops applying and normal
+ * ordering resumes — so a later 0029 landing re-exposes the
+ * 0031/0032 gaps as failures until those migrations land. It does
+ * NOT excuse any other gap, and it does NOT excuse 0031/0032
+ * themselves appearing out of order. The absent 0031/0032 remain
+ * visible as governance info via `numberingGovernanceNotes`
+ * (printed by the main run, never counted as a failure while the
+ * exception is in force).
  *
  * Usage: `node scripts/validate-migrations.mjs` (or `npm run db:validate`).
  * Exit 0 = all checks passed; exit 1 = failure, with the failing check
@@ -240,6 +268,18 @@ export function numberingSequenceFailures(entries) {
     !numbers.includes(29) &&
     !numbers.includes(31) &&
     !numbers.includes(32);
+  // Numbering exception (owner 2026-12-10, Q-014 Alternative A):
+  // 0033 and 0034 may exist while 0029, 0031 and 0032 are absent.
+  // Narrow: applies ONLY to 0033+0034 jointly, only while 0029, 0031
+  // and 0032 are ALL absent. Self-expiring: the moment any of
+  // 0029/0031/0032 lands, this flag is false and every check below
+  // behaves exactly as before the exception.
+  const numberingException0033_0034 =
+    numbers.includes(33) &&
+    numbers.includes(34) &&
+    !numbers.includes(29) &&
+    !numbers.includes(31) &&
+    !numbers.includes(32);
   for (let i = 1; i < numbers.length; i += 1) {
     if (numbers[i] <= numbers[i - 1]) {
       failures.push(
@@ -250,6 +290,11 @@ export function numberingSequenceFailures(entries) {
   for (let i = 1; i < numbers.length; i += 1) {
     for (let missing = numbers[i - 1] + 1; missing < numbers[i]; missing += 1) {
       if (missing === 29 && numberingException0030) continue;
+      if (
+        (missing === 29 || missing === 31 || missing === 32) &&
+        numberingException0033_0034
+      )
+        continue;
       if (!KNOWN_NUMBERING_GAPS.has(missing)) {
         failures.push(
           `unexplained gap: ${String(missing).padStart(4, "0")} missing between ${entries[i - 1]} and ${entries[i]}`,
@@ -275,6 +320,43 @@ export function numberingSequenceFailures(entries) {
     }
   }
   return failures;
+}
+
+/**
+ * Governance info for gaps the numbering exceptions excuse (Q-014,
+ * 2026-12-10). Pure, same input shape as `numberingSequenceFailures`.
+ * Returns human-readable lines the main run prints as `info` — never
+ * failures — so an excused gap stays visible instead of silently
+ * passing. Empty when no exception is in force.
+ */
+export function numberingGovernanceNotes(entries) {
+  const numbers = entries.map((n) => {
+    const prefix = n.split("_")[0];
+    return /^\d{4}$/.test(prefix) ? parseInt(prefix, 10) : Number.NaN;
+  });
+  const notes = [];
+  if (
+    numbers.includes(33) &&
+    numbers.includes(34) &&
+    !numbers.includes(29) &&
+    !numbers.includes(31) &&
+    !numbers.includes(32)
+  ) {
+    notes.push(
+      "governance: 0029 (re-registration/live-row, P-10), 0031 (pairing-as-rows, CB-2) and 0032 (voided-state) are absent while 0033/0034 exist under the Q-014 narrow exception — the exception self-expires when any of 0029/0031/0032 lands, and 0031/0032 must land (in reserved order) before any migration numbered above 0034 is added",
+    );
+  }
+  if (
+    numbers.includes(30) &&
+    !numbers.includes(29) &&
+    !numbers.includes(31) &&
+    !numbers.includes(32)
+  ) {
+    notes.push(
+      "governance: 0029 is absent while 0030 exists under the P-1 narrow exception — 0029 (P-10) must land before 0031/0032",
+    );
+  }
+  return notes;
 }
 
 // Normalize a `pg_get_indexdef` result for stable matching: the
@@ -862,6 +944,10 @@ async function main() {
       "migration numbering sequence is contiguous (known gaps 0006–0011, 0023–0024 only; reserved numbers in order)",
       true,
     );
+    // Excused gaps stay visible as governance info, never as failures.
+    for (const note of numberingGovernanceNotes(entries)) {
+      console.log(`info ${note}`);
+    }
   } else {
     for (const failure of sequenceFailures) check(`numbering sequence: ${failure}`, false);
   }

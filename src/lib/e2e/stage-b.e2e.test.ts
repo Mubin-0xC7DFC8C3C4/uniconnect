@@ -737,16 +737,16 @@ describe("SB-02 faculty full chain (real faculty API + real activation + real Be
       })) as unknown as { user?: { id?: string } } | null;
       assert.equal(session?.user?.id, f.userId);
     }
-    // Dashboard + assignment: the class appears on the faculty's own dashboard and routine.
+    // Dashboard: the class appears on the faculty's own dashboard.
+    // (The old routine-CSV assertion was removed 2026-12-10 with the
+    // faculty routine download itself — routine download is deferred
+    // for both Student and Faculty, v1.1.2. The dashboard check above
+    // already proves the assigned class is visible to its faculty.)
     const courseId = await h.assign(f.profileId);
     const dash = await h.call("GET", "/faculty/dashboard", f.userId);
     assert.equal(dash.status, 200);
     const dashClasses = (dash.json as { days: { classes: { courseCode: string; room: string }[] }[] }).days.flatMap((d) => d.classes);
     assert.ok(dashClasses.some((c) => c.courseCode === "CSE 421" && c.room === "R-301"), "dashboard must show the assigned class");
-    const routine = await h.call("GET", "/faculty/routine.csv", f.userId);
-    assert.equal(routine.status, 200);
-    assert.ok(routine.csv?.csv.includes("CSE 421"), "own routine CSV must list the assigned course");
-    assert.ok(routine.csv?.csv.includes("R-301"));
     // Roster: the section page + the attendance day list both enrolled students.
     const section = await h.call("GET", `/faculty/sections/${courseId}`, f.userId);
     assert.equal(section.status, 200);
@@ -841,9 +841,20 @@ describe("SB-02 faculty full chain (real faculty API + real activation + real Be
     assert.equal(((await h.call("GET", "/faculty/courses", b.userId)).json as unknown[]).length, 0);
     assert.equal(((await h.call("GET", "/faculty/courses", a.userId)).json as unknown[]).length, 1);
     // Faculty B's own routine is empty: no cross-faculty leakage.
-    const routineB = await h.call("GET", "/faculty/routine.csv", b.userId);
+    // (Re-expressed 2026-12-10 via the routine JSON — the routine CSV
+    // was removed with the faculty routine download, v1.1.2.)
+    const routineB = await h.call("GET", "/faculty/routine", b.userId);
     assert.equal(routineB.status, 200);
-    assert.ok(!routineB.csv?.csv.includes("CSE 421"));
+    assert.deepEqual(
+      (routineB.json as { linkedOfferingIds: string[] }).linkedOfferingIds,
+      [],
+      "B must have no linked offerings",
+    );
+    assert.deepEqual(
+      (routineB.json as { entries: unknown[] }).entries,
+      [],
+      "B's routine must list none of A's classes",
+    );
     // A student cannot reach faculty routes or admin routes.
     assert.equal((await h.call("GET", "/faculty/dashboard", "stu-1")).status, 403);
     assert.equal((await h.call("GET", "/admin/marks-sheets", "stu-1")).status, 403);
@@ -867,10 +878,12 @@ function fakeRoutineStorage(pdf: Buffer): RoutineStorage {
 describe("SB-03 routine version history (real publish flow)", () => {
   let t: TestPglite;
   let db: DbPort;
+  let tx: ReturnType<typeof txRunnerFor>;
 
   beforeEach(async () => {
     t = await createTestPglite();
     db = { query: async (text, params = []) => t.sql.query(text, params) };
+    tx = txRunnerFor(t.pg);
     await t.pg.exec(`
       insert into "user"(id, name, email, "emailVerified") values
         ('admin-1','Admin','admin@e2e-test.example', true),
@@ -904,7 +917,7 @@ describe("SB-03 routine version history (real publish flow)", () => {
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-1','${v1.uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched');
     `);
-    const published1 = await publishRoutineImpl("admin-1", v1.uploadId, { db });
+    const published1 = await publishRoutineImpl("admin-1", v1.uploadId, { db, tx });
     assert.equal(published1.versionNo, 1);
     let mine = await getMyRoutineImpl("stu-a", { db });
     assert.equal(mine.versionNo, 1);
@@ -920,7 +933,7 @@ describe("SB-03 routine version history (real publish flow)", () => {
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-2','${v2.uploadId}','o-ai-a',0,'09:00','10:30','504','b60','s60a','AI','BAH','matched');
     `);
-    const published2 = await publishRoutineImpl("admin-1", v2.uploadId, { db });
+    const published2 = await publishRoutineImpl("admin-1", v2.uploadId, { db, tx });
     assert.equal(published2.versionNo, 2);
     const versions = await t.sql.query<{ version_no: number; is_current: boolean }>(
       `select version_no, is_current from routine_versions order by version_no`,
@@ -982,10 +995,12 @@ async function setResultPolicies(db: DbPort) {
 describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
   let t: TestPglite;
   let db: DbPort;
+  let tx: ReturnType<typeof txRunnerFor>;
 
   beforeEach(async () => {
     t = await createTestPglite();
     db = { query: async (text, params = []) => t.sql.query(text, params) };
+    tx = txRunnerFor(t.pg);
     await t.pg.exec(`
       insert into "user"(id, name, email, "emailVerified") values
         ('admin-1','Admin','admin@e2e-test.example', true),
@@ -1022,7 +1037,7 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
         values ('rr-1','${up1.uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
                ('rr-2','${up1.uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'F','0','regular','sem1','as1',1,95,'matched');
     `);
-    assert.deepEqual(await publishResultsImpl("admin-1", up1.uploadId, { db }), { published: 2 });
+    assert.deepEqual(await publishResultsImpl("admin-1", up1.uploadId, { db, tx }), { published: 2 });
     await assert.rejects(
       finalizeCgpaImpl("admin-1", { academicSessionId: "as1", semesterId: "sem1" }, { db }),
       /CGPA_BLOCKED.*grading_scale/,
@@ -1046,7 +1061,7 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
         values ('rr-4','${up2.uploadId}','stu-a','232-115-001','c-301','CSE-301','Operating Systems',3,'B','3','regular','sem2','as1',1,93,'matched');
     `);
-    assert.deepEqual(await publishResultsImpl("admin-1", up2.uploadId, { db }), { published: 1 });
+    assert.deepEqual(await publishResultsImpl("admin-1", up2.uploadId, { db, tx }), { published: 1 });
     await finalizeCgpaImpl("admin-1", { academicSessionId: "as1", semesterId: "sem2" }, { db });
     const sem1After = await t.sql.query<{ letter_grade: string; attempt_no: number }>(
       `select letter_grade, attempt_no from result_records where student_user_id = 'stu-a' and semester_id = 'sem1' order by course_code_raw`,
@@ -1098,10 +1113,12 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
 describe("SB-05 admin Control Center (every tab implementation, real backend)", () => {
   let t: TestPglite;
   let db: DbPort;
+  let tx: ReturnType<typeof txRunnerFor>;
 
   beforeEach(async () => {
     t = await createTestPglite();
     db = { query: async (text, params = []) => t.sql.query(text, params) };
+    tx = txRunnerFor(t.pg);
     await t.pg.exec(`
       insert into "user"(id, name, email, "emailVerified") values
         ('admin-1','Admin One','admin@e2e-test.example', true),
@@ -1182,7 +1199,7 @@ describe("SB-05 admin Control Center (every tab implementation, real backend)", 
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-1','${ru.uploadId}','o-134',0,'09:00','10:30','503','b60','s60a','DSP','SAS','matched');
     `);
-    assert.equal((await publishRoutineImpl("admin-1", ru.uploadId, { db })).versionNo, 1);
+    assert.equal((await publishRoutineImpl("admin-1", ru.uploadId, { db, tx })).versionNo, 1);
     const res = await createResultUploadImpl(
       "admin-1",
       { filename: "r.pdf", base64: pdf.toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
@@ -1192,7 +1209,7 @@ describe("SB-05 admin Control Center (every tab implementation, real backend)", 
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status)
         values ('rr-1','${res.uploadId}','student-1','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,'matched');
     `);
-    assert.deepEqual(await publishResultsImpl("admin-1", res.uploadId, { db }), { published: 1 });
+    assert.deepEqual(await publishResultsImpl("admin-1", res.uploadId, { db, tx }), { published: 1 });
     const activity = await listActivityImpl("admin-1", {}, { db });
     const actions = activity.items.map((i) => i.action);
     assert.ok(actions.includes("routine.published"), `activity must include routine.published, got ${actions.join(",")}`);

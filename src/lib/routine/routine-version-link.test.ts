@@ -6,7 +6,10 @@
  * - The 0026 in-migration backfill links an entry only when EXACTLY
  *   ONE version row exists for its upload; an upload with no version
  *   (never published) or more than one (defensive) leaves NULL — no
- *   version is ever invented.
+ *   version is ever invented. Only `match_status = 'matched'`
+ *   entries are linked: publish is blocked while any entry is
+ *   unmatched, so an unmatched entry could never have been part of a
+ *   published version.
  * - Rows left NULL keep working: the version is still derivable via
  *   the shared `routine_upload_id`.
  *
@@ -31,6 +34,17 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..")
 
 let t: TestPglite;
 let db: DbPort;
+
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
 
 async function seed() {
   t = await createTestPglite();
@@ -77,7 +91,7 @@ describe("routine version link (A14)", () => {
       [uploadId],
     );
     assert.ok(before.rows.every((r) => r.routine_version_id === null), "entries start unlinked (no version exists yet)");
-    const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
     const versions = await t.pg.query<{ id: string }>(
       `select id from routine_versions where routine_upload_id = $1`,
@@ -111,7 +125,8 @@ describe("routine version link (A14)", () => {
       insert into routine_entries(id, routine_upload_id, day_of_week, start_time, end_time, match_status)
         values ('e1','u1',0,'09:00','10:30','matched'),
                ('e2','u2',0,'09:00','10:30','matched'),
-               ('e3','u3',0,'09:00','10:30','matched');
+               ('e3','u3',0,'09:00','10:30','matched'),
+               ('e4','u1',1,'09:00','10:30','unknown_course');
     `);
     await t.pg.exec(migration0026);
     const rows = await t.pg.query<{ id: string; routine_upload_id: string; routine_version_id: string | null }>(
@@ -121,6 +136,10 @@ describe("routine version link (A14)", () => {
     assert.equal(byId.get("e1")?.routine_version_id, "v1");
     assert.equal(byId.get("e2")?.routine_version_id, null);
     assert.equal(byId.get("e3")?.routine_version_id, null);
+    // L-12 fold: an unmatched entry on the same single-version upload
+    // is NOT linked — it could never have been part of the published
+    // version (publish is blocked while any entry is unmatched).
+    assert.equal(byId.get("e4")?.routine_version_id, null);
     // Fallback still works: every entry's version remains derivable
     // via the shared upload id.
     for (const entry of rows.rows) {

@@ -122,9 +122,12 @@ describe("status helpers", () => {
 });
 
 describe("admin role classification (DB role string only)", () => {
-  it("accepts only the two contracted roles", () => {
+  it("accepts only the one contracted role (moderator removed)", () => {
     assert.equal(isAdminRole("platform_admin"), true);
-    assert.equal(isAdminRole("university_moderator"), true);
+    // Absence: the `university_moderator` role was removed (Master
+    // Specification v1.1.2; migration 0034) — it must never classify
+    // as an admin role again.
+    assert.equal(isAdminRole("university_moderator"), false);
     assert.equal(isAdminRole("student"), false);
     assert.equal(isAdminRole("admin"), false);
     assert.equal(isAdminRole(true), false);

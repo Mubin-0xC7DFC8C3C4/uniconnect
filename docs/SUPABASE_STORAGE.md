@@ -145,8 +145,9 @@ Implementation: `SupabaseStorageAdapter` in `src/lib/storage.server.ts`
 
 - **Admin view (implemented):** `getIdImageImpl` /
   `getIdImageBytesImpl` in `src/lib/admin/review.server.ts` — admin
-  role from `admin_roles` (university-moderator scope where
-  applicable), 900 s signed URL, and an `ID_IMAGE_VIEWED` audit row.
+  role from `admin_roles` (`platform_admin` only since migration
+  0034 removed the `university_moderator` role 2026-12-10), 900 s
+  signed URL, and an `ID_IMAGE_VIEWED` audit row.
 - **Student view of their own image (approved):** a dedicated server
   function guarded by `authMiddleware`, a Neon ownership check (the
   requesting user must own the verification request), a 900 s signed

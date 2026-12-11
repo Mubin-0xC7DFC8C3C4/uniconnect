@@ -33,6 +33,17 @@ const ADMIN = "admin-1";
 let t: TestPglite;
 let db: DbPort;
 
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 function fakeStorage(): RoutineStorage {
   return {
     put: async () => undefined,
@@ -81,7 +92,7 @@ async function publishWithEntries(
     { db, storage: fakeStorage() },
   );
   await t.pg.exec(entriesSql.replaceAll("UPLOAD", uploadId));
-  const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+  const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
   return { uploadId, versionNo: published.versionNo };
 }
 

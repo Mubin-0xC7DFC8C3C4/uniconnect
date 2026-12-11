@@ -985,6 +985,34 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     ]) {
       await pg.exec(readFileSync(join(root, "migrations", name), "utf8"));
     }
+    // P-10 / 0029: the student re-registration path records a ledger
+    // attempt in `re_registration_attempts`. Migration 0029 itself
+    // cannot be applied here — its faculty-profile statements need
+    // the 0015 tables, which this harness does not apply — so the
+    // ledger table is created inline, copied verbatim from 0029
+    // (table + both indexes). The live-row index is faculty-only and
+    // not needed for the student flow.
+    await pg.exec(`
+      create table if not exists re_registration_attempts (
+        id text primary key default gen_random_uuid()::text,
+        user_id text not null references "user" (id) on delete cascade,
+        applicant_kind text not null check (applicant_kind in ('student', 'faculty')),
+        attempt_no integer check (attempt_no is null or attempt_no > 0),
+        verification_request_id text references verification_requests (id) on delete set null,
+        granted_by text references "user" (id) on delete set null,
+        granted_reason text,
+        created_at timestamptz not null default now(),
+        check (
+          (attempt_no is not null and granted_by is null)
+          or (attempt_no is null and granted_by is not null)
+        )
+      );
+      create unique index if not exists uq_re_registration_attempts_no
+        on re_registration_attempts (user_id, applicant_kind, attempt_no)
+        where attempt_no is not null;
+      create index if not exists re_registration_attempts_user_idx
+        on re_registration_attempts (user_id, applicant_kind, created_at desc);
+    `);
     resetPasswordResetLimits();
     resetActivationOtpLimits();
     resetReregistrationOtpLimits();

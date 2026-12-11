@@ -248,3 +248,56 @@ describe("registerStudent stores the selection on the application record", () =>
     assert.equal(req.rows[0].academic_selection.sectionName, "B");
   });
 });
+
+describe("0027 academic_selection shape CHECK (L-10 fold)", () => {
+  it("admits {} and the full selection object; rejects partial, mistyped, and non-object values", async () => {
+    const { pg } = await createTestPglite();
+    await pg.exec(
+      `insert into "user"(id,name,email,"emailVerified") values('u-sel','Sel','sel@e2e-test.example',true);`,
+    );
+    const insert = (id: string, json: string) =>
+      pg.exec(
+        `insert into verification_requests(id,user_id,status,academic_selection) values('${id}','u-sel','rejected','${json}'::jsonb)`,
+      );
+    // Admitted: no selection collected, and the full object the app writes.
+    await insert(
+      "vr-empty",
+      "{}",
+    );
+    await insert(
+      "vr-full",
+      '{"departmentId":"d1","batchId":"b60","sectionId":"s60a","programId":"p1","departmentName":"CSE","batchNo":60,"batchName":"60th","sectionName":"A"}',
+    );
+    // Rejected: a missing id (the old NULL-CHECK trap: jsonb_typeof of
+    // a missing key is NULL, so the ? operators must force FALSE).
+    await assert.rejects(
+      () => insert("vr-partial", '{"departmentId":"d1","batchId":"b60"}'),
+      /check constraint/i,
+      "a selection missing sectionId must be refused",
+    );
+    // Rejected: a mistyped id.
+    await assert.rejects(
+      () =>
+        insert(
+          "vr-typed",
+          '{"departmentId":"d1","batchId":60,"sectionId":"s60a"}',
+        ),
+      /check constraint/i,
+      "a numeric batchId must be refused",
+    );
+    // Rejected: not an object at all.
+    await assert.rejects(
+      () => insert("vr-array", '["d1","b60","s60a"]'),
+      /check constraint/i,
+      "an array must be refused",
+    );
+    const rows = await pg.query<{ id: string }>(
+      `select id from verification_requests order by id`,
+    );
+    assert.deepEqual(
+      rows.rows.map((r) => r.id),
+      ["vr-empty", "vr-full"],
+    );
+    await pg.close();
+  });
+});

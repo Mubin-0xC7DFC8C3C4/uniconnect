@@ -7,6 +7,8 @@ import { PageHeader } from "@/components/page-header";
 import { formatDateLabel } from "@/lib/format";
 import {
   correctResultRecord,
+  createPairOverride,
+  fetchResultPairs,
   fetchResultUpload,
   fetchResultUploads,
   fileToBase64,
@@ -14,6 +16,8 @@ import {
   publishResults,
   startResultExtraction,
   uploadResultPdf,
+  voidResultRecord,
+  type ResultPairRow,
   type ResultPreview,
   type ResultUploadRow,
 } from "@/lib/results/results-client";
@@ -76,6 +80,12 @@ export function AdminResultsPage() {
   const [correctForm, setCorrectForm] = useState({ studentId: "", courseCode: "", letterGrade: "", gradePoint: "", reason: "", confirmRetake: false });
   const [publishing, setPublishing] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
+  // CB-2 / 0032: page pairs (with override state) and voiding.
+  const [pairs, setPairs] = useState<ResultPairRow[]>([]);
+  const [overrideReason, setOverrideReason] = useState<Record<string, string>>({});
+  const [overridingId, setOverridingId] = useState<string | null>(null);
+  const [voiding, setVoiding] = useState<string | null>(null);
+  const [voidReason, setVoidReason] = useState("");
   const [job, setJob] = useState<ExtractionJobStatus | null>(null);
   const [resuming, setResuming] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -116,6 +126,14 @@ export function AdminResultsPage() {
     try {
       setPreview(await fetchResultUpload(id));
       await loadJob(id);
+      // CB-2: the DB pair rows carry the override state the JSON
+      // pairing report cannot (pre-0031 uploads have none).
+      try {
+        const res = await fetchResultPairs(id);
+        setPairs(res.pairs);
+      } catch {
+        setPairs([]);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load the upload.");
     } finally {
@@ -211,6 +229,41 @@ export function AdminResultsPage() {
       if (selectedId) void loadPreview(selectedId);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Correction failed.");
+    }
+  }
+
+  async function handleOverride(pairId: string) {
+    const reason = (overrideReason[pairId] ?? "").trim();
+    if (!reason) {
+      toast.error("An override reason is required — it is recorded in the audit log.");
+      return;
+    }
+    setOverridingId(pairId);
+    try {
+      await createPairOverride(pairId, reason);
+      toast.success("Pair override recorded — the pair no longer blocks publication.");
+      setOverrideReason((prev) => ({ ...prev, [pairId]: "" }));
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Override failed.");
+    } finally {
+      setOverridingId(null);
+    }
+  }
+
+  async function handleVoid(recordId: string) {
+    if (!voidReason.trim()) {
+      toast.error("A reason is required to void a record.");
+      return;
+    }
+    try {
+      await voidResultRecord(recordId, voidReason.trim());
+      toast.success("Record voided — it stays in the audit trail but will never publish.");
+      setVoiding(null);
+      setVoidReason("");
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Voiding failed.");
     }
   }
 
@@ -424,6 +477,51 @@ export function AdminResultsPage() {
                           </li>
                         ))}
                       </ul>
+                      {/* CB-2: per-pair audited overrides. A misaligned
+                          or truncated pair blocks publication until an
+                          override with a reason is recorded; pairs with
+                          duplicate keys or unknown courses can never be
+                          overridden — correct them instead. */}
+                      {pairs.length > 0 ? (
+                        <div className="mt-3 space-y-3 border-t border-line pt-3">
+                          {pairs.map((p) => {
+                            const canOverride =
+                              (!p.aligned || p.evenPage === null) &&
+                              p.duplicateKeys.length === 0 &&
+                              p.unknownCourses.length === 0;
+                            return (
+                              <div key={p.id} className="space-y-2">
+                                <p className="type-sm text-fg">
+                                  Pages {p.oddPage}{p.evenPage !== null ? `–${p.evenPage}` : " (no even partner)"}:{" "}
+                                  {p.aligned ? "aligned" : "misaligned"}
+                                  {p.overridden ? ` · overridden — ${p.overrideReason ?? ""}` : ""}
+                                  {!canOverride && !p.overridden && (p.duplicateKeys.length > 0 || p.unknownCourses.length > 0)
+                                    ? " · cannot be overridden — correct the duplicates / unknown courses first"
+                                    : ""}
+                                </p>
+                                {canOverride && !p.overridden ? (
+                                  <div className="flex flex-wrap gap-2">
+                                    <input
+                                      value={overrideReason[p.id] ?? ""}
+                                      onChange={(e) => setOverrideReason((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                                      placeholder="Override reason (recorded in the audit log)"
+                                      className="min-w-64 flex-1 rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none"
+                                    />
+                                    <Button
+                                      variant="secondary"
+                                      className="h-9 px-3.5 text-xs"
+                                      disabled={overridingId === p.id}
+                                      onClick={() => void handleOverride(p.id)}
+                                    >
+                                      {overridingId === p.id ? "Overriding…" : "Override this pair"}
+                                    </Button>
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
                     </div>
                   ) : (
                     <p className="mt-2 type-sm text-muted">
@@ -511,17 +609,35 @@ export function AdminResultsPage() {
                         {r.matchNotes ? <span className="block max-w-56 truncate type-xs text-muted" title={r.matchNotes}>{r.matchNotes}</span> : null}
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                        <Button
-                          variant="secondary"
-                          className="h-8 px-3 text-xs"
-                          disabled={r.isPublished}
-                          onClick={() => {
-                            setCorrecting(r.id);
-                            setCorrectForm({ studentId: r.studentIdRaw, courseCode: r.courseCodeRaw ?? "", letterGrade: r.letterGrade ?? "", gradePoint: r.gradePoint === null ? "" : String(r.gradePoint), reason: "", confirmRetake: false });
-                          }}
-                        >
-                          Correct
-                        </Button>
+                        {r.isVoided ? (
+                          <span className="inline-block rounded-full border border-line bg-sunken px-2.5 py-0.5 text-[11px] font-medium text-muted">voided</span>
+                        ) : (
+                          <>
+                            <Button
+                              variant="secondary"
+                              className="h-8 px-3 text-xs"
+                              disabled={r.isPublished}
+                              onClick={() => {
+                                setCorrecting(r.id);
+                                setCorrectForm({ studentId: r.studentIdRaw, courseCode: r.courseCodeRaw ?? "", letterGrade: r.letterGrade ?? "", gradePoint: r.gradePoint === null ? "" : String(r.gradePoint), reason: "", confirmRetake: false });
+                              }}
+                            >
+                              Correct
+                            </Button>{" "}
+                            <Button
+                              variant="secondary"
+                              className="h-8 px-3 text-xs"
+                              disabled={r.isPublished}
+                              title="Void this record — it stays in the audit trail but never publishes"
+                              onClick={() => {
+                                setVoiding(r.id);
+                                setVoidReason("");
+                              }}
+                            >
+                              Void
+                            </Button>
+                          </>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -595,6 +711,26 @@ export function AdminResultsPage() {
           <div className="flex justify-end gap-2">
             <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setCorrecting(null)}>Cancel</Button>
             <Button className="h-9 px-3.5 text-xs" disabled={!correcting} onClick={() => correcting && void handleCorrect(correcting)}>Save correction</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Void modal (0032): an unpublished record that turns out to be
+          spurious is voided, never deleted — the row stays for audit
+          but is excluded from validation counts and publication. */}
+      <Modal
+        open={voiding !== null}
+        onOpenChange={(open) => { if (!open) setVoiding(null); }}
+        title="Void result record"
+        description="The record is kept for audit but will never publish, and it stops counting against its page pair. A published record cannot be voided — use republication instead."
+      >
+        <div className="space-y-4">
+          <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
+            <input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. OCR ghost row, no such student on the sheet" />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setVoiding(null)}>Cancel</Button>
+            <Button className="h-9 px-3.5 text-xs" disabled={!voiding || !voidReason.trim()} onClick={() => voiding && void handleVoid(voiding)}>Void record</Button>
           </div>
         </div>
       </Modal>

@@ -5,8 +5,10 @@
  * including 0028) with an injected transaction runner + fake storage.
  * No live DB, no production data, no push, no deploy.
  *
- * Covered: list/detail (platform admin only; moderator + non-admin
- * 403); approve → ANONYMIZE (user row kept with placeholder email,
+ * Covered: list/detail (platform admin only; non-admin 403 — the
+ * moderator role was removed by migration 0034, so no moderator row
+ * can be seeded at all; the CHECK refusal is asserted in
+ * `moderator-removal.test.ts`); approve → ANONYMIZE (user row kept with placeholder email,
  * phones cleared, ID images deleted from storage + rows, sessions
  * revoked, OTP/re-registration/status tokens consumed, Google tokens
  * deleted) while EVERY listed record type is preserved verbatim — the
@@ -45,7 +47,6 @@ interface Harness {
   transact: <T>(fn: (db: DbPort) => Promise<T>) => Promise<T>;
   storage: FakeStorage;
   adminId: string;
-  moderatorId: string;
   studentUserId: string;
   facultyUserId: string;
   facultyProfileId: string;
@@ -77,7 +78,6 @@ async function makeHarness(): Promise<Harness> {
   };
 
   const adminId = randomUUID();
-  const moderatorId = randomUUID();
   const studentUserId = randomUUID();
   const facultyUserId = randomUUID();
   const facultyProfileId = randomUUID();
@@ -93,14 +93,13 @@ async function makeHarness(): Promise<Harness> {
      insert into courses(id,code,title,short_form,credit) values('c1','CSE-421','Artificial Intelligence','AI',3);
      insert into course_offerings(id,course_id,academic_session_id,batch_id,section_id)
        values('o1','c1','as1','b60','s60a');
-     -- admin + moderator + plain student + faculty users
+     -- admin + plain student + faculty users (no moderator: the role was
+     -- removed by migration 0034 and the CHECK forbids seeding one)
      insert into "user"(id,name,email,"emailVerified") values
        ('${adminId}','Test Admin','admin@e2e-test.example',true),
-       ('${moderatorId}','Test Moderator','moderator@e2e-test.example',true),
        ('${studentUserId}','Student One','student1@e2e-test.example',true),
        ('${facultyUserId}','Dr Deleteme','faculty@e2e-test.example',true);
      insert into admin_roles(user_id,role) values('${adminId}','platform_admin');
-     insert into admin_roles(user_id,role,university) values('${moderatorId}','university_moderator','Metropolitan University');
      insert into "account"(id,"accountId","providerId","userId",password,"createdAt","updatedAt")
        values('${randomUUID()}','${facultyUserId}','credential','${facultyUserId}','scrypt-hash-placeholder','${now}','${now}');
      -- faculty profile (SUSPENDED: the post-request state) + host profile
@@ -169,7 +168,7 @@ async function makeHarness(): Promise<Harness> {
      insert into result_corrections(id,result_record_id,corrected_by,field,old_value,new_value,reason)
        values('${randomUUID()}','rr1','${adminId}','letter_grade','B+','A-','OCR repair');`,
   );
-  return { pg, db, transact, storage, adminId, moderatorId, studentUserId, facultyUserId, facultyProfileId, requestId };
+  return { pg, db, transact, storage, adminId, studentUserId, facultyUserId, facultyProfileId, requestId };
 }
 
 async function count(pg: PGlite, text: string, params: unknown[] = []): Promise<number> {
@@ -191,15 +190,11 @@ describe("admin deletion-request review (Phase 2g)", () => {
     assert.equal(all.items[0].requesterEmail, "faculty@e2e-test.example");
     assert.equal(all.items[0].status, "pending");
     assert.equal(all.items[0].profileStatus, "SUSPENDED");
+    assert.equal(all.items[0].isSuspended, true, "Q-012: the suspended status must be visible to the reviewing admin");
     const pending = await listDeletionRequestsImpl(h.adminId, { status: "pending" }, { db: h.db });
     assert.equal(pending.items.length, 1);
     const approved = await listDeletionRequestsImpl(h.adminId, { status: "approved" }, { db: h.db });
     assert.equal(approved.items.length, 0);
-    await assert.rejects(
-      listDeletionRequestsImpl(h.moderatorId, {}, { db: h.db }),
-      (e: unknown) => e instanceof AdminForbiddenError,
-      "a moderator listed deletion requests",
-    );
     await assert.rejects(
       listDeletionRequestsImpl(h.studentUserId, {}, { db: h.db }),
       (e: unknown) => e instanceof AdminForbiddenError,
@@ -209,6 +204,8 @@ describe("admin deletion-request review (Phase 2g)", () => {
 
   it("shows preservation counts on the detail; 404 for an unknown id", async () => {
     const detail = await getDeletionRequestImpl(h.adminId, h.requestId, { db: h.db });
+    assert.equal(detail.isSuspended, true, "Q-012: the detail must flag the suspended requester");
+    assert.equal(detail.profileStatus, "SUSPENDED");
     assert.equal(detail.counts.attendanceRecords, 1);
     assert.equal(detail.counts.marksSheetEntries, 1);
     assert.equal(detail.counts.sectionCourses, 1);
@@ -314,11 +311,14 @@ describe("admin deletion-request review (Phase 2g)", () => {
     for (const key of ["attendance", "marks", "courses", "enrollments", "results", "cgpa", "corrections", "uploads", "reviews"] as const) {
       assert.deepEqual(after[key].rows, before[key].rows, `${key} changed by anonymization`);
     }
-    // Audit rows preserved (the pre-existing two) + exactly one new
-    // decision row; the application record itself is untouched.
+    // Audit rows preserved (the pre-existing two) + exactly two new
+    // rows: `identity.reference_created` (Q-007 — the reference is
+    // minted in the same transaction as the anonymization) and then
+    // the decision row; the application record itself is untouched.
     const auditsAfter = await h.pg.query<{ actor_user_id: string | null; action: string; target_user_id: string | null }>(`select actor_user_id, action, target_user_id from audit_logs order by created_at, action`);
-    assert.equal(auditsAfter.rows.length, before.audits.rows.length + 1);
+    assert.equal(auditsAfter.rows.length, before.audits.rows.length + 2);
     assert.deepEqual(auditsAfter.rows.slice(0, before.audits.rows.length), before.audits.rows);
+    assert.equal(auditsAfter.rows[auditsAfter.rows.length - 2].action, "identity.reference_created");
     assert.equal(auditsAfter.rows[auditsAfter.rows.length - 1].action, "faculty.deletion_request.approved");
     const vr = await h.pg.query<{ status: string }>(`select status from verification_requests where id = 'vr-fac'`);
     assert.equal(vr.rows[0].status, "approved");
@@ -397,6 +397,11 @@ describe("admin deletion-request review (Phase 2g)", () => {
       [h.requestId],
     );
     assert.equal(audit.rows.length, 1);
+    // Q-012: after the explicit Admin rejection the requester is no
+    // longer suspended, and the list reflects that.
+    const listed = await listDeletionRequestsImpl(h.adminId, {}, { db: h.db });
+    assert.equal(listed.items[0].isSuspended, false);
+    assert.equal(listed.items[0].profileStatus, "APPROVED");
   });
 
   it("refuses reject without a reason, a second decision, an unknown id, and non-admin deciders", async () => {
@@ -411,13 +416,6 @@ describe("admin deletion-request review (Phase 2g)", () => {
         db: h.db, transact: h.transact, storage: h.storage,
       }),
       /REASON_REQUIRED/,
-    );
-    await assert.rejects(
-      decideDeletionRequestImpl(h.moderatorId, h.requestId, "approve", "", {
-        db: h.db, transact: h.transact, storage: h.storage,
-      }),
-      (e: unknown) => e instanceof AdminForbiddenError,
-      "a moderator decided a deletion request",
     );
     await assert.rejects(
       decideDeletionRequestImpl(h.studentUserId, h.requestId, "approve", "", {
@@ -465,5 +463,21 @@ describe("admin deletion-request review (Phase 2g)", () => {
     );
     const rows = await h.pg.query<{ n: string }>(`select count(*) as n from faculty_deletion_requests where user_id = $1`, [h.facultyUserId]);
     assert.equal(Number(rows.rows[0].n), 2, "a new request after a rejection was blocked");
+  });
+
+  it("migration 0028 (L-13 fold): id defaults to gen_random_uuid() when omitted", async () => {
+    // The faculty service always supplies an id; the default exists so
+    // an ad-hoc/manual insert can never fail on a missing id.
+    const inserted = await h.pg.query<{ id: string }>(
+      `insert into faculty_deletion_requests(user_id,faculty_profile_id,status,requested_at,created_at,updated_at)
+       values($1,$2,'rejected',now(),now(),now()) returning id`,
+      [h.facultyUserId, h.facultyProfileId],
+    );
+    assert.equal(inserted.rows.length, 1);
+    assert.match(
+      inserted.rows[0].id,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      "the default must be a UUID",
+    );
   });
 });

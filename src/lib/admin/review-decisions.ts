@@ -68,7 +68,7 @@ export type ReviewStatus =
 
 export type ReviewDecision = "APPROVED" | "REJECTED";
 
-export type AdminRole = "platform_admin" | "university_moderator";
+export type AdminRole = "platform_admin";
 
 /** Statuses a decision may be taken from. Anything else refuses the write. */
 export const DECIDABLE_STATUSES: readonly ReviewStatus[] = [
@@ -116,27 +116,34 @@ export function decisionToStatus(decision: ReviewDecision): ReviewStatus {
   return decision === "APPROVED" ? "approved" : "rejected";
 }
 
-/** True only for the two roles the `admin_roles` table can hold. */
+/** True only for the one role the `admin_roles` table can hold. */
 export function isAdminRole(role: unknown): role is AdminRole {
-  return role === "platform_admin" || role === "university_moderator";
+  return role === "platform_admin";
 }
 
 /**
- * True when the admin's university scope is usable. A `platform_admin` is
- * unscoped by design (`university` is always null for them). A
- * `university_moderator` MUST carry a non-empty university: every scope
- * check in `review.server.ts` treats a falsy university as "no scope
- * filter", so a moderator with NULL university would silently read as
- * unscoped (fail-open). `requireAdmin` rejects that row outright — the
- * `admin_roles` CHECK constraint is the first line of defence, this is
- * the second. Pure, so the rule is unit-testable without a database.
+ * True when the admin's scope is usable. There is exactly one Platform
+ * Admin, unscoped by design (`university` is always null for them), so
+ * this is trivially true for `platform_admin` and false for anything
+ * else. The `university_moderator` role was removed (Master
+ * Specification v1.1.2; migration 0034): no moderator scope exists any
+ * more. This function is RETAINED (not deleted) because the frozen
+ * `control-center.server.ts` still imports and calls it; deleting it
+ * would break that file. Its call sites in `review.server.ts`,
+ * `suspend.server.ts` and `deletion-requests.server.ts` keep calling
+ * it as a defence-in-depth check — it now only ever returns true for
+ * the platform admin. The parameter is `unknown` on purpose: the DB
+ * returns an untyped role string, and a legacy row could still carry
+ * any value, so the check must classify raw values, not only values
+ * the type system already admits. Pure, so the rule is unit-testable
+ * without a database.
  */
 export function isValidAdminScope(
-  role: AdminRole,
+  role: unknown,
   university: string | null,
 ): boolean {
-  if (role !== "university_moderator") return true;
-  return typeof university === "string" && university.trim().length > 0;
+  void university;
+  return role === "platform_admin";
 }
 
 export type DecisionValidation =

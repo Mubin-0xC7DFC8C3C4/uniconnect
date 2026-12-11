@@ -13,18 +13,15 @@
  * - verifyFacultyReregistrationOtp(email, code) -> { token }
  *   (30-min, single-use), 400 OTP_INVALID_OR_EXPIRED, 403
  *   OTP_ATTEMPTS_EXCEEDED
- *
- * STOP (Phase 2F, 2026-12-08): the SUBMIT that would consume the
- * token is blocked by a schema gap — `fac_faculty_profiles.user_id`
- * is UNIQUE (migration 0015), so a new PENDING row on the same user
- * row is impossible without a migration (see
- * `./faculty-reregistration.server.ts` header). No submit client
- * exists in this stage.
+ * - submitFacultyReregistration(input) -> { profileId, attemptNo,
+ *   attemptsRemaining } (P-10 / 0029), 409 DUPLICATE_REGISTRATION
+ *   (SEC-29 generic) or RE_REGISTRATION_LIMIT_REACHED (cap reached)
  */
 import { ApiError } from "@/lib/registration-api";
 import {
   requestFacultyReregistrationOtp as requestFacultyReregistrationOtpFn,
   verifyFacultyReregistrationOtp as verifyFacultyReregistrationOtpFn,
+  submitFacultyReregistration as submitFacultyReregistrationFn,
 } from "@/lib/faculty/faculty-reregistration.functions";
 
 function toApiError(err: unknown): ApiError {
@@ -86,4 +83,44 @@ export async function verifyFacultyReregistrationOtp(input: {
     throw new ApiError(result.status, result.code, result.message);
   }
   return { token: result.token };
+}
+
+export type SubmitFacultyReregistrationResponse = {
+  profileId: string;
+  attemptNo: number;
+  attemptsRemaining: number;
+};
+
+/**
+ * Stage 3 of OTP-gated faculty re-registration (P-10 / 0029): submit
+ * the new application with the single-use token from stage 2. A
+ * non-eligible email or a bad token is 409 `DUPLICATE_REGISTRATION`
+ * (SEC-29 generic); a reached 3-attempt cap is 409
+ * `RE_REGISTRATION_LIMIT_REACHED` ("contact the admin" — the token
+ * stays usable after an admin grant). The response carries the
+ * attempt number so the UI can show "Attempt N of 3".
+ */
+export async function submitFacultyReregistration(input: {
+  email: string;
+  token: string;
+  fullName: string;
+  designation: string;
+  department: string;
+  phone?: string | null;
+  password: string;
+}): Promise<SubmitFacultyReregistrationResponse> {
+  let result: Awaited<ReturnType<typeof submitFacultyReregistrationFn>>;
+  try {
+    result = await submitFacultyReregistrationFn({ data: input });
+  } catch (err) {
+    throw toApiError(err);
+  }
+  if (!result.ok) {
+    throw new ApiError(result.status, result.code, result.message);
+  }
+  return {
+    profileId: result.profileId,
+    attemptNo: result.attemptNo,
+    attemptsRemaining: result.attemptsRemaining,
+  };
 }

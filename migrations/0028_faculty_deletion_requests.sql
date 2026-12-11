@@ -27,7 +27,7 @@
 -- (dropped per A5/A15).
 
 create table if not exists faculty_deletion_requests (
-  id text primary key,
+  id text primary key default gen_random_uuid()::text,
   user_id text not null references "user" (id),
   faculty_profile_id text not null references fac_faculty_profiles (id),
   status text not null default 'pending'

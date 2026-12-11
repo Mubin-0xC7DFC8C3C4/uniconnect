@@ -33,6 +33,17 @@
  *   Sessions revoked at request time stay revoked — the requester
  *   signs in fresh.
  *
+ *   SUSPENDED REQUESTERS (Q-012, owner decision 2026-12-10): a
+ *   request from an already-suspended faculty member is decided
+ *   case-by-case by an explicit Admin decision here — never
+ *   auto-approved or auto-rejected. The list/detail surface
+ *   `isSuspended` so the reviewing admin sees the state plainly.
+ *   A PENDING request also cannot be bypassed by an unrelated
+ *   re-approval: `decideFaculty` refuses APPROVE while a request is
+ *   pending (M-18/D-C10) — the only way back to APPROVED is this
+ *   flow's REJECT decision, or the request's own APPROVE (anonymize).
+ *   Non-suspended behaviour is unchanged.
+ *
  * TRANSACTIONALITY: the whole decision (status flip + anonymization /
  * reactivation + audit) runs in ONE transaction (`withTransaction` in
  * production; an injectable runner in tests — same pattern as
@@ -46,11 +57,11 @@
  * bytes are gone is recoverable — the byte delete is idempotent for a
  * missing key on every driver, so the admin simply decides again).
  *
- * AUTH: `platform_admin` ONLY (a moderator's university scope does
- * not map to faculty — `fac_faculty_profiles` carries no university —
- * and anonymization is irreversible). The role is read from
- * `admin_roles`, never from a client flag (same rule as
- * `requireAdmin` in `./review.server.ts` / `./suspend.server.ts`).
+ * AUTH: `platform_admin` ONLY (anonymization is irreversible, and
+ * there is no second admin role — the `university_moderator` role was
+ * removed by migration 0034). The role is read from `admin_roles`,
+ * never from a client flag (same rule as `requireAdmin` in
+ * `./review.server.ts` / `./suspend.server.ts`).
  *
  * TESTABILITY: this module takes injectable `{ db, transact, storage }`
  * ports and imports only relative modules, so the `node:test` suite
@@ -60,7 +71,8 @@
 import type { DbPort } from "../registration/register.server.ts";
 export type { DbPort } from "../registration/register.server.ts";
 import { withTransaction } from "../registration/register.server.ts";
-import { isAdminRole, isValidAdminScope } from "./review-decisions.ts";
+import { mintIdentityReference } from "./identity-references.server.ts";
+import { warnIfReasonContainsPii } from "./audit-metadata.ts";
 
 /** 403 — the caller is signed in but holds no (sufficient) admin role. */
 export class AdminForbiddenError extends Error {
@@ -94,6 +106,16 @@ export interface DeletionRequestListItem {
   department: string | null;
   designation: string | null;
   profileStatus: string | null;
+  /**
+   * Q-012 (owner decision 2026-12-10): true when the requester's
+   * faculty profile is SUSPENDED at read time. The Admin review
+   * screen must surface this clearly — a suspended requester is
+   * decided case-by-case by an explicit Admin decision, never
+   * auto-approved or auto-rejected. (A requester is SUSPENDED either
+   * because the request itself suspended them, or because they were
+   * already suspended when they submitted under Q-012.)
+   */
+  isSuspended: boolean;
   status: DeletionRequestStatus;
   reason: string | null;
   reviewReason: string | null;
@@ -145,6 +167,12 @@ export interface DecideDeletionRequestResult {
     googleConnections: number;
     oauthStates: number;
   };
+  /**
+   * Q-007 restricted identity reference minted on approve (the
+   * platform's handle for this person after anonymization).
+   * Undefined on reject — nothing was anonymized.
+   */
+  identityReference?: string;
 }
 
 /** Max decision-reason length, mirroring the suspension-reason cap. */
@@ -168,24 +196,21 @@ async function resolveStorage(deps: DeletionRequestDeps): Promise<DeletionStorag
 
 /**
  * Read the caller's admin role from the DB. Throws 403 when there is
- * none, or when the caller is a moderator — deletion review is a
- * platform-admin action (see the module header). Mirrors
- * `requireAdminRole` in `./suspend.server.ts` (same SQL, same
- * validation); the two must stay in sync.
+ * none or when the caller is not the platform admin — deletion review
+ * is a platform-admin action (see the module header). Mirrors
+ * `requireAdminRole` in `./suspend.server.ts` (same SQL); the two must
+ * stay in sync.
  */
 async function requirePlatformAdmin(
   db: DbPort,
   userId: string,
 ): Promise<void> {
   const rows = await db.query(
-    `select role, university from admin_roles where user_id = $1 limit 1`,
+    `select role from admin_roles where user_id = $1 limit 1`,
     [userId],
   );
   const row = rows[0];
-  if (!row || !isAdminRole(row.role)) throw new AdminForbiddenError();
-  const university = (row.university as string | null) ?? null;
-  if (!isValidAdminScope(row.role, university)) throw new AdminForbiddenError();
-  if (String(row.role) !== "platform_admin") {
+  if (!row || String(row.role) !== "platform_admin") {
     throw new AdminForbiddenError(
       "Forbidden: deletion requests are reviewed by a platform admin.",
     );
@@ -198,6 +223,7 @@ function toIso(value: unknown): string | null {
 }
 
 function mapListRow(r: Record<string, unknown>): DeletionRequestListItem {
+  const profileStatus = (r.profile_status as string | null) ?? null;
   return {
     id: String(r.id),
     userId: String(r.user_id),
@@ -205,7 +231,8 @@ function mapListRow(r: Record<string, unknown>): DeletionRequestListItem {
     requesterEmail: (r.requester_email as string | null) ?? "",
     department: (r.department as string | null) ?? null,
     designation: (r.designation as string | null) ?? null,
-    profileStatus: (r.profile_status as string | null) ?? null,
+    profileStatus,
+    isSuspended: profileStatus === "SUSPENDED",
     status: String(r.status) as DeletionRequestStatus,
     reason: (r.reason as string | null) ?? null,
     reviewReason: (r.review_reason as string | null) ?? null,
@@ -383,6 +410,11 @@ export async function decideDeletionRequestImpl(
   if (decision === "reject" && !reason) {
     throw new Error("REASON_REQUIRED: a reason is required to reject a deletion request.");
   }
+  // Q-005: warn-only PII scan of the free-text reason (logged once,
+  // flagged in both decision audit rows; never rejected).
+  const deletionPii = warnIfReasonContainsPii(reason);
+  const deletionPiiWarning = deletionPii.warning;
+  if (deletionPiiWarning) console.warn(`[audit] deletion decision reason PII warning: ${deletionPiiWarning}`);
   if (reason.length > MAX_DELETION_DECISION_REASON_LENGTH) {
     throw new Error(
       `REASON_TOO_LONG: Reason must be ${MAX_DELETION_DECISION_REASON_LENGTH} characters or fewer.`,
@@ -493,7 +525,17 @@ export async function decideDeletionRequestImpl(
       await tx.query(
         `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
          values ($1, 'faculty.deletion_request.rejected', $2, 'faculty_deletion_request', $3, $4::jsonb, $5)`,
-        [adminUserId, userId, requestId, JSON.stringify({ reason }), now],
+        [
+          adminUserId,
+          userId,
+          requestId,
+          JSON.stringify({
+            reason,
+            // Q-005: warn-only PII scan of the free-text reason.
+            ...(deletionPiiWarning ? { reasonPiiWarning: true } : {}),
+          }),
+          now,
+        ],
       );
       return {
         requestId,
@@ -523,6 +565,16 @@ export async function decideDeletionRequestImpl(
     const anonymizedEmail = String(
       (anonymized[0] as Record<string, unknown> | undefined)?.email ?? "",
     );
+    // Q-007: mint the restricted identity reference in the SAME
+    // transaction as the anonymization, so an anonymized account
+    // never exists without its reference. One reference per person,
+    // ever — a second approval for the same user returns the
+    // existing one (the mint is idempotent per subject).
+    const { reference: identityReference } = await mintIdentityReference(tx, {
+      subjectUserId: userId,
+      subjectKind: "faculty",
+      createdBy: adminUserId,
+    });
     await tx.query(
       `update fac_faculty_profiles set phone = null, updated_at = $2 where id = $1`,
       [facultyProfileId, now],
@@ -581,7 +633,13 @@ export async function decideDeletionRequestImpl(
         requestId,
         JSON.stringify({
           reason: reason || null,
+          // Q-005: the anonymized PLACEHOLDER email is the only email
+          // ever allowed in audit metadata (non-routable, identifies
+          // nobody). The pre-anonymization address never appears.
           anonymizedEmail,
+          identityReference,
+          // Q-005: warn-only PII scan of the free-text reason.
+          ...(deletionPiiWarning ? { reasonPiiWarning: true } : {}),
           idImagesDeleted: deletedDocs.length,
           sessionsRevoked: deletedSessions.length,
           otpCodesConsumed: deletedOtps.length,
@@ -593,6 +651,7 @@ export async function decideDeletionRequestImpl(
       requestId,
       status: "approved" as const,
       email: anonymizedEmail,
+      identityReference,
       deleted: {
         idDocuments: deletedDocs.length,
         sessions: deletedSessions.length,

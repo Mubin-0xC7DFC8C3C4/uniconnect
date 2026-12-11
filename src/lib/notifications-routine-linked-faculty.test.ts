@@ -37,6 +37,17 @@ const FAC_OTHER = "fac-other";
 let t: TestPglite;
 let db: DbPort;
 
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 async function seed() {
   t = await createTestPglite();
   db = { query: async (text, params = []) => t.sql.query(text, params) };
@@ -123,7 +134,7 @@ describe("resolveRoutineRecipients: linked faculty (Phase 2C, A12)", () => {
     assert.ok(!ids.includes(FAC_OTHER), "faculty linked to another offering must not be a recipient");
     assert.ok(ids.includes("stu-a"), "the enrolled student is still notified");
 
-    const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
     assert.equal(await countNotifications(FAC_LINKED), 1);
     assert.equal(await countOutbox("linked@e2e-test.example"), 1);
@@ -145,7 +156,7 @@ describe("resolveRoutineRecipients: linked faculty (Phase 2C, A12)", () => {
       1,
       "the resolver must dedupe the linked faculty member",
     );
-    await publishRoutineImpl(ADMIN, uploadId, { db });
+    await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(await countNotifications(FAC_LINKED), 1);
     assert.equal(await countOutbox("linked@e2e-test.example"), 1);
     await t.pg.close();

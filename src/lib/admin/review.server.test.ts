@@ -97,26 +97,22 @@ function handlerBlock(source: string, name: string): string {
   return next === -1 ? source.slice(start) : source.slice(start, next);
 }
 
-// ── (1) Moderator with NULL university is rejected, not unscoped ───────────
+// ── (1) Moderator role removed — no moderator scope exists any more ───────
 
-describe("isValidAdminScope — moderator NULL university is fail-closed", () => {
+describe("isValidAdminScope — moderator role removed (absence)", () => {
   it("platform_admin is unscoped by design (null university is valid)", () => {
     assert.equal(isValidAdminScope("platform_admin", null), true);
     assert.equal(isValidAdminScope("platform_admin", "Metropolitan University"), true);
   });
 
-  it("university_moderator with a university is valid", () => {
+  it("university_moderator is rejected outright (role removed, migration 0034)", () => {
+    // Absence: the role no longer exists, so no university value can
+    // ever make it valid — not even a non-empty one.
     assert.equal(
       isValidAdminScope("university_moderator", "Metropolitan University"),
-      true,
+      false,
     );
-  });
-
-  it("university_moderator with NULL university is invalid (fail-open prevented)", () => {
     assert.equal(isValidAdminScope("university_moderator", null), false);
-  });
-
-  it("university_moderator with a blank university is invalid", () => {
     assert.equal(isValidAdminScope("university_moderator", ""), false);
     assert.equal(isValidAdminScope("university_moderator", "   "), false);
   });
@@ -129,7 +125,7 @@ describe("isValidAdminScope — moderator NULL university is fail-closed", () =>
     );
     assert.ok(
       block.includes("if (!isValidAdminScope(row.role, university)) throw new AdminForbiddenError();"),
-      "a moderator with NULL university must get the 403 AdminForbiddenError",
+      "a non-platform-admin role must get the 403 AdminForbiddenError",
     );
   });
 });

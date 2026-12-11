@@ -64,6 +64,10 @@ import { z } from "zod";
 import { validatePostgresConnectionString } from "../db.ts";
 import { normalizeStudentId } from "./normalize-student-id.ts";
 import { MAX_PASSWORD_LENGTH } from "./registration-inputs.ts";
+import {
+  assignReRegistrationAttempt,
+  type ApplicantKind,
+} from "./reregistration-ledger.server.ts";
 
 /** Max ID image size: 5 MB each. */
 export const MAX_ID_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -328,6 +332,13 @@ export type RegisterStudentResult = {
    * `processRegistrationSubmission` in `./submit-registration.server.ts`.
    */
   reRegistered?: boolean;
+  /**
+   * NOTE (SEC-29, 2026-12-11): the ledger attempt number is NOT
+   * returned here. The outward submit result must be indistinguishable
+   * in shape from a fresh registration — the attempt number lives in
+   * the `registration.reregistered` audit metadata and the ledger
+   * (admin-visible), never in the submitter-facing response.
+   */
 };
 
 /**
@@ -622,8 +633,16 @@ export async function registerStudent(
  *   the NEW application).
  * - verification_requests: a NEW 'pending_review' row (admissible
  *   under the one-open-request index — the old row is 'rejected').
+ * - re_registration_attempts (P-10 / 0029): the ledger row for this
+ *   attempt, assigned in this same transaction (attempt number =
+ *   max existing + 1, consumed at submit). A cap-reached submit
+ *   throws 409 `RE_REGISTRATION_LIMIT_REACHED` BEFORE any of the
+ *   writes below, so the token consume rolls back with it and the
+ *   token stays usable after an admin grant.
  * - audit_logs: `registration.reregistered` with the previous
  *   request id, so the re-application is traceable to the rejection.
+ *   The audit metadata carries the attempt number (ids + attempt
+ *   number only — no name/email copied into metadata, Q-005).
  *
  * A 23505 race (another registration taking the student ID, or a
  * concurrent re-registration opening a request first) maps to the
@@ -647,7 +666,29 @@ async function reRegisterRejectedStudent(
   const { userId, previousRequestId, input, passwordHash, profileDepartment, profileBatch, academicSelectionJson } = args;
   const verificationRequestId = randomUUID();
   const now = new Date().toISOString();
+  let attempt: { attemptNo: number; attemptsRemaining: number } | null = null;
   try {
+    // P-10 / 0029: the new `verification_requests` row is inserted
+    // FIRST — the ledger row references it (`verification_request_id`
+    // FK), so the request must exist before the attempt is recorded.
+    // The ledger assign follows immediately in the same transaction:
+    // a cap-reached submit throws here (409
+    // RE_REGISTRATION_LIMIT_REACHED) and the whole transaction —
+    // including this request row and the token consume — rolls back,
+    // so the token stays usable after an admin grant. A concurrent
+    // submit colliding on the ledger unique index is a 23505 and maps
+    // to the generic duplicate below, like every other race in this
+    // function.
+    await db.query(
+      `insert into verification_requests (id, user_id, status, submitted_at, academic_selection)
+       values ($1, $2, 'pending_review', $3, $4::jsonb)`,
+      [verificationRequestId, userId, now, academicSelectionJson],
+    );
+    attempt = await assignReRegistrationAttempt(db, {
+      userId,
+      applicantKind: "student" as ApplicantKind,
+      verificationRequestId,
+    });
     await db.query(
       `update "user" set name = $2, "emailVerified" = false, "updatedAt" = $3
         where id = $1`,
@@ -701,11 +742,6 @@ async function reRegisterRejectedStudent(
       [userId, input.personalEmail],
     );
     await db.query(
-      `insert into verification_requests (id, user_id, status, submitted_at, academic_selection)
-       values ($1, $2, 'pending_review', $3, $4::jsonb)`,
-      [verificationRequestId, userId, now, academicSelectionJson],
-    );
-    await db.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, metadata, created_at)
        values ($1, 'registration.reregistered', $1, 'verification_request', $2::jsonb, $3)`,
       [
@@ -714,6 +750,7 @@ async function reRegisterRejectedStudent(
           verificationRequestId,
           previousRequestId,
           studentId: input.studentId,
+          reRegistrationAttempt: attempt!.attemptNo,
         }),
         now,
       ],

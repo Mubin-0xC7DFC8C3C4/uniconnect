@@ -28,6 +28,7 @@
  * in `academic_policies` — no values are invented here.
  */
 import { randomUUID } from "node:crypto";
+import { withTransaction } from "../registration/register.server.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,13 +47,20 @@ import {
 import { computeCgpa, parsePolicies } from "./cgpa.server.ts";
 import { pairResultPages, type PairingReport } from "./pairing.ts";
 import {
+  checkPairPublishGate,
+  persistPairRows,
+  recomputePairForUpload,
+} from "./pairing-rows.server.ts";
+import {
   REFERENCE_COURSE_CODES,
   isReferenceExamination,
 } from "./result-schema.ts";
 import {
+  notifyResultsCorrected,
   notifyResultsPublished,
   runNotificationBestEffort,
   type DispatchResult,
+  type ResultsCorrectedInput,
   type ResultsPublishedInput,
 } from "../notifications.server.ts";
 
@@ -85,6 +93,28 @@ export interface ResultAdminDeps {
     db: DbPort,
     input: ResultsPublishedInput,
   ) => Promise<DispatchResult>;
+  /**
+   * Test seam for the post-publish CORRECTED-result notification
+   * step. Defaults to the real dispatcher
+   * (`notifyResultsCorrected`). Same after-commit, best-effort
+   * contract as `notifyPublished`; it runs only when this publication
+   * superseded at least one previously published (student, course)
+   * pair, and never for a failed/rolled-back publication.
+   */
+  notifyCorrected?: (
+    db: DbPort,
+    input: ResultsCorrectedInput,
+  ) => Promise<DispatchResult>;
+  /**
+   * Transaction runner (same pattern as Routine Admin
+   * `publishRoutineImpl`). Defaults to `withTransaction` (real
+   * Postgres pool in production, PGLite fallback when no
+   * DATABASE_URL is set). Tests inject a runner over their own
+   * PGLite — the global fallback would run against a DIFFERENT
+   * database than the test's, so a test that calls
+   * `publishResultsImpl` without `tx` is a bug, not a shortcut.
+   */
+  tx?: <T>(fn: (db: DbPort) => Promise<T>) => Promise<T>;
 }
 
 async function resolveDb(deps: ResultAdminDeps): Promise<DbPort> {
@@ -245,6 +275,7 @@ async function storeMatchedRecords(
   records: Awaited<ReturnType<typeof matchResultRecords>>["records"],
   semesterId: string | null,
   sessionId: string | null,
+  pageNo: number,
 ): Promise<void> {
   // The unique index on (student, course, semester, session, attempt_no)
   // is NULLS NOT DISTINCT, so two unmatched records (null student and/or
@@ -290,8 +321,8 @@ async function storeMatchedRecords(
          (result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw,
           course_title_raw, credit, letter_grade, grade_point, status,
           semester_id, academic_session_id, attempt_no, ocr_confidence,
-          match_status, match_notes)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+          match_status, match_notes, source_page)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
       [
         uploadId,
         r.studentUserId,
@@ -309,6 +340,7 @@ async function storeMatchedRecords(
         r.ocrConfidence,
         matchStatus,
         matchNotes,
+        pageNo,
       ],
     );
   }
@@ -350,6 +382,9 @@ export async function runResultExtraction(
       await writeFile(pdfPath, body);
       // Fresh run: drop records from any earlier (partial) run of this upload.
       await db.query(`delete from result_records where result_upload_id = $1`, [uploadId]);
+      // CB-2: pair rows from an earlier run go with them — they are
+      // re-persisted below once the new pairing report is computed.
+      await db.query(`delete from result_page_pairs where upload_id = $1`, [uploadId]);
       const first = await extract(pdfPath, { pages: [1] });
       const totalPages = first.header.pageCount ?? 1;
       let header = first.header;
@@ -373,7 +408,7 @@ export async function runResultExtraction(
           expectedSemesterName: header.yearTerm,
           targetSemesterName,
         });
-        await storeMatchedRecords(db, uploadId, records, semesterId, sessionId);
+        await storeMatchedRecords(db, uploadId, records, semesterId, sessionId, pageNo);
         recordsSoFar += records.length;
         return records;
       };
@@ -437,6 +472,13 @@ export async function runResultExtraction(
           ? REFERENCE_COURSE_CODES
           : null,
       );
+      // CB-2 / 0031: persist the pairs as rows and link each stored
+      // record to its pair (via source_page). The publish gate reads
+      // these rows; the JSON report below stays for the preview UI.
+      const expectedForPairs = isReferenceExamination(header.examination, header.yearTerm)
+        ? REFERENCE_COURSE_CODES
+        : null;
+      await persistPairRows(db, uploadId, pairing, expectedForPairs);
       if (!pairing.clean) {
         warnings.push(
           `page pairing: ${pairing.misalignedPairs} misaligned pair(s), ` +
@@ -522,6 +564,8 @@ export interface ResultRecordRow {
   matchNotes: string | null;
   isPublished: boolean;
   page: number | null;
+  /** 0032 voided state: a voided record is kept for audit but never published or counted. */
+  isVoided: boolean;
 }
 
 export interface ResultValidation {
@@ -600,7 +644,8 @@ export async function getResultUploadImpl(
     matchStatus: String(r.match_status),
     matchNotes: (r.match_notes as string | null) ?? null,
     isPublished: r.is_published === true,
-    page: null,
+    page: r.source_page === null || r.source_page === undefined ? null : Number(r.source_page),
+    isVoided: r.is_voided === true,
   }));
   const validation: ResultValidation = {
     total: records.length,
@@ -614,7 +659,10 @@ export async function getResultUploadImpl(
     inconsistent: 0,
     publishable: false,
   };
+  // 0032: voided records are kept for audit but never counted and
+  // never publishable — they are excluded from every count below.
   for (const r of records) {
+    if (r.isVoided) continue;
     if (r.matchStatus === "matched") validation.matched += 1;
     else if (r.matchStatus === "ambiguous") validation.ambiguous += 1;
     else if (r.matchStatus === "unknown_student") validation.unknownStudent += 1;
@@ -624,7 +672,9 @@ export async function getResultUploadImpl(
     else if (r.matchStatus === "wrong_semester") validation.wrongSemester += 1;
     else if (r.matchStatus === "inconsistent") validation.inconsistent += 1;
   }
-  validation.publishable = records.length > 0 && validation.matched === records.length;
+  const liveRecords = records.filter((r) => !r.isVoided);
+  validation.total = liveRecords.length;
+  validation.publishable = liveRecords.length > 0 && validation.matched === liveRecords.length;
   // Publication readiness (Phase 2D): student-level counts the
   // record table alone does not show, plus the pairing report the
   // extraction stored in `extraction_summary` (null for uploads
@@ -847,7 +897,99 @@ export async function correctResultRecordImpl(
       [input.recordId, adminUserId, c.field, c.oldValue, c.newValue, reason || null],
     );
   }
+  // Spec gap (audit): corrections previously had NO `audit_logs`
+  // row — the trail lived only in `result_corrections`. Record the
+  // correction itself, with the changed fields (never the grades
+  // of other students).
+  if (changes.length > 0) {
+    await db.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+       values ($1, 'results.record_corrected', null, 'result_record', $2, $3::jsonb, now())`,
+      [
+        adminUserId,
+        input.recordId,
+        JSON.stringify({
+          fields: changes.map((c) => c.field),
+          matchStatus: matched.matchStatus,
+          attemptNo,
+          reason: reason || null,
+        }),
+      ],
+    );
+  }
+  // CB-2: a correction can change a pair's roll set (a corrected
+  // Student ID moves the record to another roll, or a corrected
+  // course code changes the pair's unknown-course state) — recompute
+  // the affected pair from the live records. The correction itself
+  // is not transactional (pre-existing shape: update + corrections
+  // inserts are sequential on the same connection), so the recompute
+  // is sequential too, on the same connection.
+  const pairRows = await db.query(
+    `select page_pair_id from result_records where id = $1 limit 1`,
+    [input.recordId],
+  );
+  const pairId = (pairRows[0] as Record<string, unknown> | undefined)?.page_pair_id;
+  if (typeof pairId === "string" && pairId) {
+    await recomputePairForUpload(db, pairId);
+  }
   return { recordId: input.recordId, matchStatus: matched.matchStatus, attemptNo };
+}
+
+/**
+ * Void one record (0032 voided state, admin-only).
+ *
+ * An UNPUBLISHED record that turns out to be spurious (an OCR
+ * ghost, a row that belongs to another sheet) is voided rather
+ * than deleted: the row is kept for audit (`is_voided = true`),
+ * excluded from validation counts and from publication, and no
+ * longer counts against its pair (the pair is recomputed in the
+ * same step). A PUBLISHED record cannot be voided here — a
+ * published record goes through republication (supersession),
+ * never a silent void. Voiding is recorded in `result_corrections`
+ * (field `is_voided`) and in `audit_logs`
+ * (`results.record_voided`).
+ */
+export async function voidResultRecordImpl(
+  adminUserId: string,
+  input: { recordId: string; reason: string },
+  deps: ResultAdminDeps = {},
+): Promise<{ recordId: string; isVoided: true }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const reason = (input.reason ?? "").trim();
+  if (!reason) {
+    throw new Error("REASON_REQUIRED: a reason is required to void a result record.");
+  }
+  const rows = await db.query(
+    `select id, page_pair_id, is_published, is_voided from result_records where id = $1 limit 1`,
+    [input.recordId],
+  );
+  const row = rows[0];
+  if (!row) throw new Error("NOT_FOUND: result record not found.");
+  if (row.is_published === true) {
+    throw new Error("INVALID_STATUS: a published record cannot be voided — use republication, not a void.");
+  }
+  if (row.is_voided === true) return { recordId: input.recordId, isVoided: true as const };
+  await db.query(
+    `update result_records set is_voided = true, corrected_by = $2, corrected_at = now(), updated_at = now()
+      where id = $1`,
+    [input.recordId, adminUserId],
+  );
+  await db.query(
+    `insert into result_corrections (result_record_id, corrected_by, field, old_value, new_value, reason)
+     values ($1, $2, 'is_voided', 'false', 'true', $3)`,
+    [input.recordId, adminUserId, reason],
+  );
+  await db.query(
+    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+     values ($1, 'results.record_voided', null, 'result_record', $2, $3::jsonb, now())`,
+    [adminUserId, input.recordId, JSON.stringify({ reason })],
+  );
+  const pairId = row.page_pair_id;
+  if (typeof pairId === "string" && pairId) {
+    await recomputePairForUpload(db, pairId);
+  }
+  return { recordId: input.recordId, isVoided: true as const };
 }
 
 /**
@@ -856,6 +998,38 @@ export async function correctResultRecordImpl(
  * letter grade must be corrected or confirmed first. Published records
  * are flagged `is_published`; a new `result_publications` row becomes
  * current for the session+semester. Previous semesters are untouched.
+ *
+ * SUPERSESSION (owner decision 2026-12-10, §3.1 — same-(student,
+ * course)-pair only): republishing a corrected (student, course) pair
+ * demotes ONLY the previously published records for exactly those
+ * pairs in this session+semester. Records for other students, other
+ * courses, or other terms are untouched. A demoted record keeps its
+ * original `published_at` (history is preserved — the timestamp is
+ * never cleared or overwritten); only `is_published` flips to false.
+ * The new record gets its own `published_at`. This fixes the old
+ * contradiction where `result_publications.is_current` was demoted
+ * but `result_records.is_published` never was, so students saw both
+ * the old and the corrected row and `finalizeCgpaImpl` read both.
+ *
+ * TRANSACTIONALITY (owner decision 2026-12-10, §3.2): the whole write
+ * set — publication insert, current flip, same-pair demotion, new
+ * records' publish flags, upload status, CGPA staleness marking, audit
+ * rows — runs in ONE transaction (same shape as `publishRoutineImpl`:
+ * upload row `FOR UPDATE` + in-transaction status re-check +
+ * validation reads on the transaction). A failure anywhere rolls
+ * every write back: no partial publication, and a concurrent second
+ * publish blocks on the lock, then reports `ALREADY_PUBLISHED`.
+ * Notifications still run AFTER the transaction commits, best-effort.
+ *
+ * CGPA (owner decision 2026-12-10, §3.2): a corrected publication
+ * may land after CGPA finalization, but the old finalized CGPA must
+ * not silently remain authoritative. Every finalized `cgpa_records`
+ * row for a student with a superseded pair in this session+semester
+ * is marked `is_finalized = false` in the same transaction (the
+ * numbers stay visible with `finalized: false` until an admin
+ * explicitly re-finalizes). No grading/retake/replacement/F-credit
+ * rule is invented here — finalization itself stays blocked where
+ * policy is unknown, exactly as before.
  */
 export async function publishResultsImpl(
   adminUserId: string,
@@ -864,78 +1038,255 @@ export async function publishResultsImpl(
 ): Promise<{ published: number }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
-  const preview = await getResultUploadImpl(adminUserId, uploadId, { db });
-  const { upload, records, validation } = preview;
-  if (upload.status === "published") {
-    throw new Error("ALREADY_PUBLISHED: this upload is already published.");
-  }
-  if (!upload.academicSessionId || !upload.semesterId) {
-    throw new Error("PUBLISH_BLOCKED: an academic session and a semester are required before publishing results.");
-  }
-  if (!validation.publishable) {
+  const runTx = deps.tx ?? withTransaction;
+  const result = await runTx(async (txDb) => {
+    // Serialize concurrent publishes of the same upload and make the
+    // status check see the committed state: a second publish blocks
+    // on this lock, then finds `published` and reports
+    // ALREADY_PUBLISHED. A missing upload is a 404 here, before any
+    // validation read.
+    const locked = await txDb.query(
+      `select status from result_uploads where id = $1 for update`,
+      [uploadId],
+    );
+    if (!locked[0]) throw new Error("NOT_FOUND: result upload not found.");
+    if (String(locked[0].status) === "published") {
+      throw new Error("ALREADY_PUBLISHED: this upload is already published.");
+    }
+    // Validation reads run on the same transaction, so the guard and
+    // the writes see one consistent snapshot (a correction landing
+    // mid-publish cannot slip between the check and the flip).
+    const preview = await getResultUploadImpl(adminUserId, uploadId, { db: txDb });
+    const { upload, records, validation } = preview;
+    if (!upload.academicSessionId || !upload.semesterId) {
+      throw new Error("PUBLISH_BLOCKED: an academic session and a semester are required before publishing results.");
+    }
+    if (!validation.publishable) {
+      throw new Error(
+        `PUBLISH_BLOCKED: ${validation.total - validation.matched} of ${validation.total} records are not matched ` +
+          `(ambiguous ${validation.ambiguous}, unknown student ${validation.unknownStudent}, duplicate ${validation.duplicate}, ` +
+          `missing field ${validation.missingField}, invalid course ${validation.invalidCourse}, ` +
+          `wrong semester ${validation.wrongSemester}, inconsistent ${validation.inconsistent}) — correct them before publishing.`,
+      );
+    }
+    // CB-2 / 0031 pair gate (in-transaction, after the
+    // all-`matched` gate): duplicates / unknowns / a roll split
+    // across two pairs / a truncated pair without an override all
+    // block; a misaligned pair needs a per-pair audited override.
+    // Pre-0031 uploads have no pair rows and pass trivially.
+    // NOTE: a refusal is RETURNED, not thrown, from this
+    // transaction — a throw would roll the transaction back and
+    // take the `results.publish_refused` audit row with it. The
+    // caller writes the audit row on the outer connection and
+    // then throws PUBLISH_BLOCKED.
+    const { blockers } = await checkPairPublishGate(txDb, uploadId);
+    if (blockers.length > 0) {
+      return { blocked: true as const, blockers };
+    }
+    // Same-pair supersession: which previously published records do
+    // this upload's (student, course) pairs replace? Only pairs in
+    // THIS upload, only this session+semester, only other uploads.
+    // Computed BEFORE the demotion, on the transaction, so the
+    // notification step after commit knows exactly what changed.
+    const supersededRows = await txDb.query(
+      `select old.id as id, old.student_user_id as student_user_id, old.course_id as course_id
+       from result_records old
+       where old.is_published
+         and old.result_upload_id <> $1
+         and old.academic_session_id = $2
+         and old.semester_id is not distinct from $3
+         and exists (
+           select 1 from result_records nw
+           where nw.result_upload_id = $1
+             and nw.student_user_id = old.student_user_id
+             and nw.course_id = old.course_id
+         )`,
+      [uploadId, upload.academicSessionId, upload.semesterId],
+    );
+    const supersededPairs = supersededRows.map((r) => ({
+      studentUserId: String(r.student_user_id),
+      courseId: String(r.course_id),
+    }));
+    const supersededStudentIds = [...new Set(supersededPairs.map((p) => p.studentUserId))];
+    // Insert the new publication as NOT current first, then flip
+    // current in ONE statement (same reason as publishRoutineImpl:
+    // the old clear-then-insert left a window with no current
+    // publication, and a failed insert — e.g. a concurrent publish —
+    // could strand the session+semester with none at all).
+    const inserted = await txDb.query(
+      `insert into result_publications (academic_session_id, semester_id, result_upload_id, published_by, is_current)
+       values ($1, $2, $3, $4, false) returning id`,
+      [upload.academicSessionId, upload.semesterId, uploadId, adminUserId],
+    );
+    const newPublicationId = String(inserted[0].id);
+    await txDb.query(
+      `update result_publications set is_current = (id = $3)
+        where academic_session_id = $1 and semester_id is not distinct from $2`,
+      [upload.academicSessionId, upload.semesterId, newPublicationId],
+    );
+    // Demote ONLY the superseded pairs. `published_at` is deliberately
+    // NOT touched: the superseded record keeps its original publish
+    // timestamp as history. Anything not matching a pair in this
+    // upload stays published.
+    let demoted = 0;
+    if (supersededPairs.length > 0) {
+      const demotedRows = await txDb.query(
+        `update result_records old set is_published = false, updated_at = now()
+          where old.is_published
+            and old.result_upload_id <> $1
+            and old.academic_session_id = $2
+            and old.semester_id is not distinct from $3
+            and exists (
+              select 1 from result_records nw
+              where nw.result_upload_id = $1
+                and nw.student_user_id = old.student_user_id
+                and nw.course_id = old.course_id
+            )
+          returning old.id`,
+        [uploadId, upload.academicSessionId, upload.semesterId],
+      );
+      demoted = demotedRows.length;
+    }
+    // 0032: voided records are never published, even if they were
+    // matched before voiding.
+    await txDb.query(
+      `update result_records set is_published = true, published_at = now(), updated_at = now()
+        where result_upload_id = $1 and not is_voided`,
+      [uploadId],
+    );
+    await txDb.query(
+      `update result_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
+      [uploadId, adminUserId],
+    );
+    // 0032: the published count is live records only — voided
+    // records are kept for audit but never published.
+    const liveCount = records.filter((r) => !r.isVoided).length;
+    await txDb.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+       values ($1, 'results.published', null, 'result_upload', $2, $3::jsonb, now())`,
+      [
+        adminUserId,
+        uploadId,
+        JSON.stringify({
+          records: liveCount,
+          sessionId: upload.academicSessionId,
+          semesterId: upload.semesterId,
+          supersededRecords: demoted,
+          supersededPairs: supersededPairs.length,
+        }),
+      ],
+    );
+    // CGPA staleness: a corrected publication after finalization
+    // must not leave the old finalized CGPA authoritative. Mark the
+    // finalized rows of exactly the superseded students stale in
+    // this same transaction; re-finalization is an explicit admin
+    // act afterwards (finalizeCgpaImpl, unchanged).
+    let staleCgpa = 0;
+    if (supersededStudentIds.length > 0) {
+      const staleRows = await txDb.query(
+        `update cgpa_records set is_finalized = false, updated_at = now()
+          where is_finalized
+            and academic_session_id = $1
+            and semester_id is not distinct from $2
+            and student_user_id = any($3)
+          returning student_user_id`,
+        [upload.academicSessionId, upload.semesterId, supersededStudentIds],
+      );
+      staleCgpa = staleRows.length;
+      if (staleCgpa > 0) {
+        await txDb.query(
+          `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+           values ($1, 'cgpa.stale_after_correction', null, 'academic_session', $2, $3::jsonb, now())`,
+          [
+            adminUserId,
+            upload.academicSessionId,
+            JSON.stringify({
+              semesterId: upload.semesterId,
+              uploadId,
+              students: staleRows.map((r) => String(r.student_user_id)),
+              supersededRecords: demoted,
+            }),
+          ],
+        );
+      }
+    }
+    return {
+      published: liveCount,
+      supersededPairs,
+      supersededCount: demoted,
+      staleCgpaCount: staleCgpa,
+      sessionId: upload.academicSessionId,
+      semesterId: upload.semesterId,
+    };
+  });
+  // CB-2 refusal (see the NOTE at the pair gate): the gate returned
+  // `blocked` instead of throwing so this audit row survives. Write
+  // it on the outer connection, then refuse.
+  if ("blocked" in result && result.blocked) {
+    await db
+      .query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'results.publish_refused', null, 'result_upload', $2, $3::jsonb, now())`,
+        [
+          adminUserId,
+          uploadId,
+          JSON.stringify({ blockers: result.blockers.map((b) => b.reason) }),
+        ],
+      )
+      .catch(() => undefined);
     throw new Error(
-      `PUBLISH_BLOCKED: ${validation.total - validation.matched} of ${validation.total} records are not matched ` +
-        `(ambiguous ${validation.ambiguous}, unknown student ${validation.unknownStudent}, duplicate ${validation.duplicate}, ` +
-        `missing field ${validation.missingField}, invalid course ${validation.invalidCourse}, ` +
-        `wrong semester ${validation.wrongSemester}, inconsistent ${validation.inconsistent}) — correct them before publishing.`,
+      `PUBLISH_BLOCKED: page pairing blocks publication — ${result.blockers.map((b) => b.reason).join("; ")}`,
     );
   }
-  // Insert the new publication as NOT current first, then flip
-  // current in ONE statement (same reason as publishRoutineImpl:
-  // the old clear-then-insert left a window with no current
-  // publication, and a failed insert — e.g. a concurrent publish —
-  // could strand the session+semester with none at all).
-  const inserted = await db.query(
-    `insert into result_publications (academic_session_id, semester_id, result_upload_id, published_by, is_current)
-     values ($1, $2, $3, $4, false) returning id`,
-    [upload.academicSessionId, upload.semesterId, uploadId, adminUserId],
-  );
-  const newPublicationId = String(inserted[0].id);
-  await db.query(
-    `update result_publications set is_current = (id = $3)
-      where academic_session_id = $1 and semester_id is not distinct from $2`,
-    [upload.academicSessionId, upload.semesterId, newPublicationId],
-  );
-  await db.query(
-    `update result_records set is_published = true, published_at = now(), updated_at = now()
-      where result_upload_id = $1`,
-    [uploadId],
-  );
-  await db.query(
-    `update result_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
-    [uploadId, adminUserId],
-  );
-  await db.query(
-    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
-     values ($1, 'results.published', null, 'result_upload', $2, $3::jsonb, now())`,
-    [
-      adminUserId,
-      uploadId,
-      JSON.stringify({ records: records.length, sessionId: upload.academicSessionId, semesterId: upload.semesterId }),
-    ],
-  );
-  // Notification AFTER the publish committed (publication + records
+  // Notifications AFTER the publish committed (publication + records
   // + audit rows above). Best effort only: a dispatcher failure is
   // audited as `notification.failed` and swallowed — it can never
-  // roll back or report this publish as failed.
+  // roll back or report this publish as failed. Two distinct
+  // notifications, partitioned by recipient (Q-004):
+  // - the corrected-result notification goes to the superseded
+  //   students, their linked faculty, and every platform_admin;
+  // - the initial-publication notification goes to everyone else on
+  //   the upload (a corrected student is never told twice about the
+  //   same upload).
+  const correctedUserIds = [...new Set(result.supersededPairs.map((p) => p.studentUserId))];
+  if (result.supersededCount > 0) {
+    const notifyCorrected = deps.notifyCorrected ?? notifyResultsCorrected;
+    await runNotificationBestEffort(
+      db,
+      () =>
+        notifyCorrected(db, {
+          uploadId,
+          supersededPairs: result.supersededPairs,
+          sessionId: result.sessionId,
+          semesterId: result.semesterId,
+        }),
+      {
+        actorUserId: adminUserId,
+        targetType: "result_upload",
+        targetId: uploadId,
+        detail: `result_corrected ${result.supersededCount} records superseded`,
+      },
+    );
+  }
   const notify = deps.notifyPublished ?? notifyResultsPublished;
   await runNotificationBestEffort(
     db,
     () =>
       notify(db, {
         uploadId,
-        published: records.length,
-        sessionId: upload.academicSessionId,
-        semesterId: upload.semesterId,
+        published: result.published,
+        sessionId: result.sessionId,
+        semesterId: result.semesterId,
+        excludeUserIds: correctedUserIds,
       }),
     {
       actorUserId: adminUserId,
       targetType: "result_upload",
       targetId: uploadId,
-      detail: `result_published ${records.length} records`,
+      detail: `result_published ${result.published} records`,
     },
   );
-  return { published: records.length };
+  return { published: result.published };
 }
 
 /**

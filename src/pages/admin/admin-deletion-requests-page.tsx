@@ -29,6 +29,10 @@ import {
   type DeletionRequestDetail,
   type DeletionRequestListItem,
 } from "@/lib/admin-review";
+import {
+  resolveIdentityReference,
+  revokeIdentityReference,
+} from "@/lib/admin/identity-references.functions";
 
 const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
 const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
@@ -68,6 +72,15 @@ export function AdminDeletionRequestsPage() {
   const [dlg, setDlg] = useState<null | { kind: "approve" | "reject"; id: string }>(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  // Q-007: restricted identity reference — minted on approval, shown
+  // in the toast so the admin can record it; resolve/revoke live in
+  // the section at the bottom of this page (platform-admin-only,
+  // per-reveal audit, purpose required, no bulk reveal).
+  const [lastReference, setLastReference] = useState<string | null>(null);
+  const [resolveRef, setResolveRef] = useState("");
+  const [resolvePurpose, setResolvePurpose] = useState("");
+  const [resolveResult, setResolveResult] = useState<string | null>(null);
+  const [resolveBusy, setResolveBusy] = useState(false);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -112,9 +125,12 @@ export function AdminDeletionRequestsPage() {
     setBusy(true);
     try {
       const res = await decideDeletionRequest(dlg.id, { decision: dlg.kind, reason });
+      if (dlg.kind === "approve" && res.identityReference) {
+        setLastReference(res.identityReference);
+      }
       toast(
         dlg.kind === "approve"
-          ? `Account anonymized (${res.email}). ${res.deleted.idDocuments} ID image(s), ${res.deleted.sessions} session(s), ${res.deleted.otpCodes} OTP code(s) removed; academic history preserved.`
+          ? `Account anonymized (${res.email}). ${res.deleted.idDocuments} ID image(s), ${res.deleted.sessions} session(s), ${res.deleted.otpCodes} OTP code(s) removed; academic history preserved.${res.identityReference ? ` Identity reference: ${res.identityReference} — record it; it is the only handle for this person now.` : ""}`
           : "Deletion request rejected — the account is active again.",
       );
       setDlg(null);
@@ -125,6 +141,47 @@ export function AdminDeletionRequestsPage() {
       toast(e instanceof Error ? e.message : "Decision failed.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function resolveReference() {
+    if (!resolveRef.trim()) {
+      toast("Enter an identity reference to resolve.");
+      return;
+    }
+    if (!resolvePurpose.trim()) {
+      toast("A purpose is required — every reveal is audited.");
+      return;
+    }
+    setResolveBusy(true);
+    setResolveResult(null);
+    try {
+      const res = await resolveIdentityReference({ data: { reference: resolveRef.trim(), purpose: resolvePurpose.trim() } });
+      setResolveResult(`Resolved: ${res.subjectKind} account ${res.subjectUserId}. This reveal has been audited.`);
+    } catch (e) {
+      setResolveResult(e instanceof Error ? e.message : "Could not resolve the reference.");
+    } finally {
+      setResolveBusy(false);
+    }
+  }
+
+  async function revokeReference() {
+    if (!resolveRef.trim()) {
+      toast("Enter an identity reference to revoke.");
+      return;
+    }
+    if (!resolvePurpose.trim()) {
+      toast("Enter the revocation reason in the purpose field.");
+      return;
+    }
+    setResolveBusy(true);
+    try {
+      const res = await revokeIdentityReference({ data: { reference: resolveRef.trim(), reason: resolvePurpose.trim() } });
+      setResolveResult(res.revoked ? "Reference revoked. It no longer resolves to a person; the row is kept for audit." : "Reference was already revoked.");
+    } catch (e) {
+      setResolveResult(e instanceof Error ? e.message : "Could not revoke the reference.");
+    } finally {
+      setResolveBusy(false);
     }
   }
 
@@ -378,6 +435,51 @@ export function AdminDeletionRequestsPage() {
           </div>
         </div>
       ) : null}
+
+      {/* Q-007: restricted identity reference resolve / revoke.
+          One reference per call, purpose required, every reveal
+          audited server-side. There is no list or bulk reveal. */}
+      <section className="rounded-lg border border-line bg-surface p-5">
+        <h2 className="text-base font-semibold">Identity references</h2>
+        <p className="mt-1 text-sm text-muted">
+          An approved deletion mints a restricted reference (`rir_…`) — the only handle
+          for that person afterwards. Resolving one requires a purpose and is audited;
+          revoking keeps the row but stops it resolving.
+          {lastReference ? ` Most recent reference minted here: ${lastReference}` : ""}
+        </p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="text-sm font-medium">Reference</span>
+            <input
+              className={INPUT}
+              value={resolveRef}
+              onChange={(e) => setResolveRef(e.target.value)}
+              placeholder="rir_…"
+              autoComplete="off"
+            />
+          </label>
+          <label className="block">
+            <span className="text-sm font-medium">Purpose (resolve) / reason (revoke)</span>
+            <input
+              className={INPUT}
+              value={resolvePurpose}
+              onChange={(e) => setResolvePurpose(e.target.value)}
+              placeholder="e.g. responding to a student appeal"
+            />
+          </label>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button className={BTN} disabled={resolveBusy} onClick={() => void resolveReference()}>
+            {resolveBusy ? "Working…" : "Resolve reference"}
+          </button>
+          <button className={BTN_DANGER} disabled={resolveBusy} onClick={() => void revokeReference()}>
+            {resolveBusy ? "Working…" : "Revoke reference"}
+          </button>
+        </div>
+        {resolveResult ? (
+          <p role="status" className="mt-3 text-sm">{resolveResult}</p>
+        ) : null}
+      </section>
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { ArrowRight, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { type AdminTab } from "./admin-header";
+import { AdminTotpCard } from "./admin-totp-card";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/empty-state";
 import { fetchAdminOverview, retryFailedNotification, type OverviewResult } from "@/lib/admin/control-center";
@@ -179,6 +180,10 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
           </div>
         </section>
       </div>
+
+      {/* Two-factor authentication (Q-006): the admin enrolls here;
+          the code is then required on every new sign-in. */}
+      <AdminTotpCard />
     </div>
   );
 }

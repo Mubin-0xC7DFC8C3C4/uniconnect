@@ -26,6 +26,18 @@ const ADMIN = "admin-1";
 let t: TestPglite;
 let db: DbPort;
 
+
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 async function seed() {
   t = await createTestPglite();
   db = { query: async (text, params = []) => t.sql.query(text, params) };
@@ -74,7 +86,7 @@ describe("publication guards (Phase 2D)", () => {
       `insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status)
          values ('rr-good','${good}','stu-a','232-115-001','c-134','CSE-134','A-','3.5','regular','sem1','as1',1,'matched')`,
     );
-    await publishResultsImpl(ADMIN, good, { db });
+    await publishResultsImpl(ADMIN, good, { db, tx });
 
     const bad = await makeUpload();
     await assert.rejects(

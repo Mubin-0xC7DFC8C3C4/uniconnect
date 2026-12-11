@@ -6,8 +6,9 @@
  * 7-day sessions, cookieCache disabled, bearer plugin) PLUS the real
  * `databaseHooks` session block and the real `adminSignInPlugin` —
  * over a REAL, isolated, in-memory PGLite database with the REAL
- * migration files (`migrations/0001_auth.sql`, `0002_registration.sql`)
- * applied. No fake DbPort, no remote/production database, no secret.
+ * migration files (`migrations/0001_auth.sql`, `0002_registration.sql`,
+ * `0035_admin_totp.sql`) applied. No fake DbPort, no remote/production
+ * database, no secret.
  *
  * WHAT IS REAL HERE:
  * - The hook: `databaseHooks.session.create.before` refusing an admin
@@ -16,6 +17,11 @@
  * - The admin endpoint: credential verification, then the admin-role
  *   check, then session creation + Set-Cookie, via both `auth.api`
  *   and the real HTTP `auth.handler`.
+ * - The TOTP second step (Q-006): an enrolled admin signs in only
+ *   with a valid code or recovery code — missing code returns
+ *   `TOTP_REQUIRED`, a wrong code returns the generic
+ *   invalid-credentials error, and no session is created before the
+ *   second factor passes. An unenrolled admin signs in password-only.
  * - The audit rows (`ADMIN_SIGN_IN_BLOCKED` / `ADMIN_SIGN_IN_DENIED`)
  *   in the real `audit_logs` table.
  * - Wrong-password behaviour on both endpoints (generic error, no
@@ -68,6 +74,16 @@ import {
   adminSignInPlugin,
   createAdminSessionBlockHook,
 } from "../auth/admin-sign-in.server.ts";
+import { beginTotpEnrollment, confirmTotpEnrollment } from "../auth/totp.server.ts";
+import { TotpAesGcmCipher } from "../auth/totp-crypto.ts";
+import { base32Decode, totpCode } from "../auth/totp.ts";
+
+// TOTP test key (synthetic, test-only — never a production key).
+// The admin sign-in plugin resolves its cipher from this env var
+// at call time, so it must be set before any TOTP sign-in runs.
+process.env.TOTP_ENCRYPTION_KEY =
+  process.env.TOTP_ENCRYPTION_KEY ?? Buffer.from("e2e-totp-test-key-0123456789abcd").toString("base64");
+const TEST_TOTP_CIPHER = new TotpAesGcmCipher(process.env.TOTP_ENCRYPTION_KEY);
 
 const pg = await getPglite();
 
@@ -336,15 +352,16 @@ async function attemptSharedSignIn(
 async function attemptAdminSignIn(
   account: Account,
   password = account.password,
+  secondFactor: { totpCode?: string; recoveryCode?: string } = {},
 ): Promise<{ ok: boolean; token: string | null; code: string | null }> {
   const api = testAuth.api as unknown as {
     adminSignIn: (input: {
-      body: { email: string; password: string };
+      body: { email: string; password: string; totpCode?: string; recoveryCode?: string };
     }) => Promise<{ token?: string; session?: { token?: string } }>;
   };
   try {
     const res = await api.adminSignIn({
-      body: { email: account.email, password },
+      body: { email: account.email, password, ...secondFactor },
     });
     return { ok: true, token: res.session?.token ?? res.token ?? null, code: null };
   } catch (err) {
@@ -395,7 +412,10 @@ async function getSessionUserId(token: string): Promise<string | null> {
 describe("admin sign-in separation (real Better Auth + real PGLite)", () => {
   before(async () => {
     const root = fileURLToPath(new URL("../../..", import.meta.url));
-    for (const name of ["0001_auth.sql", "0002_registration.sql"]) {
+    // 0035 is required too: the admin sign-in plugin reads
+    // `admin_totp_secrets` on every admin sign-in (an enrolled admin
+    // must pass the second factor; an unenrolled one is unaffected).
+    for (const name of ["0001_auth.sql", "0002_registration.sql", "0035_admin_totp.sql"]) {
       await pg.exec(readFileSync(join(root, "migrations", name), "utf8"));
     }
     await createCredentialUser(ADMIN, { emailVerified: true, admin: true });
@@ -585,4 +605,99 @@ describe("admin sign-in separation (real Better Auth + real PGLite)", () => {
       "shared-endpoint attempts must not create any session",
     );
   });
+
+  /**
+   * TOTP second step on the real admin endpoint (Q-006).
+   *
+   * Nested inside this describe ON PURPOSE: the `after` hook above
+   * closes the shared PGLite, so a second top-level describe would
+   * run against a closed database. A SEPARATE admin account
+   * (TOTP_ADMIN) is enrolled here so the G4 tests above — which
+   * sign in as the unenrolled ADMIN — are unaffected. Enrollment
+   * uses the real `beginTotpEnrollment` / `confirmTotpEnrollment`
+   * (real QR, real AES-GCM secret at rest); the current code is
+   * computed from the stored secret decrypted with the test key,
+   * exactly as an authenticator app would.
+   */
+  describe("TOTP second step (Q-006)", () => {
+    let recoveryCodes: string[] = [];
+
+    before(async () => {
+      await createCredentialUser(TOTP_ADMIN, { emailVerified: true, admin: true });
+      await beginTotpEnrollment(TOTP_ADMIN.userId);
+      // Confirm with the code for the pending secret, read back from
+      // the row just written (the raw secret never leaves the server).
+      const pending = await dbq(
+        `select encrypted_secret from admin_totp_secrets where user_id = $1 and state = 'pending_enrollment' limit 1`,
+        [TOTP_ADMIN.userId],
+      );
+      assert.equal(pending.length, 1);
+      const secret = TEST_TOTP_CIPHER.decrypt(String(pending[0].encrypted_secret));
+      const code = totpCode(base32Decode(secret)!, Date.now());
+      const confirmed = await confirmTotpEnrollment(TOTP_ADMIN.userId, code);
+      recoveryCodes = confirmed.recoveryCodes;
+      assert.equal(recoveryCodes.length, 10);
+    });
+
+    it("an enrolled admin without a code gets TOTP_REQUIRED and no session", async () => {
+      const before = await sessionCount(TOTP_ADMIN.userId);
+      const attempt = await attemptAdminSignIn(TOTP_ADMIN);
+      assert.equal(attempt.ok, false);
+      assert.equal(attempt.code, "TOTP_REQUIRED");
+      assert.equal(attempt.token, null);
+      assert.equal(await sessionCount(TOTP_ADMIN.userId), before);
+    });
+
+    it("a wrong code gets the generic error — never distinguishing password from code", async () => {
+      const before = await sessionCount(TOTP_ADMIN.userId);
+      const attempt = await attemptAdminSignIn(TOTP_ADMIN, TOTP_ADMIN.password, { totpCode: "000000" });
+      assert.equal(attempt.ok, false);
+      assert.equal(attempt.code, "INVALID_EMAIL_OR_PASSWORD");
+      assert.equal(await sessionCount(TOTP_ADMIN.userId), before);
+    });
+
+    it("a correct code signs in and creates a session", async () => {
+      // The enrollment confirmation consumed a code in the CURRENT
+      // 30 s step (replay protection), so sign-in must use the NEXT
+      // step's code — wait for the step boundary, exactly as a real
+      // user would after enrolling.
+      const step = Math.floor(Date.now() / 30_000);
+      while (Math.floor(Date.now() / 30_000) === step) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const code = await currentTotpCode(TOTP_ADMIN.userId);
+      const attempt = await attemptAdminSignIn(TOTP_ADMIN, TOTP_ADMIN.password, { totpCode: code });
+      assert.equal(attempt.ok, true, `code sign-in must succeed, code=${attempt.code}`);
+      assert.ok(attempt.token);
+      assert.equal(await getSessionUserId(attempt.token!), TOTP_ADMIN.userId);
+    });
+
+    it("a recovery code signs in exactly once", async () => {
+      const code = recoveryCodes[0];
+      const first = await attemptAdminSignIn(TOTP_ADMIN, TOTP_ADMIN.password, { recoveryCode: code });
+      assert.equal(first.ok, true, `recovery sign-in must succeed, code=${first.code}`);
+      assert.ok(first.token);
+      const second = await attemptAdminSignIn(TOTP_ADMIN, TOTP_ADMIN.password, { recoveryCode: code });
+      assert.equal(second.ok, false);
+      assert.equal(second.code, "INVALID_EMAIL_OR_PASSWORD");
+    });
+  });
 });
+
+const TOTP_ADMIN: Account = {
+  userId: randomUUID(),
+  email: "admin-totp-g4@e2e-test.example",
+  password: "TotpAdminPass123!",
+};
+
+async function currentTotpCode(userId: string): Promise<string> {
+  const rows = await dbq(
+    `select encrypted_secret from admin_totp_secrets where user_id = $1 and state = 'enrolled' limit 1`,
+    [userId],
+  );
+  assert.equal(rows.length, 1, "expected an enrolled TOTP secret");
+  const secret = TEST_TOTP_CIPHER.decrypt(String(rows[0].encrypted_secret));
+  const bytes = base32Decode(secret);
+  assert.ok(bytes, "stored secret must be valid base32");
+  return totpCode(bytes!, Date.now());
+}

@@ -6,7 +6,6 @@ import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
 import { mapSectionCourse, requireAdmin, requireApprovedFaculty, requireOwnedSectionCourse } from './guards.ts';
 import type { SectionCourse } from './guards.ts';;
-import { toCsv } from './csv.ts';
 import { resolveOfferingForNewAssignment, syncFacultyAssignment, upsertHostFacultyProfile } from './linking.ts';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'];
@@ -145,12 +144,4 @@ export async function weeklyDashboard(deps: Deps, p: Principal | null, query: Re
   const todays = (todayDay?.classes ?? []);
   const upcoming = days.flatMap((d) => d.classes.map((c) => ({ ...c, date: d.date, day: d.day }))).filter((c) => c.date > today || (c.date === today && c.startTime > nowHHMM)).slice(0, 5);
   return { weekStart: start, weekEnd: dates[4], previousWeek: addDays(start, -7), nextWeek: addDays(start, 7), today, days, todaysClasses: todays, upcoming, dowToday: dateToDow(today) };
-}
-
-export async function routineCsv(deps: Deps, p: Principal | null) {
-  const { profile } = await requireApprovedFaculty(deps, p);
-  const rows = await deps.db.all<any>(
-    `SELECT s.day_of_week, s.start_time, s.end_time, s.room, c.course_code, c.course_title, c.batch_label, c.section_label FROM fac_section_schedules s
-       JOIN fac_section_courses c ON c.id = s.section_course_id WHERE c.faculty_profile_id = ? AND c.active = true ORDER BY s.day_of_week, s.start_time`, [profile.id]);
-  return { filename: 'my_routine.csv', csv: toCsv([['Day', 'Start', 'End', 'Course Code', 'Course Title', 'Batch', 'Section', 'Room'], ...rows.map((r) => [DAYS[r.day_of_week], r.start_time, r.end_time, r.course_code, r.course_title, r.batch_label, r.section_label, r.room])]) };
 }

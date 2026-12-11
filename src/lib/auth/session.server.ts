@@ -92,7 +92,7 @@ export async function getSessionGateImpl(
       [user.id],
     ),
     sql.query<{ user_id: string }>(
-      `select user_id from admin_roles where user_id = $1 limit 1`,
+      `select user_id from admin_roles where user_id = $1 and role = 'platform_admin' limit 1`,
       [user.id],
     ),
     sql.query<{ status: string }>(

@@ -24,9 +24,44 @@ export function requireAdmin(deps: Deps, p: Principal | null): Principal {
 export async function requireFacultyAny(deps: Deps, p: Principal | null): Promise<{ principal: Principal; profile: FacultyProfile }> {
   const pr = requirePrincipal(p);
   if (pr.role !== 'FACULTY') throw forbidden('Faculty access required');
-  const row = await deps.db.get('SELECT * FROM fac_faculty_profiles WHERE user_id = ?', [pr.userId]);
+  const row = await getLiveFacultyProfileRow(deps.db, pr.userId);
   if (!row) throw forbidden('No faculty profile exists for this account');
   return { principal: pr, profile: mapProfile(row) };
+}
+
+/**
+ * Live-row rule (P-10 / 0029, 2026-12-11).
+ *
+ * Migration 0029 dropped the UNIQUE on `fac_faculty_profiles.user_id`:
+ * a rejected applicant re-registering creates a SECOND profile row for
+ * the same user, and REJECTED rows accumulate as history. The LIVE row
+ * is the single row with approval_status in
+ * ('PENDING','APPROVED','SUSPENDED') — the partial unique index
+ * `uq_fac_faculty_profiles_live_user` guarantees at most one exists.
+ * Every read that resolves "the faculty profile for this user" MUST
+ * use this helper, never a bare `WHERE user_id = ?` with no status
+ * filter and no order: an unordered read could pick a REJECTED
+ * historical row instead of the live APPROVED one and intermittently
+ * lock approved faculty out (the P-10 critical-review hazard).
+ *
+ * Fallback: when NO live row exists (every row REJECTED), the newest
+ * row is returned, so a rejected applicant still sees their REJECTED
+ * status (and `requireApprovedFaculty` still reports "was not
+ * approved" instead of "no profile exists"). The fallback is not a
+ * live row — callers that need a live row must check the status.
+ */
+export async function getLiveFacultyProfileRow(
+  db: Deps["db"],
+  userId: string,
+): Promise<Record<string, unknown> | null> {
+  const row = await db.get(
+    `SELECT * FROM fac_faculty_profiles WHERE user_id = ?
+      ORDER BY (approval_status IN ('PENDING', 'APPROVED', 'SUSPENDED')) DESC,
+               created_at DESC, id DESC
+      LIMIT 1`,
+    [userId],
+  );
+  return (row as Record<string, unknown> | null) ?? null;
 }
 
 export async function requireApprovedFaculty(deps: Deps, p: Principal | null) {

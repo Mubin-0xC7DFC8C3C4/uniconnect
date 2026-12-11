@@ -17,9 +17,9 @@
  *
  * AUTH: the caller must hold an `admin_roles` row — the check reads the
  * role from the database, never from a client flag (same rule as
- * `requireAdmin` in `./review.server.ts`). A `university_moderator`
- * may only suspend students of their own university; a
- * `platform_admin` is unscoped. A suspended student is refused by the
+ * `requireAdmin` in `./review.server.ts`). There is exactly one
+ * Platform Admin, who is unscoped (the `university_moderator` role was
+ * removed by migration 0034). A suspended student is refused by the
  * live check (`requireActiveStudent` in
  * `@/lib/registration/student-status.server.ts`) on every student
  * server function call — the check refuses any non-`active` profile
@@ -111,7 +111,7 @@ async function requireAdminRole(
  * Suspend an active student.
  *
  * @throws `AdminForbiddenError` (403) when the caller holds no admin
- *   role, or a moderator suspends another university's student.
+ *   role.
  * @throws `Error("STUDENT_NOT_FOUND: …")` when the target has no
  *   student profile.
  * @throws `Error("ALREADY_SUSPENDED: …")` when the target is already
@@ -127,7 +127,7 @@ export async function suspendStudentImpl(
   deps: { db?: DbPort } = {},
 ): Promise<SuspendStudentResult> {
   const db = await resolveDb(deps);
-  const admin = await requireAdminRole(db, adminUserId);
+  await requireAdminRole(db, adminUserId);
   const reason = (input.reason ?? "").trim();
   if (reason.length > MAX_SUSPEND_REASON_LENGTH) {
     throw new Error(
@@ -141,15 +141,6 @@ export async function suspendStudentImpl(
   const target = targetRows[0];
   if (!target) {
     throw new Error("STUDENT_NOT_FOUND: no student profile for this user.");
-  }
-  // Moderator scope is enforced here too — a moderator suspending
-  // another university's student must fail even if they guessed the id.
-  if (
-    admin.role === "university_moderator" &&
-    admin.university &&
-    (target.university as string | null) !== admin.university
-  ) {
-    throw new AdminForbiddenError();
   }
   const currentStatus = String(target.status);
   if (currentStatus === "suspended") {

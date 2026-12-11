@@ -21,9 +21,10 @@
  * calls `requireAdmin`, which reads the caller's role from the
  * `admin_roles` table in the database — never from a client flag or store.
  * A signed-in user with no `admin_roles` row gets 403 (`authMiddleware`
- * in the wrapper produces 401 with no session). A `platform_admin` sees
- * every application; a `university_moderator` sees only applications whose
- * profile university matches their `admin_roles.university`.
+ * in the wrapper produces 401 with no session). There is exactly one
+ * Platform Admin, who sees every application (Master Specification
+ * v1.1.2; the `university_moderator` role was removed by migration
+ * 0034, so no university scoping exists any more).
  *
  * ---------------------------------------------------------------------------
  * SCHEMA — the real tables, `migrations/0002_registration.sql` (backend
@@ -50,8 +51,9 @@
  *   remaining-work note on `getIdImageImpl`.
  * - admin_reviews(id, verification_request_id, reviewer_id,
  *   decision approved|rejected|requested_resubmission, note, created_at)
- * - admin_roles(user_id, role platform_admin|university_moderator,
- *   university, granted_by, granted_at)
+ * - admin_roles(user_id, role platform_admin, university always null,
+ *   granted_by, granted_at) — exactly one Platform Admin; the
+ *   `university_moderator` role was removed (migration 0034).
  * - audit_logs(id, actor_user_id, action, target_user_id, target_type,
  *   target_id, metadata jsonb, ip_address, user_agent, created_at)
  * - activation_tokens(token_hash, verification_request_id, user_id,
@@ -103,6 +105,7 @@ import {
   revokeActivationLinkAndSession,
 } from "@/lib/registration/activation.server";
 import { ID_IMAGE_URL_TTL_SECONDS } from "@/lib/storage.server";
+import { warnIfReasonContainsPii } from "./audit-metadata.ts";
 import {
   decisionToStatus,
   isAdminRole,
@@ -174,10 +177,12 @@ export async function requireAdmin(
   const row = rows[0];
   if (!row || !isAdminRole(row.role)) throw new AdminForbiddenError();
   const university = row.university ?? null;
-  // Defence in depth (the `admin_roles` CHECK constraint already forbids
-  // a moderator without a university): a moderator with NULL university
-  // would otherwise read as unscoped in every scope check below, so the
-  // row is rejected outright instead of treated as "sees everything".
+  // Defence in depth: `isAdminRole` admits only `platform_admin` now
+  // (migration 0034 tightens the CHECK the same way), and
+  // `isValidAdminScope` is trivially true for the platform admin — the
+  // `university_moderator` role no longer exists, so there is no scope
+  // to validate. The check stays so a row with any other role value
+  // can never slip through if the CHECK is ever bypassed.
   if (!isValidAdminScope(row.role, university)) throw new AdminForbiddenError();
   return { role: row.role, university };
 }
@@ -434,22 +439,19 @@ async function setNoStoreHeader(): Promise<void> {
 }
 
 /**
- * Extra WHERE fragments shared by the queue list / count queries. The
- * moderator scope (`sp.university = $n`) applies to every read so a
- * university moderator can never list, open, or decide another university's
- * applications through these functions.
+ * Extra WHERE fragments shared by the queue list / count queries. There
+ * is exactly one Platform Admin, who sees every application — no
+ * university scoping exists any more (the `university_moderator` role
+ * was removed by migration 0034).
  */
 function scopeWhere(
   admin: { role: AdminRole; university: string | null },
   status: ReviewStatus | "all",
   q: string,
 ): { text: string; params: unknown[] } {
+  void admin;
   const conditions: string[] = [];
   const params: unknown[] = [];
-  if (admin.role === "university_moderator" && admin.university) {
-    params.push(admin.university);
-    conditions.push(`sp.university = $${params.length}`);
-  }
   if (status !== "all") {
     params.push(status);
     conditions.push(`vr.status = $${params.length}`);
@@ -500,7 +502,7 @@ export async function getReviewQueueImpl(
     params,
   );
   // Metrics ignore the status/search filter (they describe the whole
-  // queue the caller may see) but keep the moderator university scope.
+  // queue the caller may see).
   const scopeOnly = scopeWhere(admin, "all", "");
   const countRows = await sql.query<{ status: string; n: number }>(
     `select vr.status, count(*)::int as n
@@ -550,11 +552,6 @@ export async function getApplicationImpl(
   const id = input.id;
   const sql = await getSql();
   const params: unknown[] = [id];
-  const scope =
-    admin.role === "university_moderator" && admin.university
-      ? ` and sp.university = $2`
-      : "";
-  if (scope) params.push(admin.university);
   const rows = await sql.query<Record<string, unknown>>(
     `select vr.id, vr.user_id, vr.status, vr.decision_reason,
             vr.submitted_at, vr.decided_at, vr.decided_by,
@@ -566,7 +563,7 @@ export async function getApplicationImpl(
      from verification_requests vr
      left join student_profiles sp on sp.user_id = vr.user_id
      left join "user" u on u.id = vr.user_id
-     where vr.id = $1${scope}`,
+     where vr.id = $1`,
     params,
   );
   const row = rows[0];
@@ -666,18 +663,13 @@ export async function getIdImageImpl(
   // Fail closed when the header cannot be set (typed 500, no URL).
   await setNoStoreHeader();
   const sql = await getSql();
-  const scope =
-    admin.role === "university_moderator" && admin.university
-      ? ` and sp.university = $3`
-      : "";
-  const scopeParams = scope ? [admin.university] : [];
   const rows = await sql.query<Record<string, unknown>>(
     `select d.id, d.storage_key, d.content_type, vr.user_id
      from id_documents d
      join verification_requests vr on vr.id = d.verification_request_id
      left join student_profiles sp on sp.user_id = vr.user_id
-     where d.verification_request_id = $1 and d.side = $2${scope}`,
-    [id, side, ...scopeParams],
+     where d.verification_request_id = $1 and d.side = $2`,
+    [id, side],
   );
   const row = rows[0];
   if (!row) throw new Error("NOT_FOUND: ID image not found for this application.");
@@ -743,7 +735,7 @@ export async function getIdImageImpl(
  * Stream one ID image's bytes through the authenticated RPC, for storage
  * drivers that cannot mint a signed URL (the local dev driver). Same
  * guarantees as `getIdImageImpl`: admin role from `admin_roles`,
- * university-moderator scope, `Cache-Control: no-store, private`, and the
+ * `Cache-Control: no-store, private`, and the
  * same 15-minute expiry semantics — the caller must discard the bytes
  * after `expiresInSeconds` and never persist, cache, or share them. Bytes
  * are base64 over the RPC (images are capped at 5 MiB at upload). The
@@ -761,18 +753,13 @@ export async function getIdImageBytesImpl(
   const side = input.side;
   await setNoStoreHeader();
   const sql = await getSql();
-  const scope =
-    admin.role === "university_moderator" && admin.university
-      ? ` and sp.university = $3`
-      : "";
-  const scopeParams = scope ? [admin.university] : [];
   const rows = await sql.query<Record<string, unknown>>(
     `select d.id, d.storage_key, d.content_type, vr.user_id
      from id_documents d
      join verification_requests vr on vr.id = d.verification_request_id
      left join student_profiles sp on sp.user_id = vr.user_id
-     where d.verification_request_id = $1 and d.side = $2${scope}`,
-    [id, side, ...scopeParams],
+     where d.verification_request_id = $1 and d.side = $2`,
+    [id, side],
   );
   const row = rows[0];
   if (!row) throw new Error("NOT_FOUND: ID image not found for this application.");
@@ -992,23 +979,22 @@ export async function decideApplicationImpl(
   );
   const row = current[0];
   if (!row) throw new Error("NOT_FOUND: application not found.");
-  // Moderator scope is enforced here too — a moderator deciding another
-  // university's application must fail even if they guessed its id.
-  if (
-    admin.role === "university_moderator" &&
-    admin.university &&
-    (row.university as string | null) !== admin.university
-  ) {
-    throw new AdminForbiddenError();
-  }
   const validation = validateDecision(row.status, decision, reason);
   if (!validation.ok) throw new Error(`${validation.code}: ${validation.error}`);
   const nextStatus = decisionToStatus(decision);
   const trimmedReason = reason.trim();
+  // Q-005: warn-only PII scan of the free-text reason. The reason
+  // is recorded (the decision trail needs it) but a reason that
+  // looks like it contains an email/phone/name is flagged in the
+  // audit metadata and logged — never rejected, never copied
+  // elsewhere, and the warning never carries the PII itself.
+  const pii = warnIfReasonContainsPii(trimmedReason);
+  if (pii.warning) console.warn(`[audit] review decision reason PII warning: ${pii.warning}`);
   const metadata = JSON.stringify({
     decision,
     reason: trimmedReason || null,
     previousStatus: row.status,
+    ...(pii.warning ? { reasonPiiWarning: true } : {}),
   });
   // The activation LINK token is minted BEFORE the decision statement:
   // its hash is inserted by the statement itself (the `activation_token`
@@ -1304,13 +1290,6 @@ export async function resendActivationLinkImpl(
   );
   const row = current[0];
   if (!row) throw new Error("NOT_FOUND: application not found.");
-  if (
-    admin.role === "university_moderator" &&
-    admin.university &&
-    (row.university as string | null) !== admin.university
-  ) {
-    throw new AdminForbiddenError();
-  }
   const status = String(row.status);
   if (status !== "approved") {
     if (status === "pending_email_verification") {
@@ -1386,9 +1365,6 @@ export async function claimApplicationImpl(
   const id = input.id;
   const claim = input.claim;
   const sql = await getSql();
-  // Moderator scope is enforced here too — a moderator claiming another
-  // university's application must fail even if they guessed its id. (This
-  // check was missing before: the claim previously loaded only the status.)
   const current = await sql.query<{ status: string; university: string | null }>(
     `select vr.status, sp.university
      from verification_requests vr
@@ -1398,13 +1374,6 @@ export async function claimApplicationImpl(
   );
   const row = current[0];
   if (!row) throw new Error("NOT_FOUND: application not found.");
-  if (
-    admin.role === "university_moderator" &&
-    admin.university &&
-    (row.university as string | null) !== admin.university
-  ) {
-    throw new AdminForbiddenError();
-  }
   const validation = validateClaim(row.status, claim);
   if (!validation.ok) throw new Error(`${validation.code}: ${validation.error}`);
   const nextStatus: ReviewStatus = claim === true ? "manual_review" : "pending_review";
@@ -1464,36 +1433,25 @@ export async function getAuditLogImpl(
   input: GetAuditLogInput,
   userId: string,
 ): Promise<{ entries: AuditLogEntry[] }> {
-  const admin = await requireAdmin(userId);
+  await requireAdmin(userId);
   const applicationId = input.applicationId ?? "";
   const sql = await getSql();
-  // Moderator scope: a university moderator sees only audit rows for
-  // applications of their own university. (Previously the audit log had no
-  // scope check at all — any admin could read any application's trail by id.)
-  const scopeParam = applicationId ? 2 : 1;
-  const scope =
-    admin.role === "university_moderator" && admin.university
-      ? ` and target_id in (
-          select vr.id from verification_requests vr
-          join student_profiles sp on sp.user_id = vr.user_id
-          where sp.university = $${scopeParam}
-        )`
-      : "";
-  const scopeParams = scope ? [admin.university] : [];
+  // The single Platform Admin sees every audit row (no university
+  // scoping — the `university_moderator` role was removed).
   const rows = applicationId
     ? await sql.query<Record<string, unknown>>(
         `select id, actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at
          from audit_logs
-         where target_type = 'verification_request' and target_id = $1${scope}
+         where target_type = 'verification_request' and target_id = $1
          order by created_at desc limit 50`,
-        [applicationId, ...scopeParams],
+        [applicationId],
       )
     : await sql.query<Record<string, unknown>>(
         `select id, actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at
          from audit_logs
-         where target_type = 'verification_request'${scope}
+         where target_type = 'verification_request'
          order by created_at desc limit 50`,
-        scopeParams,
+        [],
       );
   return {
     entries: rows.map((r) => ({

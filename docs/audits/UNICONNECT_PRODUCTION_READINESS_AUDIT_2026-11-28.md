@@ -7,6 +7,17 @@
 **Method:** five parallel read-only audit streams (inventory/registration/DB; auth/security; student features/admin; storage/Gemini/email; free-tier/config/tooling), then five parallel remediation streams, then a sequential registration email-OTP build, then independent final verification by the coordinator (all numbers in §6 are the coordinator's own runs unless labelled otherwise).
 **Budget constraint:** strictly **$0/month**. No paid subscription, card, billing activation, or paid API was introduced. No deployment, cloud change, secret, or data deletion was performed.
 
+> **Supersession note (2026-12-10, moderator removal):** this audit is a
+> historical record and is NOT rewritten. The `university_moderator`
+> role it describes (SEC-12, §1 table row "Admin verification review",
+> §4 "moderator ⇒ university NOT NULL (CHECK)") was removed entirely
+> by migration `0034_moderator_removal.sql` (2026-12-10, Master
+> Specification v1.1.2: exactly one platform Administrator): the role
+> value, all moderator scope branches, and the moderator grant SQL are
+> gone; `admin_roles` admits `platform_admin` only. SEC-12's scenario
+> can no longer occur. Nothing else in this audit is changed by that
+> removal.
+
 ---
 
 ## 1. Executive summary

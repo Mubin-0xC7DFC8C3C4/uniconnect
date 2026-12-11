@@ -468,6 +468,25 @@ describe("faculty API mount (route glue)", () => {
   });
 
   it("CSV downloads carry cache-control: no-store (NEW-2)", async () => {
+    // Retargeted 2026-12-10: the faculty routine CSV was removed
+    // (routine download deferred for both Student and Faculty,
+    // v1.1.2). The mount's generic CSV branch is now pinned through
+    // the surviving marks-sheet CSV — same branch, same headers.
+    const f = await h.makeFaculty("Mount Person");
+    const courseId = await h.assign(f.profileId);
+    const mount = createFacultyMount({ ...h.deps, auth: h.auth });
+    const res = await mount.handle(
+      new Request(`${BASE}/api/faculty/faculty/sections/${courseId}/marks-sheet.csv`, {
+        headers: { "x-test-user": f.userId },
+      }),
+    );
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/csv/);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.match(await res.text(), /^Student ID,Student Name,Assignment/);
+  });
+
+  it("the removed faculty routine CSV is 404 (routine download deferred, v1.1.2)", async () => {
     const f = await h.makeFaculty("Mount Person");
     const mount = createFacultyMount({ ...h.deps, auth: h.auth });
     const res = await mount.handle(
@@ -475,10 +494,7 @@ describe("faculty API mount (route glue)", () => {
         headers: { "x-test-user": f.userId },
       }),
     );
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get("content-type") ?? "", /text\/csv/);
-    assert.equal(res.headers.get("cache-control"), "no-store");
-    assert.match(await res.text(), /^Day,Start,End/);
+    assert.equal(res.status, 404);
   });
 
   it("the module router's Origin check rejects a foreign Origin on non-GET", async () => {

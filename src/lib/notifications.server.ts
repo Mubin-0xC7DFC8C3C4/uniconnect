@@ -409,11 +409,17 @@ export async function resolveRoutineRecipients(
   db: NotifyDb,
   uploadId: string,
 ): Promise<NotificationRecipient[]> {
+  // X-11 (owner decision 2026-12-10): suspended students receive NO
+  // publication notifications, in-app or email. Both student paths
+  // below therefore join `student_profiles` and require
+  // `status = 'active'`. The faculty path is untouched — faculty
+  // exclusion is governed by `approval_status = 'APPROVED'` only.
   const byBatchSection = await loadRecipients(
     db,
     `select distinct e.student_user_id as user_id, u.email, u."name" as name
      from enrollments e
      join "user" u on u.id = e.student_user_id
+     join student_profiles sp on sp.user_id = e.student_user_id and sp.status = 'active'
      where e.status = 'enrolled'
        and (e.batch_id, e.section_id) in (
          select batch_id, section_id from routine_entries
@@ -426,6 +432,7 @@ export async function resolveRoutineRecipients(
     `select distinct e.student_user_id as user_id, u.email, u."name" as name
      from enrollments e
      join "user" u on u.id = e.student_user_id
+     join student_profiles sp on sp.user_id = e.student_user_id and sp.status = 'active'
      where e.status = 'enrolled'
        and e.course_offering_id in (
          select course_offering_id from routine_entries
@@ -499,11 +506,21 @@ export async function resolveResultRecipients(
   db: NotifyDb,
   uploadId: string,
 ): Promise<NotificationRecipient[]> {
+  // X-11 (owner decision 2026-12-10): suspended students receive NO
+  // publication notifications, in-app or email. The student path
+  // therefore joins `student_profiles` and requires
+  // `status = 'active'`. The faculty paths are untouched — faculty
+  // exclusion is governed by `approval_status = 'APPROVED'` only, and
+  // a suspended student still does not gate faculty: the faculty
+  // joins below are keyed to the recorded student's enrollment, and a
+  // faculty member teaching an ACTIVE student is notified even when
+  // another student on the same upload is suspended.
   const students = await loadRecipients(
     db,
     `select distinct rr.student_user_id as user_id, u.email, u."name" as name
      from result_records rr
      join "user" u on u.id = rr.student_user_id
+     join student_profiles sp on sp.user_id = rr.student_user_id and sp.status = 'active'
      where rr.result_upload_id = $1 and rr.student_user_id is not null`,
     [uploadId],
   );
@@ -641,6 +658,13 @@ export interface ResultsPublishedInput {
   published: number;
   sessionId: string | null;
   semesterId: string | null;
+  /**
+   * User ids that must NOT receive the initial-publication
+   * notification because they are receiving the corrected-result
+   * notification for the same upload instead (see
+   * `notifyResultsCorrected`). Empty/absent = no exclusion.
+   */
+  excludeUserIds?: string[];
 }
 
 export async function notifyResultsPublished(
@@ -648,16 +672,131 @@ export async function notifyResultsPublished(
   input: ResultsPublishedInput,
 ): Promise<DispatchResult> {
   const recipients = await resolveResultRecipients(db, input.uploadId);
+  const excluded = new Set(input.excludeUserIds ?? []);
+  const kept = excluded.size === 0 ? recipients : recipients.filter((r) => !excluded.has(r.userId));
   const semester = await semesterName(db, input.semesterId);
   const session = await sessionName(db, input.sessionId);
   const label = semester ?? session ?? "the current term";
   return notifyRecipients(db, {
-    recipients,
+    recipients: kept,
     content: {
       type: "result_published",
       title: "Your results are published",
       body: `Results for ${label} have been published — ${input.published} record${input.published === 1 ? "" : "s"} in this publication.`,
       detail: `Term: ${label} · ${input.published} record${input.published === 1 ? "" : "s"}`,
+      entityType: "result_upload",
+      entityId: input.uploadId,
+    },
+  });
+}
+
+/**
+ * Corrected-result recipients (Q-004, owner decision 2026-12-10):
+ * only the students whose (student, course) pair was superseded by
+ * this publication, the faculty linked to THOSE students' offerings
+ * (same two enrollment-gated paths as `resolveResultRecipients`,
+ * restricted to the superseded student set), and every
+ * platform_admin. Anyone else on the upload gets the ordinary
+ * initial-publication notification instead — a corrected student is
+ * never told twice about the same upload.
+ *
+ * Suspended students are excluded here too (X-11): the student path
+ * requires `student_profiles.status = 'active'`. Faculty/admin
+ * recipients are unaffected by a student's suspension.
+ */
+export async function resolveCorrectedResultRecipients(
+  db: NotifyDb,
+  uploadId: string,
+  supersededStudentUserIds: string[],
+): Promise<NotificationRecipient[]> {
+  if (supersededStudentUserIds.length === 0) return [];
+  const students = await loadRecipients(
+    db,
+    `select distinct rr.student_user_id as user_id, u.email, u."name" as name
+     from result_records rr
+     join "user" u on u.id = rr.student_user_id
+     join student_profiles sp on sp.user_id = rr.student_user_id and sp.status = 'active'
+     where rr.result_upload_id = $1 and rr.student_user_id = any($2)`,
+    [uploadId, supersededStudentUserIds],
+  );
+  const faculty = await loadRecipients(
+    db,
+    `select distinct fp.user_id as user_id, u.email, u."name" as name
+     from result_records rr
+     join enrollments e on e.student_user_id = rr.student_user_id and e.status = 'enrolled'
+     join course_offerings co on co.id = e.course_offering_id
+       and co.course_id = rr.course_id
+       and co.academic_session_id is not distinct from rr.academic_session_id
+       and co.semester_id is not distinct from rr.semester_id
+     join faculty_profiles fp on fp.id = co.faculty_profile_id and fp.approval_status = 'APPROVED'
+     join "user" u on u.id = fp.user_id
+     where rr.result_upload_id = $1 and rr.student_user_id = any($2)
+       and co.faculty_profile_id is not null
+     union
+     select distinct ffp.user_id as user_id, u.email, u."name" as name
+     from result_records rr
+     join enrollments e on e.student_user_id = rr.student_user_id and e.status = 'enrolled'
+     join course_offerings co on co.id = e.course_offering_id
+       and co.course_id = rr.course_id
+       and co.academic_session_id is not distinct from rr.academic_session_id
+       and co.semester_id is not distinct from rr.semester_id
+     join fac_section_courses sc on sc.course_offering_id = co.id
+     join fac_faculty_profiles ffp on ffp.id = sc.faculty_profile_id and ffp.approval_status = 'APPROVED'
+     join "user" u on u.id = ffp.user_id
+     where rr.result_upload_id = $1 and rr.student_user_id = any($2)
+       and sc.active = true`,
+    [uploadId, supersededStudentUserIds],
+  );
+  const admins = await resolveAdminRecipients(db);
+  const merged = new Map<string, NotificationRecipient>();
+  for (const r of [...students, ...faculty, ...admins]) {
+    merged.set(r.userId, r);
+  }
+  return [...merged.values()];
+}
+
+export interface ResultsCorrectedInput {
+  uploadId: string;
+  /** (student, course) pairs this publication superseded. */
+  supersededPairs: { studentUserId: string; courseId: string }[];
+  sessionId: string | null;
+  semesterId: string | null;
+}
+
+/**
+ * Corrected-result notification (Q-004). Sent ONLY after the
+ * correcting publication has committed, and only to the recipients
+ * from `resolveCorrectedResultRecipients` — never for a failed or
+ * rolled-back publication (the caller invokes this after commit).
+ *
+ * No new `notifications.type` value is introduced: migration 0018
+ * CHECK-constrains `type` (and the outbox purpose/template) to six
+ * values, so a dedicated `result_corrected` type would need a
+ * migration. The corrected notification therefore reuses
+ * `result_published` with a distinct title/body and the correcting
+ * upload as its entity — a student who also receives the initial
+ * notification for a different upload is never confused with this
+ * one, and the (type, entity, user) dedup backstop still suppresses
+ * retries. A dedicated type is a documented follow-up, not a silent
+ * schema change: see the Batch D proposals / next-phase report.
+ */
+export async function notifyResultsCorrected(
+  db: NotifyDb,
+  input: ResultsCorrectedInput,
+): Promise<DispatchResult> {
+  const studentIds = [...new Set(input.supersededPairs.map((p) => p.studentUserId))];
+  const recipients = await resolveCorrectedResultRecipients(db, input.uploadId, studentIds);
+  const semester = await semesterName(db, input.semesterId);
+  const session = await sessionName(db, input.sessionId);
+  const label = semester ?? session ?? "the current term";
+  const n = input.supersededPairs.length;
+  return notifyRecipients(db, {
+    recipients,
+    content: {
+      type: "result_published",
+      title: "A published result was corrected",
+      body: `A previously published result for ${label} was corrected — ${n} record${n === 1 ? "" : "s"} superseded by this publication. Please check your updated result.`,
+      detail: `Term: ${label} · corrected records: ${n}`,
       entityType: "result_upload",
       entityId: input.uploadId,
     },

@@ -32,15 +32,24 @@ import { Field, TextInput } from "@/components/ui/field";
  * and a signed-in non-admin is signed out again.
  *
  * Admins are provisioned, never self-registered: this page has no
- * sign-up link and no registration path. The first admin is created by
- * the owner-run bootstrap (`scripts/bootstrap-admin.mjs`, run by the
- * deploy build when `ADMIN_EMAIL`/`ADMIN_PASSWORD` are set) — see
+ * sign-up link and no registration path. The `ADMIN_*` bootstrap was
+ * removed (Q-009, 2026-12-10): `scripts/bootstrap-admin.mjs` now only
+ * guards — it fails the build when no `platform_admin` exists and
+ * creates no admin — so the first admin is provisioned only through
+ * an owner-authorized out-of-band procedure; see
  * `docs/BACKUP_RECOVERY.md`.
  *
  * Already signed in as an admin -> `/admin`. Already signed in as a
  * student -> a notice + a Sign out button; the form is hidden until the
  * student session is gone, so a student can never submit admin
  * credentials while signed in as themselves.
+ *
+ * TOTP second step (Q-006, 2026-12-11): an admin with an enrolled
+ * TOTP secret gets `TOTP_REQUIRED` on the first submit; the page
+ * then reveals the 6-digit code field (or the recovery-code
+ * fallback) and resubmits with the code. A wrong code returns the
+ * generic invalid-credentials error, exactly like a wrong password.
+ * An unenrolled admin never sees the code field.
  */
 export function AdminLoginPage() {
   const hydrated = useAppStore((state) => state.hydrated);
@@ -57,9 +66,18 @@ export function AdminLoginPage() {
   const [signingOut, setSigningOut] = useState(false);
   const [alreadyStudent, setAlreadyStudent] = useState(false);
   const [gateChecked, setGateChecked] = useState(false);
+  // TOTP second step (Q-006): revealed only after the server
+  // answers TOTP_REQUIRED to a valid password — an unenrolled admin
+  // never sees these fields.
+  const [totpRequired, setTotpRequired] = useState(false);
+  const [totpCode, setTotpCode] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
   const [errors, setErrors] = useState<{
     email?: string;
     password?: string;
+    totpCode?: string;
+    recoveryCode?: string;
     form?: string;
   }>({});
 
@@ -121,7 +139,7 @@ export function AdminLoginPage() {
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    const next: { email?: string; password?: string; form?: string } = {};
+    const next: { email?: string; password?: string; totpCode?: string; recoveryCode?: string; form?: string } = {};
     const trimmedEmail = email.trim();
 
     if (!trimmedEmail) {
@@ -131,6 +149,15 @@ export function AdminLoginPage() {
     }
     if (!password) {
       next.password = "Enter your password.";
+    }
+    // TOTP second step: the code (or a recovery code) is required
+    // only once the server has asked for it.
+    if (totpRequired) {
+      if (useRecoveryCode) {
+        if (!recoveryCode.trim()) next.recoveryCode = "Enter a recovery code.";
+      } else if (!/^\d{6}$/.test(totpCode.trim())) {
+        next.totpCode = "Enter the 6-digit code from your authenticator app.";
+      }
     }
 
     setErrors(next);
@@ -153,9 +180,36 @@ export function AdminLoginPage() {
           email: trimmedEmail.toLowerCase(),
           password,
           rememberMe,
+          ...(totpRequired
+            ? useRecoveryCode
+              ? { recoveryCode: recoveryCode.trim() }
+              : { totpCode: totpCode.trim() }
+            : {}),
         }),
       });
       if (!res.ok) {
+        // The error body carries a machine-readable code: TOTP_REQUIRED
+        // (reveal the code field), TOTP_LOCKED (15-minute lockout).
+        let code: string | undefined;
+        try {
+          const errBody = (await res.clone().json()) as { code?: unknown };
+          if (typeof errBody.code === "string") code = errBody.code;
+        } catch {
+          // Unreadable error body: fall through to the generic errors.
+        }
+        if (code === "TOTP_REQUIRED") {
+          setTotpRequired(true);
+          setErrors({
+            form: "Enter the 6-digit code from your authenticator app to finish signing in.",
+          });
+          return;
+        }
+        if (code === "TOTP_LOCKED") {
+          setErrors({
+            form: "Too many incorrect codes — sign-in is locked for 15 minutes. Use a recovery code or wait.",
+          });
+          return;
+        }
         if (res.status === 403) {
           setErrors({
             form: "This admin account is not active yet. Contact the university administration.",
@@ -353,6 +407,63 @@ export function AdminLoginPage() {
                     </Link>
                   </div>
                 </div>
+
+                {totpRequired ? (
+                  useRecoveryCode ? (
+                    <Field label="Recovery code" htmlFor="recovery-code" error={errors.recoveryCode}>
+                      <TextInput
+                        id="recovery-code"
+                        name="recovery-code"
+                        type="text"
+                        autoComplete="one-time-code"
+                        placeholder="XXXX-XXXX-XXXX"
+                        value={recoveryCode}
+                        onChange={(event) => setRecoveryCode(event.target.value)}
+                        aria-invalid={Boolean(errors.recoveryCode)}
+                        aria-describedby={errors.recoveryCode ? "recovery-code-error" : undefined}
+                      />
+                      <p className="mt-2 type-xs text-muted">
+                        A recovery code works once. After signing in, re-enroll your authenticator.
+                      </p>
+                      <button
+                        type="button"
+                        className="mt-2 type-xs font-medium text-fg underline-offset-4 hover:underline"
+                        onClick={() => {
+                          setUseRecoveryCode(false);
+                          setRecoveryCode("");
+                        }}
+                      >
+                        Use the authenticator code instead
+                      </button>
+                    </Field>
+                  ) : (
+                    <Field label="Authenticator code" htmlFor="totp-code" error={errors.totpCode}>
+                      <TextInput
+                        id="totp-code"
+                        name="totp-code"
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        placeholder="123456"
+                        maxLength={6}
+                        value={totpCode}
+                        onChange={(event) => setTotpCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                        aria-invalid={Boolean(errors.totpCode)}
+                        aria-describedby={errors.totpCode ? "totp-code-error" : undefined}
+                      />
+                      <button
+                        type="button"
+                        className="mt-2 type-xs font-medium text-fg underline-offset-4 hover:underline"
+                        onClick={() => {
+                          setUseRecoveryCode(true);
+                          setTotpCode("");
+                        }}
+                      >
+                        Lost your authenticator? Use a recovery code
+                      </button>
+                    </Field>
+                  )
+                ) : null}
               </div>
 
               {errors.form ? (

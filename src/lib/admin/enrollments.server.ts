@@ -255,6 +255,194 @@ export async function createEnrollmentImpl(
   return result;
 }
 
+export interface PendingPlacementItem {
+  studentUserId: string;
+  studentName: string;
+  studentId: string;
+  profileStatus: string;
+  batchId: string;
+  sectionId: string;
+  batchName: string | null;
+  sectionName: string | null;
+  departmentName: string | null;
+  reason: PendingPlacementReason;
+  /** Offerings of this batch + section in the ACTIVE session that could place the student. */
+  activeOfferingCount: number;
+  latestApplicationAt: string | null;
+}
+
+/**
+ * Why a student is pending placement (derived, never stored):
+ * - `no_active_session` — no ACTIVE session exists at all, so no
+ *   offering could be resolved for anyone;
+ * - `no_offerings` — an active session exists, but it has no
+ *   schedulable (`scheduled`/`active`) offering for this batch +
+ *   section;
+ * - `unresolved` — offerings exist in the active session, but the
+ *   student has no enrollment in them yet.
+ */
+export type PendingPlacementReason =
+  | "no_active_session"
+  | "no_offerings"
+  | "unresolved";
+
+export interface ListPendingPlacementsResult {
+  total: number;
+  items: PendingPlacementItem[];
+}
+
+export interface ListPendingPlacementsFilters {
+  reason?: "all" | PendingPlacementReason;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * The pending-placement queue (Admin-visible; no migration).
+ *
+ * A student is pending placement when their LATEST application
+ * record carries a batch + section (`academic_selection` — the same
+ * source `resolvePendingEnrollment` reads) and they hold NO
+ * enrollment in the ACTIVE session. The reason is derived, never
+ * stored:
+ *
+ * - `no_active_session` — no ACTIVE session exists, so no offering
+ *   could be resolved for anyone;
+ * - `no_offerings` — an active session exists but has no schedulable
+ *   (`scheduled`/`active`) offering for this batch + section, so the
+ *   admin must create the offering first — resolving now would be a
+ *   no-op;
+ * - `unresolved` — offerings exist and the student simply has no
+ *   enrollment in them yet; the existing "Resolve enrolment" action
+ *   places them.
+ *
+ * Only `active` / `pending_review` profiles appear (rejected and
+ * suspended students are never placed — same gate as
+ * `resolvePendingEnrollmentImpl`). A student with an enrollment in
+ * the active session is placed and never appears. The list is
+ * ordered oldest application first: the longest-waiting student is
+ * the one the admin should place first.
+ *
+ * The caller authorizes (admin-only); this pure helper takes an
+ * injected `DbPort` in `deps` and assumes the caller already checked
+ * when `deps.db` is given directly — `listPendingPlacementsImpl`
+ * checks itself, like `resolvePendingEnrollmentImpl`.
+ */
+export async function listPendingPlacementsImpl(
+  adminUserId: string,
+  filters: ListPendingPlacementsFilters = {},
+  deps: { db?: DbPort } = {},
+): Promise<ListPendingPlacementsResult> {
+  const db: DbPort =
+    deps.db ??
+    (await (async (): Promise<DbPort> => {
+      const sql = await getSql();
+      return { query: async (text, params = []) => sql.query(text, params) };
+    })());
+  await requireEnrollmentAdminOn(db, adminUserId);
+  const reason = filters.reason ?? "all";
+  if (reason !== "all" && reason !== "no_active_session" && reason !== "no_offerings" && reason !== "unresolved") {
+    throw new EnrollmentError("INVALID_INPUT", 400, "Unknown pending-placement reason filter.");
+  }
+  const limit = Math.min(100, Math.max(1, Math.trunc(filters.limit ?? 50) || 50));
+  const offset = Math.max(0, Math.trunc(filters.offset ?? 0) || 0);
+  const cte = `
+    with latest as (
+      select distinct on (vr.user_id) vr.user_id, vr.academic_selection, vr.submitted_at
+        from verification_requests vr
+       order by vr.user_id, vr.submitted_at desc
+    ),
+    candidates as (
+      select
+        sp.user_id, sp.full_name, sp.student_id, sp.status as profile_status,
+        l.academic_selection ->> 'batchId' as batch_id,
+        l.academic_selection ->> 'sectionId' as section_id,
+        b.name as batch_name, s.name as section_name, d.name as department_name,
+        l.submitted_at as latest_application_at,
+        exists(select 1 from academic_sessions a where a.status = 'active') as has_active_session,
+        (select count(*)::int from course_offerings o
+          join academic_sessions a on a.id = o.academic_session_id and a.status = 'active'
+         where o.batch_id = (l.academic_selection ->> 'batchId')
+           and o.section_id = (l.academic_selection ->> 'sectionId')
+           and o.status in ('scheduled', 'active')) as active_offering_count
+        from student_profiles sp
+        join latest l on l.user_id = sp.user_id
+        left join batches b on b.id = (l.academic_selection ->> 'batchId')
+        left join sections s on s.id = (l.academic_selection ->> 'sectionId')
+        left join programs p on p.id = b.program_id
+        left join departments d on d.id = p.department_id
+       where sp.status in ('active', 'pending_review')
+         and l.academic_selection ->> 'departmentId' is not null
+         and l.academic_selection ->> 'batchId' is not null
+         and l.academic_selection ->> 'sectionId' is not null
+         and not exists (
+           select 1 from enrollments e
+           join course_offerings o on o.id = e.course_offering_id
+           join academic_sessions a on a.id = o.academic_session_id and a.status = 'active'
+          where e.student_user_id = sp.user_id
+         )
+    )`;
+  const reasonWhere = `where ($1::text = 'all'
+       or ($1 = 'no_active_session' and not has_active_session)
+       or ($1 = 'no_offerings' and has_active_session and active_offering_count = 0)
+       or ($1 = 'unresolved' and active_offering_count > 0))`;
+  const counted = await queryRows<{ n: number }>(db,
+    `${cte} select count(*)::int as n from candidates ${reasonWhere}`,
+    [reason],
+  );
+  const rows = await queryRows<{
+    user_id: string;
+    full_name: string;
+    student_id: string;
+    profile_status: string;
+    batch_id: string;
+    section_id: string;
+    batch_name: string | null;
+    section_name: string | null;
+    department_name: string | null;
+    has_active_session: boolean;
+    active_offering_count: number;
+    latest_application_at: string | null;
+  }>(db,
+    `${cte}
+     select user_id, full_name, student_id, profile_status, batch_id, section_id,
+            batch_name, section_name, department_name, has_active_session,
+            active_offering_count, latest_application_at
+       from candidates ${reasonWhere}
+      order by latest_application_at asc nulls last, user_id
+      limit $2 offset $3`,
+    [reason, limit, offset],
+  );
+  return {
+    total: toInt(counted[0]?.n),
+    items: rows.map((r) => ({
+      studentUserId: String(r.user_id),
+      studentName: String(r.full_name),
+      studentId: String(r.student_id),
+      profileStatus: String(r.profile_status),
+      batchId: String(r.batch_id),
+      sectionId: String(r.section_id),
+      batchName: (r.batch_name as string | null) ?? null,
+      sectionName: (r.section_name as string | null) ?? null,
+      departmentName: (r.department_name as string | null) ?? null,
+      reason: (
+        !r.has_active_session
+          ? "no_active_session"
+          : Number(r.active_offering_count) === 0
+            ? "no_offerings"
+            : "unresolved"
+      ) as PendingPlacementReason,
+      activeOfferingCount: toInt(r.active_offering_count),
+      latestApplicationAt: (r.latest_application_at as string | null) ?? null,
+    })),
+  };
+}
+
+function toInt(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+
 export interface ResolvePendingEnrollmentResult {
   studentUserId: string;
   batchId: string;

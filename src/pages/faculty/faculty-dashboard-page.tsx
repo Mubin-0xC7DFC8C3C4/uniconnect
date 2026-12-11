@@ -18,7 +18,6 @@ import { EmptyState } from "@/components/empty-state";
 import { FacultyGate } from "./faculty-register-page";
 import {
   errMsg,
-  facultyDownload,
   facultyGet,
   facultyPost,
   fmtDate,
@@ -213,14 +212,6 @@ export function FacultyDashboardPage() {
           </button>
           <button className={BTN_GHOST} onClick={() => d && setDate(d.nextWeek)} disabled={!d}>
             Next week →
-          </button>
-          <button
-            className={BTN_GHOST}
-            onClick={() =>
-              facultyDownload("/faculty/routine.csv", "my_routine.csv").catch((e) => toast(errMsg(e)))
-            }
-          >
-            Download routine (CSV)
           </button>
           <Link to="/faculty/routine" className={BTN_GHOST}>
             Routine

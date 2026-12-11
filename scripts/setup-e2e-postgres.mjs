@@ -42,7 +42,7 @@ const DATA = join(BASE, "data");
 const PORT = 5433;
 const DB = "uniconnect_e2e";
 const ROLE = "uniconnect_e2e";
-const ADMIN_EMAIL = "e2e-built-admin@e2e-test.example";
+const E2E_ADMIN_EMAIL = "e2e-built-admin@e2e-test.example";
 const PW_FILE = join(BASE, "pw.txt");
 const ADMIN_PW_FILE = join(BASE, "admin-pw.txt");
 
@@ -162,10 +162,10 @@ try {
   const existing = await client.query(
     `select u.id from "user" u join admin_roles ar on ar.user_id = u.id
       where u.email = $1 and ar.role = 'platform_admin'`,
-    [ADMIN_EMAIL],
+    [E2E_ADMIN_EMAIL],
   );
   if (existing.rows.length === 1) {
-    console.log(`[setup-e2e-postgres] admin ${ADMIN_EMAIL} already seeded.`);
+    console.log(`[setup-e2e-postgres] admin ${E2E_ADMIN_EMAIL} already seeded.`);
   } else {
     const userId = randomUUID();
     const now = new Date().toISOString();
@@ -173,7 +173,7 @@ try {
     await client.query(
       `insert into "user" (id, name, email, "emailVerified", "createdAt", "updatedAt")
        values ($1, $2, $3, true, $4, $4)`,
-      [userId, "E2E Built Admin", ADMIN_EMAIL, now],
+      [userId, "E2E Built Admin", E2E_ADMIN_EMAIL, now],
     );
     await client.query(
       `insert into "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
@@ -184,7 +184,7 @@ try {
       `insert into admin_roles (user_id, role, university) values ($1, 'platform_admin', null)`,
       [userId],
     );
-    console.log(`[setup-e2e-postgres] seeded admin ${ADMIN_EMAIL}.`);
+    console.log(`[setup-e2e-postgres] seeded admin ${E2E_ADMIN_EMAIL}.`);
   }
 } finally {
   await client.end();

@@ -30,6 +30,17 @@ const ADMIN = "admin-1";
 let t: TestPglite;
 let db: DbPort;
 
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 async function seed() {
   t = await createTestPglite();
   db = { query: async (text, params = []) => t.sql.query(text, params) };
@@ -107,7 +118,7 @@ describe("routine admin against the real PDF", () => {
     assert.equal(preview.validation.issues.filter((x) => x.type === "overlap_room").length, 7);
     assert.equal(preview.validation.issues.filter((x) => x.type === "overlap_faculty").length, 1);
     assert.equal(preview.validation.publishable, false);
-    await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     await t.pg.close();
   });
 });
@@ -146,7 +157,7 @@ describe("routine correction, conflict resolution and publishing", () => {
     assert.equal(preview.validation.publishable, true);
     // Publish needs an offering for every entry: re-1/re-2 have offerings
     // (o-ai-a / o-ai-b), re-3 now matched to o-dsp.
-    const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
     assert.equal(published.entries, 3);
     const again = await getRoutineUploadImpl(ADMIN, uploadId, { db });
@@ -165,7 +176,7 @@ describe("routine correction, conflict resolution and publishing", () => {
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-1','${uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched');
     `);
-    await publishRoutineImpl(ADMIN, uploadId, { db });
+    await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     // correctRoutineEntryImpl already refused published uploads; the
     // conflict resolver did NOT — it silently mutated the live routine
     // students were reading, with no new version. Both must refuse.
@@ -199,28 +210,53 @@ describe("routine correction, conflict resolution and publishing", () => {
     };
     const a = await mkUpload("a");
     const b = await mkUpload("b");
-    await publishRoutineImpl(ADMIN, a, { db });
+    await publishRoutineImpl(ADMIN, a, { db, tx });
     // Fault injection: the second publish's version insert fails, as
     // it would when a concurrent publish wins the same version_no
     // (unique (session, version_no)). The old clear-then-insert
     // sequence had already cleared v1 by then, stranding the session
     // with NO current version; the new insert-first sequence changes
-    // nothing on failure, so v1 stays current.
-    const failingDb: DbPort = {
-      query: async (text, params = []) => {
-        if (text.includes("insert into routine_versions")) {
-          throw new Error('duplicate key value violates unique constraint "routine_versions_academic_session_id_version_no_key"');
-        }
-        return t.sql.query(text, params);
-      },
-    };
-    await assert.rejects(publishRoutineImpl(ADMIN, b, { db: failingDb }), /duplicate key/);
+    // nothing on failure, so v1 stays current. With the transactional
+    // publish the fault is injected through the tx runner instead, and
+    // the whole publish rolls back — nothing at all persists.
+    const failingTx = async <T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> =>
+      t.pg.transaction(async (txc) => {
+        const txDb: DbPort = {
+          query: async (text, params = []) => {
+            if (text.includes("insert into routine_versions")) {
+              throw new Error('duplicate key value violates unique constraint "routine_versions_academic_session_id_version_no_key"');
+            }
+            return (await txc.query(text, params)).rows as Record<string, unknown>[];
+          },
+        };
+        return fn(txDb);
+      });
+    await assert.rejects(publishRoutineImpl(ADMIN, b, { db, tx: failingTx }), /duplicate key/);
     const current = await t.sql.query<{ version_no: number; routine_upload_id: string }>(
       `select version_no, routine_upload_id from routine_versions where academic_session_id = 'as1' and is_current`,
     );
     assert.equal(current.length, 1);
     assert.equal(current[0].version_no, 1);
     assert.equal(current[0].routine_upload_id, a);
+    // Transactional rollback: the failed publish left nothing behind
+    // — upload b is still `uploaded` (its pre-publish status: this
+    // test never ran extraction), no version row references it, and
+    // its entries are still unlinked.
+    const bUpload = await t.sql.query<{ status: string }>(
+      `select status from routine_uploads where id = $1`,
+      [b],
+    );
+    assert.equal(bUpload[0].status, "uploaded");
+    const bVersions = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from routine_versions where routine_upload_id = $1`,
+      [b],
+    );
+    assert.equal(bVersions[0].n, 0);
+    const bLinked = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from routine_entries where routine_upload_id = $1 and routine_version_id is not null`,
+      [b],
+    );
+    assert.equal(bLinked[0].n, 0);
     await t.pg.close();
   });
 

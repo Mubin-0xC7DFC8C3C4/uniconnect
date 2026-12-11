@@ -153,65 +153,60 @@ quota runbook in `docs/FREE_TIER_AND_DEPLOYMENT.md`.
 There is **no admin sign-up page and no API endpoint that grants
 admin rights** (the code only ever *reads* `admin_roles`:
 `src/lib/auth/session.server.ts`, `src/lib/admin/review.server.ts`).
-The first platform admin is created by the owner-provisioned
-bootstrap script `scripts/bootstrap-admin.mjs`, which runs as the
-last step of the deploy build (`npm run build`: `vite build` →
-`db:migrate` → `db:bootstrap-admin`) when the owner has set the
-`ADMIN_EMAIL` / `ADMIN_PASSWORD` secrets in the Render dashboard.
-No real admin account is created by this document, and no
-credentials are included. The admin signs in at the dedicated
-`/admin/login` page with the provisioned email and password.
+The first platform admin is provisioned ONLY through the
+owner-controlled procedure in `docs/ADMIN_PROVISIONING.md`
+(`scripts/provision-first-admin.mjs`, Q-009, implemented
+2026-12-11). The `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_NAME`
+bootstrap was REMOVED (Q-009, owner decision 2026-12-10):
+`scripts/bootstrap-admin.mjs` no longer reads those variables and
+creates no admin from them; as the last step of the deploy build it
+only guards — it skips (exit 0) when a `platform_admin` row exists,
+and FAILS the build (exit 1) when none exists. It never creates a
+second admin, never overwrites one, and never converts an existing
+account into an admin. No real admin account is created by this
+document, and no credentials are included. The admin signs in at the
+dedicated `/admin/login` page.
 
 ### Procedure
 
-1. Owner sets, in the Render dashboard (service → Environment),
-   before the first deploy:
-   - `ADMIN_EMAIL` — the admin's email address (e.g. the registrar's
-     email). **Never paste it in chat or commit it.**
-   - `ADMIN_PASSWORD` — at least 12 characters, chosen by the owner.
-     **Never paste it in chat or commit it.**
-   - `ADMIN_NAME` (optional) — display name, default `UniConnect Admin`.
-2. On the next deploy the build runs the bootstrap after the
-   migrations. It is idempotent and fail-closed:
-   - If the `ADMIN_*` vars are unset, it skips (exit 0) — normal on
-     every deploy after the first.
-   - If an `admin_roles` row already exists, it skips — it never
-     creates a second admin and never overwrites one.
-   - If the email already belongs to a `"user"` row, it FAILS — an
-     existing account (e.g. a student) is never converted into an
-     admin.
-   - On success it creates, in one transaction: a `"user"` row
-     (`emailVerified` true), a credential `"account"` row (password
-     hashed with Better Auth scrypt), and a `platform_admin` row
-     (university NULL, `granted_by` NULL — no admin exists yet to
-     grant it). It logs only the email and user id, never the password.
-3. Owner verifies: sign in at `/admin/login` with the provisioned
+1. **First admin:** run `scripts/provision-first-admin.mjs` with
+   `DATABASE_URL` access, BEFORE the build step that runs the
+   bootstrap guard (see `docs/ADMIN_PROVISIONING.md` for the full
+   procedure, including out-of-band owner verification and the
+   exactly-one-admin rule). Do NOT re-add an `ADMIN_*` bootstrap
+   or a default credential to work around this; that would undo
+   Q-009.
+2. **Manual env cleanup (separate owner authorization required):**
+   if the obsolete `ADMIN_EMAIL`, `ADMIN_PASSWORD` and `ADMIN_NAME`
+   vars are still set in the Render dashboard (service →
+   Environment), the owner deletes all three there — but ONLY once
+   the owner separately authorizes that cleanup. Deleting production
+   env vars is its own act: this repo never deletes or modifies them,
+   and the bootstrap script only warns that they are set (they are
+   ignored and create nothing). The vars are no longer needed once
+   the admin exists; keeping them is inert, deleting them is hygiene.
+   **Never paste their values in chat or commit them.**
+3. Owner verifies: sign in at `/admin/login` with the admin
    credentials → `/admin` loads and the review queue is visible.
-   Then **delete the `ADMIN_EMAIL`, `ADMIN_PASSWORD` and
-   `ADMIN_NAME` vars from the Render dashboard** (they are no longer
-   needed once the admin exists; keeping them costs nothing — the
-   script skips when an admin exists — but deleting them is hygiene).
-4. Granting further admins / moderators (only an existing platform
-   admin can authorise this; the operator runs the SQL in the
-   Supabase Dashboard SQL Editor):
-   ```sql
-   -- University moderator for Metropolitan University:
-   insert into admin_roles (user_id, role, university, granted_by, granted_at)
-   select u.id, 'university_moderator', 'Metropolitan University', g.id, now()
-   from "user" u, "user" g
-   where u.email = '<moderator personal email>'
-     and g.email = '<granting admin personal email>';
-   ```
-   The `CHECK` constraint enforces the shape: a `platform_admin`
-   must have `university IS NULL`; a `university_moderator` must
-   have exactly one university. The moderator must already have a
-   `"user"` row (they register as a normal student first, or the
-   owner provisions them the same way — the bootstrap only ever
-   creates a `platform_admin`).
+4. Granting further admins — NOT POSSIBLE BY DESIGN (updated
+   2026-12-10): the `university_moderator` role was removed entirely
+   by migration `0034_moderator_removal.sql` (Master Specification
+   v1.1.2: exactly one platform Administrator). The `admin_roles`
+   CHECK now admits `platform_admin` only, and every code path that
+   granted or recognised a moderator (review scopes, suspend scopes,
+   admin sign-in, faculty adapters, bootstrap) requires
+   `platform_admin` specifically. There is no grant SQL for a second
+   admin and no moderator grant SQL — do not re-add one. A second
+   admin or any moderator-like role needs an owner decision and a new
+   migration, not an operator SQL statement.
 5. Revoking: `delete from admin_roles where user_id = (select id
    from "user" where email = '<email>');` — then verify the user can
-   no longer open `/admin`. Revocation removes the role row only;
-   the user's student profile, decisions and audit rows are untouched.
+   no longer open `/admin`. **Do NOT run this against the sole
+   platform admin**: removing the only admin row leaves the platform
+   with no administrator, and there is no out-of-band recovery
+   procedure (Q-008, unresolved). Revocation removes the role row
+   only; the user's student profile, decisions and audit rows are
+   untouched.
    There must always be at least one platform admin; never revoke the
    last one without granting a replacement first.
 

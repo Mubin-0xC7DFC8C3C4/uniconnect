@@ -2,7 +2,7 @@ import { AppError, conflict, forbidden, validation } from '../domain/errors.ts';
 import { str } from '../domain/validation.ts';
 import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
-import { requireApprovedFaculty, requireFacultyAny } from './guards.ts';
+import { requireFacultyAny } from './guards.ts';
 // The confirmation text / reason limit / view types live in the
 // client-safe constants module (see its header): the Settings page
 // imports them from there, never from this server module.
@@ -39,7 +39,14 @@ export type { DeletionRequestStatus, DeletionRequestView };
  *      `decideFaculty` SUSPENDED: host `faculty_profiles` → SUSPENDED,
  *      `faculty_assignments` / `fac_section_courses` deactivated, all
  *      preserved, never deleted); all sessions are revoked; and
- *      `"user"."emailVerified"` is set false.
+ *      `"user"."emailVerified"` is set false. A profile that is
+ *      ALREADY SUSPENDED (Q-012, owner decision 2026-12-10) stays
+ *      SUSPENDED: the flip is a no-op and no duplicate
+ *      APPROVED→SUSPENDED history row is written — the request row
+ *      itself plus the `FACULTY_DELETION_REQUESTED` audit row are the
+ *      record that a suspended member asked for deletion, and the
+ *      Admin decides the request case-by-case (never auto-approved
+ *      or auto-rejected).
  *   3. The audit row lands after the commit.
  *
  * LOGIN BLOCKING — no login code is touched. The `emailVerified=false`
@@ -97,7 +104,10 @@ function mapRequest(row: any): DeletionRequestView {
  * Create a PENDING deletion request for the caller's own faculty
  * account and suspend it pending admin review.
  *
- * @throws 403 unless the caller is an APPROVED faculty member.
+ * @throws 403 unless the caller is an APPROVED or SUSPENDED faculty
+ *   member (Q-012: a SUSPENDED member may submit for case-by-case
+ *   Admin review; PENDING/REJECTED applicants hold no account to
+ *   delete and are still refused with the same messages as before).
  * @throws 400 when the password / confirmation / reason is missing or
  *   invalid; 401 when the password does not match.
  * @throws 409 when a PENDING request already exists for this account.
@@ -107,7 +117,18 @@ export async function requestFacultyDeletion(
   principal: import('../adapters/interfaces.ts').Principal | null,
   body: unknown,
 ): Promise<RequestFacultyDeletionResult> {
-  const { profile } = await requireApprovedFaculty(deps, principal);
+  // Q-012: APPROVED or SUSPENDED may submit. PENDING/REJECTED keep
+  // the exact refusal wording `requireApprovedFaculty` used, so the
+  // refusal contract for those states does not change.
+  const { profile } = await requireFacultyAny(deps, principal);
+  const preStatus = profile.approvalStatus;
+  if (preStatus !== "APPROVED" && preStatus !== "SUSPENDED") {
+    const msg =
+      preStatus === "PENDING"
+        ? "Your faculty account is awaiting administrator approval"
+        : "Your faculty application was not approved";
+    throw new AppError("FORBIDDEN", msg, { approvalStatus: preStatus });
+  }
   const b = ensureObject(body);
   const password = str(b.password, 'Password', { min: 1, max: 128 });
   const confirmation = str(b.confirmation, 'Confirmation', { min: 1, max: 64 });
@@ -145,23 +166,40 @@ export async function requestFacultyDeletion(
     );
     // Existing suspend mechanism (mirrors decideFaculty SUSPENDED):
     // guarded flip, history row, host mirror, assignment deactivation.
-    // The rows are preserved — deactivation only.
-    const flipped = await tx.run(
-      `UPDATE fac_faculty_profiles
-          SET approval_status = 'SUSPENDED', reviewed_by = ?, reviewed_at = ?,
-              review_reason = ?, updated_at = ?
-        WHERE id = ? AND approval_status = 'APPROVED'`,
-      [profile.userId, now, historyReason, now, profile.id],
+    // The rows are preserved — deactivation only. Q-012: the status
+    // is re-read inside the transaction (an admin may have decided
+    // between the guard above and this write). An already-SUSPENDED
+    // profile skips the flip AND the history row — a duplicate
+    // APPROVED→SUSPENDED row would misstate the transition; the
+    // request row + audit row record the suspended submission. The
+    // host mirror and deactivations below are idempotent, so they run
+    // in both cases.
+    const current: any = await tx.get(
+      `SELECT approval_status FROM fac_faculty_profiles WHERE id = ?`,
+      [profile.id],
     );
-    if (flipped.changes !== 1) {
-      throw conflict('This account was already updated by someone else');
+    const currentStatus = String(current?.approval_status ?? "");
+    if (currentStatus !== "APPROVED" && currentStatus !== "SUSPENDED") {
+      throw conflict("This account was already updated by someone else");
     }
-    await tx.run(
-      `INSERT INTO fac_approval_history
-         (id, faculty_profile_id, from_status, to_status, actor_user_id, reason, created_at)
-       VALUES (?, ?, 'APPROVED', 'SUSPENDED', ?, ?, ?)`,
-      [newId(), profile.id, profile.userId, historyReason, now],
-    );
+    if (currentStatus === "APPROVED") {
+      const flipped = await tx.run(
+        `UPDATE fac_faculty_profiles
+            SET approval_status = 'SUSPENDED', reviewed_by = ?, reviewed_at = ?,
+                review_reason = ?, updated_at = ?
+          WHERE id = ? AND approval_status = 'APPROVED'`,
+        [profile.userId, now, historyReason, now, profile.id],
+      );
+      if (flipped.changes !== 1) {
+        throw conflict("This account was already updated by someone else");
+      }
+      await tx.run(
+        `INSERT INTO fac_approval_history
+           (id, faculty_profile_id, from_status, to_status, actor_user_id, reason, created_at)
+         VALUES (?, ?, 'APPROVED', 'SUSPENDED', ?, ?, ?)`,
+        [newId(), profile.id, profile.userId, historyReason, now],
+      );
+    }
     const host: any = await tx.get('SELECT id FROM faculty_profiles WHERE user_id = ?', [profile.userId]);
     if (host) {
       await tx.run(

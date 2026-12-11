@@ -17,6 +17,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import type { DbPort } from "../registration/register.server.ts";
 import {
   EnrollmentError,
+  listPendingPlacementsImpl,
   resolvePendingEnrollment,
   resolvePendingEnrollmentImpl,
 } from "./enrollments.server.ts";
@@ -214,6 +215,96 @@ describe("resolvePendingEnrollmentImpl (admin-guarded + audited)", () => {
       (err: unknown) => {
         assert.ok(err instanceof EnrollmentError);
         assert.equal((err as EnrollmentError).code, "NOT_RESOLVABLE");
+        return true;
+      },
+    );
+  });
+});
+
+describe("listPendingPlacementsImpl — pending-placement queue", () => {
+  let pg: PGlite;
+  let db: DbPort;
+  beforeEach(async () => {
+    ({ pg } = await createTestPglite());
+    await seed(pg);
+    db = {
+      query: async (text, params = []) => (await pg.query(text, params)).rows as Record<string, unknown>[],
+    };
+  });
+
+  it("lists unplaced students with the derived reason; rejected/suspended/placed never appear", async () => {
+    const res = await listPendingPlacementsImpl("admin-1", {}, { db });
+    assert.equal(res.total, 2);
+    const byId = new Map(res.items.map((i) => [i.studentUserId, i]));
+    const s1 = byId.get("stu-1")!;
+    assert.equal(s1.reason, "unresolved");
+    assert.equal(s1.activeOfferingCount, 2);
+    assert.equal(s1.batchName, "60th");
+    assert.equal(s1.sectionName, "A");
+    assert.equal(s1.departmentName, "CSE");
+    const s2 = byId.get("stu-2")!;
+    assert.equal(s2.reason, "no_offerings");
+    assert.equal(s2.activeOfferingCount, 0);
+    assert.equal(byId.has("stu-3"), false, "a rejected student never appears");
+    assert.equal(byId.has("stu-4"), false, "a suspended student without a selection never appears");
+    // Oldest application first.
+    assert.equal(res.items[0].studentUserId, "stu-1");
+  });
+
+  it("reason filter narrows the queue", async () => {
+    const noOfferings = await listPendingPlacementsImpl("admin-1", { reason: "no_offerings" }, { db });
+    assert.equal(noOfferings.total, 1);
+    assert.equal(noOfferings.items[0].studentUserId, "stu-2");
+    const unresolved = await listPendingPlacementsImpl("admin-1", { reason: "unresolved" }, { db });
+    assert.equal(unresolved.total, 1);
+    assert.equal(unresolved.items[0].studentUserId, "stu-1");
+    const noSession = await listPendingPlacementsImpl("admin-1", { reason: "no_active_session" }, { db });
+    assert.equal(noSession.total, 0);
+    await assert.rejects(
+      () => listPendingPlacementsImpl("admin-1", { reason: "bogus" as never }, { db }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).code, "INVALID_INPUT");
+        assert.equal((err as EnrollmentError).status, 400);
+        return true;
+      },
+    );
+  });
+
+  it("no active session: every unplaced student reports no_active_session", async () => {
+    await pg.exec(`update academic_sessions set status = 'closed' where id = 'as1'`);
+    const res = await listPendingPlacementsImpl("admin-1", {}, { db });
+    assert.equal(res.total, 2);
+    assert.ok(res.items.every((i) => i.reason === "no_active_session"));
+    assert.ok(res.items.every((i) => i.activeOfferingCount === 0));
+  });
+
+  it("a resolved student leaves the queue", async () => {
+    await resolvePendingEnrollment(db, { studentUserId: "stu-1" });
+    const res = await listPendingPlacementsImpl("admin-1", {}, { db });
+    assert.equal(res.total, 1);
+    assert.equal(res.items[0].studentUserId, "stu-2");
+  });
+
+  it("a student with only a stale (closed-session) enrollment is still pending", async () => {
+    await pg.exec(
+      `insert into academic_sessions(id, name, term, year, status) values ('as0','Spring 2026','Spring',2026,'closed');
+       insert into course_offerings(id, course_id, academic_session_id, batch_id, section_id)
+         values ('o-old','c-ai','as0','b60','s60a');
+       insert into enrollments(id, student_user_id, course_offering_id, batch_id, section_id)
+         values ('e-old','stu-1','o-old','b60','s60a')`,
+    );
+    const res = await listPendingPlacementsImpl("admin-1", {}, { db });
+    assert.equal(res.total, 2, "a stale enrollment is not placement in the active session");
+    assert.equal(res.items.find((i) => i.studentUserId === "stu-1")?.reason, "unresolved");
+  });
+
+  it("403 for a non-admin caller", async () => {
+    await assert.rejects(
+      () => listPendingPlacementsImpl("stu-2", {}, { db }),
+      (err: unknown) => {
+        assert.ok(err instanceof EnrollmentError);
+        assert.equal((err as EnrollmentError).status, 403);
         return true;
       },
     );

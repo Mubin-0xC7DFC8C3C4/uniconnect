@@ -164,8 +164,10 @@ test("cli: relative paths follow the script's root, not the caller's cwd", () =>
   assert.equal(existsSync(join(root, "public/og.jpg")), false);
 });
 
-test("every hand-over the og skill prints is one this script accepts", () => {
+test("every hand-over the og skill prints is one this script accepts", { skip: !existsSync(join(TEMPLATE_ROOT, ".grok/skills/og/references")) }, () => {
   // The card and banner recipes live in the skill's references/, not SKILL.md.
+  // The `.grok/skills/og/` tree does NOT exist in this repo (see the
+  // note in brand-check.test.mjs) — this test SKIPS when it is absent.
   const skillDir = join(TEMPLATE_ROOT, ".grok/skills/og");
   const docs = [
     join(skillDir, "SKILL.md"),

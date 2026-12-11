@@ -271,7 +271,11 @@ export function createPgDb(): Db {
  * Resolve the principal from the host's verified Better Auth session —
  * never from body/query/headers. Faculty role = an APPROVED
  * faculty_profiles (0014) or fac_faculty_profiles (0015) row; Admin =
- * an admin_roles row. Anything else is a plain student.
+ * a `platform_admin` row in `admin_roles` — exactly one Platform Admin
+ * (Master Specification v1.1.2; the `university_moderator` role was
+ * removed by migration 0034, and the query below predicates on the role
+ * value so no other row can ever yield ADMIN). Anything else is a plain
+ * student.
  */
 /**
  * Resolve a host user id to ADMIN / FACULTY / STUDENT from the DB role
@@ -290,7 +294,7 @@ export async function resolveHostPrincipalRole(
   userId: string,
 ): Promise<"ADMIN" | "FACULTY" | "STUDENT"> {
   const admin = await sql.query<{ user_id: string }>(
-    `select user_id from admin_roles where user_id = $1 limit 1`,
+    `select user_id from admin_roles where user_id = $1 and role = 'platform_admin' limit 1`,
     [userId],
   );
   if (admin.length > 0) return "ADMIN";

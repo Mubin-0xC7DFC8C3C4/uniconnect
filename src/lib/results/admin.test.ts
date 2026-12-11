@@ -42,6 +42,18 @@ after(async () => {
   await terminateOcrWorker();
 });
 
+
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 async function seed() {
   t = await createTestPglite();
   db = { query: async (text, params = []) => t.sql.query(text, params) };
@@ -146,7 +158,7 @@ describe("result admin against the real PDF (page 1 only)", () => {
     assert.equal(preview.validation.unknownStudent, first.records.length - noGradeCount);
     assert.equal(preview.validation.inconsistent, noGradeCount);
     assert.equal(preview.validation.publishable, false);
-    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     await assert.rejects(
       finalizeCgpaImpl(ADMIN, { academicSessionId: "as1", semesterId: "sem1" }, { db }),
       /CGPA_BLOCKED/,
@@ -175,7 +187,7 @@ describe("result correction, publish, retake and CGPA", () => {
 
   it("ambiguous/unknown records block publishing until corrected; retakes are new attempts", async () => {
     const uploadId = await syntheticUpload();
-    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    await assert.rejects(publishResultsImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     // Correct the unknown student ID to the real student's ID.
     const corrected = await correctResultRecordImpl(
       ADMIN,
@@ -192,7 +204,7 @@ describe("result correction, publish, retake and CGPA", () => {
     );
     assert.equal(retake.matchStatus, "matched");
     assert.equal(retake.attemptNo, 2);
-    const published = await publishResultsImpl(ADMIN, uploadId, { db });
+    const published = await publishResultsImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.published, 3);
     const preview = await getResultUploadImpl(ADMIN, uploadId, { db });
     assert.ok(preview.records.every((r) => r.isPublished));
@@ -221,34 +233,61 @@ describe("result correction, publish, retake and CGPA", () => {
     };
     const a = await mkUpload("a", "stu-a", "c-134", "CSE-134", "Data Structure Lab");
     const b = await mkUpload("b", "stu-b", "c-238", "CSE-238", "Microprocessor and Interfacing Lab");
-    await publishResultsImpl(ADMIN, a, { db });
+    await publishResultsImpl(ADMIN, a, { db, tx });
     // Fault injection: the second publish's publication insert fails,
     // as it would when a concurrent publish wins the race. The old
     // clear-then-insert sequence had already cleared the first
     // publication by then, stranding the session+semester with NO
     // current publication; the new insert-first sequence changes
     // nothing on failure.
-    const failingDb: DbPort = {
-      query: async (text, params = []) => {
-        if (text.includes("insert into result_publications")) {
-          throw new Error("duplicate key value violates unique constraint");
-        }
-        return t.sql.query(text, params);
-      },
+    // Fault injection THROUGH the transaction runner (the publish
+    // writes run inside tx now, so a wrapper around the outer db can
+    // no longer see them): the second publish's publication insert
+    // fails, as it would when a concurrent publish wins the race.
+    // The whole write set must roll back — upload b stays
+    // 'extracted', no publication row exists for b, b's records stay
+    // unpublished, and the first publication stays current.
+    const failingTx = async <T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> => {
+      return t.pg.transaction(async (txc) => {
+        const txDb: DbPort = {
+          query: async (text, params = []) => {
+            if (text.includes("insert into result_publications")) {
+              throw new Error("duplicate key value violates unique constraint");
+            }
+            return (await txc.query(text, params)).rows as Record<string, unknown>[];
+          },
+        };
+        return fn(txDb);
+      });
     };
-    await assert.rejects(publishResultsImpl(ADMIN, b, { db: failingDb }), /duplicate key/);
+    await assert.rejects(publishResultsImpl(ADMIN, b, { db, tx: failingTx }), /duplicate key/);
     const current = await t.sql.query<{ result_upload_id: string }>(
       `select result_upload_id from result_publications where academic_session_id = 'as1' and semester_id = 'sem1' and is_current`,
     );
     assert.equal(current.length, 1);
     assert.equal(current[0].result_upload_id, a);
+    const rolledBack = await t.sql.query<{ status: string }>(
+      `select status from result_uploads where id = $1`,
+      [b],
+    );
+    assert.equal(rolledBack[0]?.status, "uploaded", "failed publish must not advance the upload status");
+    const bPubs = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from result_publications where result_upload_id = $1`,
+      [b],
+    );
+    assert.equal(Number(bPubs[0]?.n), 0, "failed publish must leave no publication row");
+    const bRecs = await t.sql.query<{ is_published: boolean }>(
+      `select is_published from result_records where result_upload_id = $1`,
+      [b],
+    );
+    assert.equal(bRecs[0]?.is_published, false, "failed publish must leave records unpublished");
     await t.pg.close();
   });
 
   it("CGPA is blocked until policies exist, then finalises with F excluded from completed credit", async () => {
     const uploadId = await syntheticUpload();
     await t.pg.exec(`delete from result_records where id = 'rr-3'`);
-    await publishResultsImpl(ADMIN, uploadId, { db });
+    await publishResultsImpl(ADMIN, uploadId, { db, tx });
     await assert.rejects(
       finalizeCgpaImpl(ADMIN, { academicSessionId: "as1", semesterId: "sem1" }, { db }),
       /CGPA_BLOCKED.*grading_scale/,

@@ -41,6 +41,17 @@ const ADMIN = "admin-1";
 let t: TestPglite;
 let db: DbPort;
 
+/** Transaction runner over the test PGLite (mirrors withTransaction). */
+async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
+  return t.pg.transaction(async (txc) => {
+    const txDb: DbPort = {
+      query: async (text, params = []) =>
+        (await txc.query(text, params)).rows as Record<string, unknown>[],
+    };
+    return fn(txDb);
+  });
+}
+
 function fakeStorage(): RoutineStorage {
   return {
     put: async () => undefined,
@@ -171,7 +182,7 @@ describe("routine conflicts: the 8 known Autumn 2026 conflicts block publish unt
     assert.equal(preview.validation.issues.filter((i) => i.type === "overlap_faculty").length, 1);
     assert.equal(preview.validation.warnings, 0);
     assert.equal(preview.validation.publishable, false);
-    await assert.rejects(() => publishRoutineImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    await assert.rejects(() => publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     await t.pg.close();
   });
 
@@ -201,7 +212,7 @@ describe("routine conflicts: the 8 known Autumn 2026 conflicts block publish unt
     const preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(preview.validation.errors, 0, JSON.stringify(preview.validation.issues, null, 1));
     assert.equal(preview.validation.publishable, true);
-    const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
     assert.equal(published.entries, CONFLICT_ENTRIES.length - 1, "one entry was deleted");
     const linked = await t.sql.query<{ n: number }>(
@@ -230,7 +241,7 @@ describe("routine matching: unknown faculty stays flagged and blocks publish unt
     let preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(preview.validation.issues.filter((i) => i.type === "unknown_faculty").length, 1);
     assert.equal(preview.validation.publishable, false);
-    await assert.rejects(() => publishRoutineImpl(ADMIN, uploadId, { db }), /PUBLISH_BLOCKED/);
+    await assert.rejects(() => publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     // Correct the short form to a REAL faculty record (SAS exists in
     // faculty_profiles) — the matcher re-runs and the entry becomes
     // matched; a still-unknown value would stay flagged. The matcher
@@ -245,7 +256,7 @@ describe("routine matching: unknown faculty stays flagged and blocks publish unt
     assert.equal(corrected.matchStatus, "matched");
     preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(preview.validation.publishable, true);
-    const published = await publishRoutineImpl(ADMIN, uploadId, { db });
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
     await t.pg.close();
   });

@@ -18,7 +18,11 @@
 -- If an upload has no version row (never published) or — defensively —
 -- more than one, the entry is left NULL; no version row is ever
 -- invented, and no entry is ever linked to a version it did not come
--- from.
+-- from. Only `match_status = 'matched'` entries are linked: publish
+-- is blocked while any entry is unmatched
+-- (`publishRoutineImpl`), so an unmatched entry could never have
+-- been part of a published version, and linking it would mislabel it
+-- as published to version-based readers.
 --
 -- Additive only, IF NOT EXISTS, idempotent. One transaction per file.
 -- Depends on 0016 (routine_entries, routine_versions).
@@ -35,5 +39,6 @@ update routine_entries e
   from routine_versions v
  where v.routine_upload_id = e.routine_upload_id
    and e.routine_version_id is null
+   and e.match_status = 'matched'
    and (select count(*) from routine_versions v2
          where v2.routine_upload_id = e.routine_upload_id) = 1;

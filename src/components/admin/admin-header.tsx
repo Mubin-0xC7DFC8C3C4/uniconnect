@@ -1,5 +1,6 @@
 import {
   BookOpenCheck,
+  CalendarCheck,
   CalendarDays,
   ClipboardCheck,
   GraduationCap,
@@ -51,9 +52,11 @@ interface AdminHeaderProps {
 const ROUTE_LINKS: { href: string; label: string; icon: typeof LayoutDashboard }[] = [
   { href: "/admin/faculty", label: "Faculty", icon: GraduationCap },
   { href: "/admin/assignments", label: "Assignments", icon: BookOpenCheck },
+  { href: "/admin/pending-placements", label: "Pending placements", icon: Users },
   { href: "/admin/marks-sheets", label: "Marks Sheets", icon: ClipboardCheck },
   { href: "/admin/routine", label: "Routine", icon: CalendarDays },
   { href: "/admin/results", label: "Results", icon: ListChecks },
+  { href: "/admin/attendance", label: "Attendance", icon: CalendarCheck },
   { href: "/admin/events", label: "Events & notices", icon: Megaphone },
   { href: "/admin/deletion-requests", label: "Deletion requests", icon: UserX },
 ];

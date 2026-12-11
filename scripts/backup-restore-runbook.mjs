@@ -80,15 +80,16 @@ Full procedures: docs/BACKUP_RECOVERY.md. Summary:
      (PROPOSED default, not approved); verification_failed and open requests
      are never purged.
 
-5. ADMIN BOOTSTRAP: no admin sign-up page exists. The first admin is
-   provisioned by the owner via Render dashboard secrets
-   (ADMIN_EMAIL / ADMIN_PASSWORD / ADMIN_NAME) consumed by
-   scripts/bootstrap-admin.mjs, which runs as the last step of the
-   deploy build (after db:migrate); it is idempotent (skips when an
-   admin already exists) and refuses to convert an existing user into
-   an admin. The admin signs in at /admin/login with the provisioned
-   credentials (see docs/BACKUP_RECOVERY.md §5). Render Shell is NOT
-   available on free tier, so there is no shell route to seed an admin.
+5. ADMIN BOOTSTRAP: no admin sign-up page exists. The ADMIN_*
+   bootstrap was REMOVED (Q-009, 2026-12-10): scripts/bootstrap-admin.mjs
+   no longer reads ADMIN_EMAIL / ADMIN_PASSWORD / ADMIN_NAME and creates
+   no admin; it only guards (fails the build when no platform_admin
+   exists, skips idempotently when one does). The first admin is
+   provisioned only through an owner-authorized out-of-band procedure
+   (see docs/BACKUP_RECOVERY.md §5). If the obsolete ADMIN_* vars are
+   still set in the Render dashboard, delete them only once the owner
+   separately authorizes that cleanup. Render Shell is NOT available on
+   free tier, so there is no shell route to seed an admin.
 
 6. VERIFY (read-only) with:  node scripts/backup-restore-runbook.mjs --check
    Requires UNICONNECT_RUNBOOK_CONFIRM=READ-ONLY and DATABASE_URL.

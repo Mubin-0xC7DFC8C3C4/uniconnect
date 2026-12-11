@@ -1,178 +1,115 @@
+/**
+ * Tests for the Q-009 bootstrap guard in scripts/bootstrap-admin.mjs.
+ *
+ * The `ADMIN_*` bootstrap was REMOVED (owner decision 2026-12-10):
+ * the script creates no admin from any environment variable, and
+ * there is no default admin credential. These tests pin the new
+ * behaviour:
+ * - obsolete `ADMIN_*` vars are ignored: they change no decision and
+ *   no admin is ever created from them (the normal application flow
+ *   does not require them);
+ * - the existence check still names `platform_admin` specifically
+ *   (ROL-010): a non-admin row must not satisfy it;
+ * - no DATABASE_URL → skip without touching a database;
+ * - admin exists → skip; no admin + DATABASE_URL set → fail loudly.
+ *
+ * No live database is ever touched here; the check runs against a
+ * fake query port. No real credential appears in this file.
+ */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  bootstrapAdmin,
-  DEFAULT_ADMIN_NAME,
-  MAX_ADMIN_PASSWORD_LENGTH,
-  MIN_ADMIN_PASSWORD_LENGTH,
-  validateBootstrapInput,
+  OBSOLETE_ADMIN_ENV_VARS,
+  checkAdminExists,
+  hasObsoleteAdminEnv,
+  resolveBootstrapAction,
 } from "./bootstrap-admin.mjs";
 
 /** Fake query port: records statements, returns canned rows. */
-function fakeDb({ adminRows = [], userRows = [] } = {}) {
+function fakeDb({ adminRows = [] } = {}) {
   const queries = [];
   return {
     queries,
     async query(text, params = []) {
       queries.push({ text, params });
-      if (/from admin_roles/.test(text)) return adminRows;
-      if (/from "user"/.test(text)) return userRows;
+      if (text.includes("from admin_roles")) return adminRows;
       return [];
     },
   };
 }
 
-const VALID = {
-  ADMIN_EMAIL: "Admin@Example.edu",
-  ADMIN_PASSWORD: "correct-horse-battery-staple-1",
-  ADMIN_NAME: "Registrar",
-};
-
-describe("validateBootstrapInput", () => {
-  it("returns null (skip) when neither var is set", () => {
-    assert.equal(validateBootstrapInput({}), null);
-    assert.equal(validateBootstrapInput({ ADMIN_EMAIL: "", ADMIN_PASSWORD: "" }), null);
-  });
-
-  it("throws when exactly one var is set (half-provisioned)", () => {
-    assert.throws(
-      () => validateBootstrapInput({ ADMIN_EMAIL: "a@example.com" }),
-      /ADMIN_PASSWORD is missing/,
-    );
-    assert.throws(
-      () => validateBootstrapInput({ ADMIN_PASSWORD: "a-long-enough-password" }),
-      /ADMIN_EMAIL is missing/,
-    );
-  });
-
-  it("throws on an invalid email and never includes the password in the error", () => {
-    assert.throws(
-      () => validateBootstrapInput({ ...VALID, ADMIN_EMAIL: "not-an-email" }),
-      /not a valid email/,
-    );
-    try {
-      validateBootstrapInput({ ...VALID, ADMIN_EMAIL: "not-an-email" });
-      assert.fail("should have thrown");
-    } catch (err) {
-      assert.ok(!String(err.message).includes(VALID.ADMIN_PASSWORD));
-    }
-  });
-
-  it("throws on a password shorter than 12 chars or longer than 128", () => {
-    assert.throws(
-      () => validateBootstrapInput({ ...VALID, ADMIN_PASSWORD: "short-11-ch" }),
-      new RegExp(`at least ${MIN_ADMIN_PASSWORD_LENGTH}`),
-    );
-    assert.throws(
-      () =>
-        validateBootstrapInput({
-          ...VALID,
-          ADMIN_PASSWORD: "x".repeat(MAX_ADMIN_PASSWORD_LENGTH + 1),
-        }),
-      new RegExp(`at most ${MAX_ADMIN_PASSWORD_LENGTH}`),
-    );
-  });
-
-  it("normalises the email (trim + lowercase) and defaults the name", () => {
-    const input = validateBootstrapInput({
-      ADMIN_EMAIL: "  Admin@Example.edu ",
-      ADMIN_PASSWORD: VALID.ADMIN_PASSWORD,
-    });
-    assert.equal(input.email, "admin@example.edu");
-    assert.equal(input.name, DEFAULT_ADMIN_NAME);
-    assert.equal(input.password, VALID.ADMIN_PASSWORD);
-  });
-});
-
-describe("bootstrapAdmin", () => {
-  it("skips (no writes) when an admin already exists", async () => {
-    const db = fakeDb({ adminRows: [{ user_id: "existing-admin" }] });
-    const result = await bootstrapAdmin(db, {
-      email: "new-admin@example.com",
-      password: VALID.ADMIN_PASSWORD,
-      name: "New Admin",
-    });
-    assert.deepEqual(result, { created: false, reason: "admin-exists" });
-    assert.equal(
-      db.queries.filter((q) => /^insert/i.test(q.text.trim())).length,
-      0,
-      "no INSERT must run when an admin already exists",
-    );
-  });
-
-  it("throws (no writes) when the email already belongs to a user — never converts an account", async () => {
-    const db = fakeDb({ userRows: [{ id: "existing-user" }] });
-    await assert.rejects(
-      () =>
-        bootstrapAdmin(db, {
-          email: "student@example.com",
-          password: VALID.ADMIN_PASSWORD,
-          name: "Student",
-        }),
-      /already belongs to a user account/,
-    );
-    assert.equal(
-      db.queries.filter((q) => /^insert/i.test(q.text.trim())).length,
-      0,
-      "no INSERT must run when the email is taken",
-    );
-  });
-
-  it("creates user + credential account + platform_admin row in one transaction", async () => {
-    const db = fakeDb();
-    const hash = async () => "scrypt-hash-synthetic";
-    const result = await bootstrapAdmin(
-      db,
-      { email: "admin@example.com", password: VALID.ADMIN_PASSWORD, name: "Registrar" },
-      { hash },
-    );
-    assert.equal(result.created, true);
-    assert.equal(result.email, "admin@example.com");
-    assert.match(result.userId, /^[0-9a-f-]{36}$/);
-    const texts = db.queries.map((q) => q.text);
-    // Existence checks run first (outside the transaction), then the
-    // three inserts run inside one BEGIN/COMMIT.
-    const beginAt = texts.findIndex((t) => t.trim() === "BEGIN");
-    const commitAt = texts.findIndex((t) => t.trim() === "COMMIT");
-    assert.ok(beginAt >= 0 && commitAt > beginAt, "BEGIN must precede COMMIT");
-    assert.ok(!texts.some((t) => t.trim() === "ROLLBACK"));
-    const inserts = db.queries.filter((q) => /^insert/i.test(q.text.trim()));
-    assert.equal(inserts.length, 3);
-    const [userIns, accountIns, roleIns] = inserts;
-    // user row: emailVerified true, no password column anywhere.
-    assert.match(userIns.text, /insert into "user"/);
-    assert.match(userIns.text, /"emailVerified"/);
-    assert.equal(userIns.params[2], "admin@example.com");
-    assert.equal(userIns.params[1], "Registrar");
-    // account row: credential provider, HASHED password (never plaintext).
-    assert.match(accountIns.text, /insert into "account"/);
-    assert.match(accountIns.text, /'credential'/);
-    assert.equal(accountIns.params[3], "scrypt-hash-synthetic");
-    assert.ok(!JSON.stringify(db.queries).includes(VALID.ADMIN_PASSWORD));
-    // admin_roles row: platform_admin, university NULL, granted_by NULL.
-    assert.match(roleIns.text, /insert into admin_roles/);
-    assert.match(roleIns.text, /'platform_admin'/);
-    assert.equal(roleIns.params[0], result.userId);
-  });
-
-  it("rolls back on a failed insert and reports the original error", async () => {
-    const db = fakeDb();
-    db.query = async (text, params = []) => {
-      db.queries.push({ text, params });
-      if (/from admin_roles/.test(text)) return [];
-      if (/from "user"/.test(text)) return [];
-      if (/insert into "account"/.test(text)) throw new Error("synthetic insert failure");
-      return [];
+describe("bootstrap-admin (Q-009: ADMIN_* bootstrap removed)", () => {
+  it("obsolete ADMIN_* vars are recognised but change no decision", () => {
+    assert.deepEqual(OBSOLETE_ADMIN_ENV_VARS, ["ADMIN_EMAIL", "ADMIN_PASSWORD", "ADMIN_NAME"]);
+    assert.equal(hasObsoleteAdminEnv({}), false);
+    assert.equal(hasObsoleteAdminEnv({ ADMIN_EMAIL: "a@example.com" }), true);
+    assert.equal(hasObsoleteAdminEnv({ ADMIN_PASSWORD: "x".repeat(20) }), true);
+    assert.equal(hasObsoleteAdminEnv({ ADMIN_NAME: "Registrar" }), true);
+    assert.equal(hasObsoleteAdminEnv({ ADMIN_EMAIL: "   " }), false, "blank is unset");
+    // The decision depends only on DATABASE_URL + admin existence —
+    // setting all three obsolete vars changes nothing.
+    const withVars = {
+      DATABASE_URL: "postgres://db:5432/app",
+      ADMIN_EMAIL: "admin@example.com",
+      ADMIN_PASSWORD: "correct-horse-battery-staple-1",
+      ADMIN_NAME: "Registrar",
     };
-    await assert.rejects(
-      () =>
-        bootstrapAdmin(db, {
-          email: "admin@example.com",
-          password: VALID.ADMIN_PASSWORD,
-          name: "Registrar",
-        }),
-      /synthetic insert failure/,
+    assert.deepEqual(resolveBootstrapAction(withVars, { adminExists: true }), {
+      action: "skip-admin-exists",
+      obsoleteVarsPresent: true,
+    });
+    assert.deepEqual(resolveBootstrapAction(withVars, { adminExists: false }), {
+      action: "fail-no-admin",
+      obsoleteVarsPresent: true,
+    });
+    assert.deepEqual(
+      resolveBootstrapAction({ DATABASE_URL: "postgres://db:5432/app" }, { adminExists: true }),
+      { action: "skip-admin-exists", obsoleteVarsPresent: false },
     );
-    assert.ok(db.queries.some((q) => q.text.trim() === "ROLLBACK"));
+  });
+
+  it("no DATABASE_URL skips without a database (local-build behaviour)", () => {
+    assert.deepEqual(resolveBootstrapAction({}, { adminExists: false }), {
+      action: "skip-no-database",
+      obsoleteVarsPresent: false,
+    });
+    // Even obsolete vars set cannot provision anything without a DB.
+    assert.deepEqual(
+      resolveBootstrapAction({ ADMIN_EMAIL: "a@example.com" }, { adminExists: false }),
+      { action: "skip-no-database", obsoleteVarsPresent: false },
+    );
+  });
+
+  it("admin exists skips; no admin fails loudly (never silently creates one)", () => {
+    assert.equal(
+      resolveBootstrapAction({ DATABASE_URL: "postgres://db:5432/app" }, { adminExists: true }).action,
+      "skip-admin-exists",
+    );
+    assert.equal(
+      resolveBootstrapAction({ DATABASE_URL: "postgres://db:5432/app" }, { adminExists: false }).action,
+      "fail-no-admin",
+    );
+  });
+
+  it("checkAdminExists names platform_admin specifically (ROL-010 preserved)", async () => {
+    const db = fakeDb({ adminRows: [{ user_id: "admin-1" }] });
+    assert.equal(await checkAdminExists(db), true);
+    assert.ok(
+      db.queries[0].text.includes("role = 'platform_admin'"),
+      `existence check must predicate platform_admin, got: ${db.queries[0].text}`,
+    );
+    const empty = fakeDb({ adminRows: [] });
+    assert.equal(await checkAdminExists(empty), false);
+  });
+
+  it("the script exports no credential-creating function", async () => {
+    // The old surface (validateBootstrapInput / bootstrapAdmin, the
+    // password-length constants and the default admin name) must be
+    // gone: nothing may import a way to mint an admin from env vars.
+    const mod = await import("./bootstrap-admin.mjs");
+    assert.equal("validateBootstrapInput" in mod, false);
+    assert.equal("bootstrapAdmin" in mod, false);
+    assert.equal("MIN_ADMIN_PASSWORD_LENGTH" in mod, false);
+    assert.equal("DEFAULT_ADMIN_NAME" in mod, false);
   });
 });

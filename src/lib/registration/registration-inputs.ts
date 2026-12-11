@@ -185,3 +185,40 @@ export function normalizeVerifyReregistrationInput(data: unknown): {
   }
   return { email, code };
 }
+
+/** Normalised faculty re-registration submit input (P-10 / 0029). */
+export function normalizeSubmitFacultyReregistrationInput(data: unknown): {
+  email: string;
+  token: string;
+  fullName: string;
+  designation: string;
+  department: string;
+  phone: string | null;
+  password: string;
+} {
+  const input = (data ?? {}) as Record<string, unknown>;
+  const { email } = normalizeRequestResetInput(data);
+  const token = typeof input.token === "string" ? input.token.trim() : "";
+  if (!token) throw new Error("INVALID_INPUT: a re-registration token is required.");
+  const str = (key: string): string =>
+    typeof input[key] === "string" ? (input[key] as string).trim() : "";
+  const fullName = str("fullName");
+  const designation = str("designation");
+  const department = str("department");
+  const phone = str("phone") || null;
+  const password = typeof input.password === "string" ? input.password : "";
+  if (fullName.length < 2 || fullName.length > 120) {
+    throw new Error("INVALID_INPUT: full name must be 2–120 characters.");
+  }
+  if (!designation || designation.length > 100) {
+    throw new Error("INVALID_INPUT: designation is required (max 100 characters).");
+  }
+  if (!department || department.length > 100) {
+    throw new Error("INVALID_INPUT: department is required (max 100 characters).");
+  }
+  if (phone !== null && phone.length > 30) {
+    throw new Error("INVALID_INPUT: phone must be at most 30 characters.");
+  }
+  assertPasswordLength(password, "password");
+  return { email, token, fullName, designation, department, phone, password };
+}
