@@ -11,13 +11,14 @@ import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 
-type FilterId = "all" | "academic" | "routine" | "results";
+type FilterId = "all" | "academic" | "routine" | "results" | "events";
 
 const FILTERS: { id: FilterId; label: string }[] = [
   { id: "all", label: "All" },
   { id: "academic", label: "Academic" },
   { id: "routine", label: "Routine" },
   { id: "results", label: "Results" },
+  { id: "events", label: "Events & notices" },
 ];
 
 const ACADEMIC_TYPES = ["marks_submitted", "marks_approved", "marks_returned", "marks_reopened"];
@@ -26,6 +27,7 @@ function matchesFilter(item: NotificationRow, filter: FilterId): boolean {
   if (filter === "all") return true;
   if (filter === "routine") return item.type === "routine_published";
   if (filter === "results") return item.type === "result_published";
+  if (filter === "events") return item.type === "events_news_published";
   return ACADEMIC_TYPES.includes(item.type);
 }
 
@@ -80,7 +82,7 @@ export function NotificationsPage() {
       <PageHeader
         kicker={unread > 0 ? `${unread} unread` : undefined}
         title="Notifications"
-        lede="Routine publications, result publications, and marks decisions sent to you by the university."
+        lede="Routine publications, result publications, marks decisions, and events and notices sent to you by the university."
         actions={
           notes && notes.length > 0 ? (
             <Button variant="secondary" onClick={() => void markAllRead()} disabled={unread === 0}>
@@ -99,7 +101,7 @@ export function NotificationsPage() {
       ) : notes.length === 0 ? (
         <EmptyState
           title="No notifications yet."
-          body="Routine publications, results, and marks decisions will appear here when the university sends them to you."
+          body="Routine publications, results, marks decisions, and events and notices will appear here when the university sends them to you."
         />
       ) : (
         <>
@@ -169,6 +171,8 @@ function labelForType(type: string): string {
       return "Marks returned";
     case "marks_reopened":
       return "Marks reopened";
+    case "events_news_published":
+      return "Events & notices";
     default:
       return type.replaceAll("_", " ");
   }

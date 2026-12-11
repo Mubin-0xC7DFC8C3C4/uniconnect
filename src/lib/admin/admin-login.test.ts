@@ -48,8 +48,11 @@ describe("admin route guard — /admin redirects to the dedicated admin login", 
     // The guard maps the gate decision through the shared redirect
     // helper — a signed-in non-admin lands on the admin sign-in page,
     // where the page detects the live session and explains the account
-    // has no admin access (owner report 2026-12-11).
-    assert.ok(route.includes('adminAreaRedirect(classifyGate(gate, "admin"))'));
+    // has no admin access (owner report 2026-12-11). Part 1
+    // (2026-12-12): the helper also takes the genuine-expiry flag, so
+    // a signed-out visitor with a genuinely expired session is told
+    // so, while a deliberate logout shows no notice.
+    assert.ok(route.includes('adminAreaRedirect(classifyGate(gate, "admin"), gate.sessionExpired ?? false)'));
     assert.ok(
       !route.includes('throw redirect({ to: "/dashboard" })'),
       "the /admin guard must NOT bounce a signed-in user to /dashboard (which re-gated them to /login)",
@@ -101,15 +104,16 @@ describe("admin login page — dedicated /admin/login", () => {
   it("the admin header has a Log out button that revokes the session and returns to /admin/login", () => {
     const header = read("src/components/admin/admin-header.tsx");
     assert.ok(header.includes("Log out"));
-    // The sign-out target is the session-expired login href: /admin/login
-    // with the ?session=expired notice flag (BUG 2, 2026-12-07) — the
-    // destination is still /admin/login, never the student /login.
-    assert.ok(header.includes("signOut(SESSION_EXPIRED_ADMIN_LOGIN_HREF)"));
-    assert.ok(header.includes("from \"@/lib/auth/session-expired\""));
-    const expired = read("src/lib/auth/session-expired.ts");
+    // Part 1 (owner directive 2026-12-12 ~01:11 +06): a deliberate
+    // logout goes to the plain /admin/login — never the
+    // ?session=expired URL. The expired notice is shown only when the
+    // session genuinely expired; after a logout it must not appear.
+    // (This supersedes the 2026-12-07 BUG 2 design, which sent every
+    // logout to the expired-notice URL.)
+    assert.ok(header.includes('signOut("/admin/login")'));
     assert.ok(
-      expired.includes('SESSION_EXPIRED_ADMIN_LOGIN_HREF = `/admin/login?'),
-      "the admin logout target must be /admin/login (with the notice flag)",
+      !header.includes("SESSION_EXPIRED"),
+      "a deliberate logout must never use the session-expired href",
     );
     assert.ok(header.includes("from \"@/lib/auth/client\""));
   });

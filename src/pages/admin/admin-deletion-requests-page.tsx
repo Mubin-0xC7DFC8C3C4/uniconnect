@@ -15,13 +15,15 @@
  * returns to APPROVED and the faculty member can sign in again.
  *
  * Platform admin only (enforced server-side in
- * `src/lib/admin/deletion-requests.server.ts`); student deletion does
- * not exist (A9 modified).
+ * `src/lib/admin/deletion-requests.server.ts`). Student self-deletion
+ * (Part 2, 2026-12-12) is immediate and needs no admin decision; only
+ * an extra self-deletion cycle is granted from this page.
  */
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
+import { statusLabel } from "@/lib/admin/audit-labels";
 import {
   decideDeletionRequest,
   fetchDeletionRequest,
@@ -33,6 +35,7 @@ import {
   resolveIdentityReference,
   revokeIdentityReference,
 } from "@/lib/admin/identity-references.functions";
+import { grantSelfDeletionCycle } from "@/lib/registration/self-deletion-client";
 
 const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
 const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
@@ -81,6 +84,14 @@ export function AdminDeletionRequestsPage() {
   const [resolvePurpose, setResolvePurpose] = useState("");
   const [resolveResult, setResolveResult] = useState<string | null>(null);
   const [resolveBusy, setResolveBusy] = useState(false);
+  // Part 2 (2026-12-12): student self-deletion grants — a student who
+  // used all 5 self-deletions cannot sign up again until the platform
+  // admin grants one extra cycle for their email + student ID pair.
+  const [grantEmail, setGrantEmail] = useState("");
+  const [grantStudentId, setGrantStudentId] = useState("");
+  const [grantReason, setGrantReason] = useState("");
+  const [grantResult, setGrantResult] = useState<string | null>(null);
+  const [grantBusy, setGrantBusy] = useState(false);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -130,7 +141,7 @@ export function AdminDeletionRequestsPage() {
       }
       toast(
         dlg.kind === "approve"
-          ? `Account anonymized (${res.email}). ${res.deleted.idDocuments} ID image(s), ${res.deleted.sessions} session(s), ${res.deleted.otpCodes} OTP code(s) removed; academic history preserved.${res.identityReference ? ` Identity reference: ${res.identityReference} — record it; it is the only handle for this person now.` : ""}`
+          ? `Account anonymized. Academic history preserved.${res.identityReference ? ` Identity reference: ${res.identityReference} — record it; it is the only handle for this person now.` : ""}`
           : "Deletion request rejected — the account is active again.",
       );
       setDlg(null);
@@ -157,7 +168,10 @@ export function AdminDeletionRequestsPage() {
     setResolveResult(null);
     try {
       const res = await resolveIdentityReference({ data: { reference: resolveRef.trim(), purpose: resolvePurpose.trim() } });
-      setResolveResult(`Resolved: ${res.subjectKind} account ${res.subjectUserId}. This reveal has been audited.`);
+      // Part 4: the resolved account is anonymized — there is no name
+      // to show, and the raw user id is not usable anywhere in the
+      // panel, so it is not rendered. The kind is what the admin needs.
+      setResolveResult(`Resolved: ${res.subjectKind} account. This reveal has been audited.`);
     } catch (e) {
       setResolveResult(e instanceof Error ? e.message : "Could not resolve the reference.");
     } finally {
@@ -182,6 +196,34 @@ export function AdminDeletionRequestsPage() {
       setResolveResult(e instanceof Error ? e.message : "Could not revoke the reference.");
     } finally {
       setResolveBusy(false);
+    }
+  }
+
+  async function grantCycle() {
+    if (!grantEmail.trim() || !grantStudentId.trim()) {
+      toast("Enter the student's email and student ID.");
+      return;
+    }
+    if (!grantReason.trim()) {
+      toast("A reason is required — every grant is audited.");
+      return;
+    }
+    setGrantBusy(true);
+    setGrantResult(null);
+    try {
+      const res = await grantSelfDeletionCycle({
+        email: grantEmail.trim(),
+        studentId: grantStudentId.trim(),
+        reason: grantReason.trim(),
+      });
+      setGrantResult(
+        `One extra self-deletion cycle granted for this email and student ID. They can sign up again; ${res.cyclesRemaining} cycle${res.cyclesRemaining === 1 ? "" : "s"} remaining after this grant.`,
+      );
+      toast("Extra self-deletion cycle granted.");
+    } catch (e) {
+      setGrantResult(e instanceof Error ? e.message : "Could not grant the extra cycle.");
+    } finally {
+      setGrantBusy(false);
     }
   }
 
@@ -305,7 +347,7 @@ export function AdminDeletionRequestsPage() {
                 <p className="text-muted">{detail.requesterEmail}</p>
                 <p className="mt-1 text-muted">
                   {detail.designation ?? "Faculty"}
-                  {detail.department ? ` · ${detail.department}` : ""} · profile {detail.profileStatus ?? "—"}
+                  {detail.department ? ` · ${detail.department}` : ""} · {statusLabel(detail.profileStatus)}
                 </p>
                 <p className="mt-2">
                   <StatusBadge status={detail.status} />{" "}
@@ -335,11 +377,10 @@ export function AdminDeletionRequestsPage() {
                 <h3 className="font-medium">Preserved verbatim on approve</h3>
                 <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted">
                   <li>{detail.counts.attendanceRecords} attendance record(s)</li>
-                  <li>{detail.counts.marksSheetEntries} marks-sheet entr(ies)</li>
+                  <li>{detail.counts.marksSheetEntries} marks-sheet entries</li>
                   <li>{detail.counts.sectionCourses} assigned course(s)</li>
-                  <li>{detail.counts.routineEntries} routine entr(ies)</li>
+                  <li>{detail.counts.routineEntries} routine entries</li>
                   <li>{detail.counts.verificationRequests} application record(s)</li>
-                  <li>{detail.counts.auditLogs} audit log row(s)</li>
                   <li>{detail.counts.notifications} notification(s)</li>
                 </ul>
               </div>
@@ -478,6 +519,54 @@ export function AdminDeletionRequestsPage() {
         </div>
         {resolveResult ? (
           <p role="status" className="mt-3 text-sm">{resolveResult}</p>
+        ) : null}
+      </section>
+
+      <section className="rounded-lg border border-line bg-surface p-5" aria-label="Student self-deletion grants">
+        <h2 className="text-base font-semibold">Student self-deletion grants</h2>
+        <p className="mt-1 text-sm text-muted">
+          A student may delete their own account and sign up again up to 5 times. After the 5th
+          deletion, signing up again requires an extra cycle granted here — one grant allows one
+          more sign-up for that email and student ID. The grant is audited.
+        </p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-3">
+          <label className="block">
+            <span className="text-sm font-medium">Student email</span>
+            <input
+              className={INPUT}
+              value={grantEmail}
+              onChange={(e) => setGrantEmail(e.target.value)}
+              placeholder="student@example.com"
+              autoComplete="off"
+            />
+          </label>
+          <label className="block">
+            <span className="text-sm font-medium">Student ID</span>
+            <input
+              className={INPUT}
+              value={grantStudentId}
+              onChange={(e) => setGrantStudentId(e.target.value)}
+              placeholder="e.g. 232-115-310"
+              autoComplete="off"
+            />
+          </label>
+          <label className="block">
+            <span className="text-sm font-medium">Reason (required)</span>
+            <input
+              className={INPUT}
+              value={grantReason}
+              onChange={(e) => setGrantReason(e.target.value)}
+              placeholder="e.g. appeal approved"
+            />
+          </label>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button className={BTN} disabled={grantBusy} onClick={() => void grantCycle()}>
+            {grantBusy ? "Working…" : "Grant one extra cycle"}
+          </button>
+        </div>
+        {grantResult ? (
+          <p role="status" className="mt-3 text-sm">{grantResult}</p>
         ) : null}
       </section>
     </div>

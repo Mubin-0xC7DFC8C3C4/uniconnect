@@ -26,7 +26,11 @@
 import { getSql } from "../db";
 import { env } from "../env.server";
 import { gateIdentityEnabled } from "./gate-identity.server";
-import { authConfigured, getSessionUser } from "./verify.server";
+import {
+  authConfigured,
+  getSessionUser,
+  presentedSessionCredential,
+} from "./verify.server";
 import type { SessionGate } from "./session-gate";
 
 export type { SessionGate } from "./session-gate";
@@ -82,6 +86,14 @@ export async function getSessionGateImpl(
       userId: null,
       studentStatus: null,
       isAdmin: false,
+      // Genuine expiry only: a session credential was presented (the
+      // cookie is still sent / the bearer is still forwarded) but it
+      // no longer resolves to a user. No credential at all means never
+      // signed in — or deliberately signed out, which clears the
+      // cookie — so the "session expired" notice must NOT be shown
+      // (owner directive 2026-12-12). The redirect mappers use this
+      // to choose between the plain login page and `?session=expired`.
+      sessionExpired: presentedSessionCredential(bearerToken),
     };
   }
 

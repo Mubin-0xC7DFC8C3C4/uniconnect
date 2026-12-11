@@ -26,6 +26,7 @@ import {
   type AdminAttendanceCourseRow,
   type AdminAttendanceOverview,
 } from "@/lib/admin-review";
+import { statusLabel } from "@/lib/admin/audit-labels";
 
 function pctLabel(pct: number | null): string {
   return pct === null ? "No data" : `${(pct * 100).toFixed(1)}%`;
@@ -229,7 +230,7 @@ export function AdminAttendancePage() {
                         <span
                           className={`ml-2 inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadge(c.facultyApprovalStatus)}`}
                         >
-                          {c.facultyApprovalStatus}
+                          {statusLabel(c.facultyApprovalStatus)}
                         </span>
                       ) : null}
                       {c.facultyDesignation ? (

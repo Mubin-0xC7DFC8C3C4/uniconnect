@@ -47,7 +47,8 @@ export type OutboxPurpose =
   | "marks_submitted"
   | "marks_approved"
   | "marks_returned"
-  | "marks_reopened";
+  | "marks_reopened"
+  | "events_news_published";
 export type OutboxTemplate = OutboxPurpose;
 export type OutboxStatus = "queued" | "sending" | "sent" | "failed";
 
@@ -88,6 +89,7 @@ export const OUTBOX_PURPOSES: readonly OutboxPurpose[] = [
   "marks_approved",
   "marks_returned",
   "marks_reopened",
+  "events_news_published",
 ];
 
 export function isOutboxPurpose(value: unknown): value is OutboxPurpose {
@@ -598,6 +600,7 @@ export const NOTIFICATION_TEMPLATES: readonly OutboxPurpose[] = [
   "marks_approved",
   "marks_returned",
   "marks_reopened",
+  "events_news_published",
 ];
 
 export function isNotificationTemplate(value: unknown): value is OutboxPurpose {

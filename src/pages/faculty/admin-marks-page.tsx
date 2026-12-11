@@ -112,18 +112,6 @@ export function AdminMarksPage() {
           Course code
           <input value={f.courseCode ?? ""} onChange={set("courseCode")} placeholder="e.g. CSE 421" className={INPUT} />
         </label>
-        <label className={LABEL}>
-          Batch ID
-          <input value={f.batchRef ?? ""} onChange={set("batchRef")} className={INPUT} />
-        </label>
-        <label className={LABEL}>
-          Section ID
-          <input value={f.sectionRef ?? ""} onChange={set("sectionRef")} className={INPUT} />
-        </label>
-        <label className={LABEL}>
-          Faculty profile ID
-          <input value={f.facultyProfileId ?? ""} onChange={set("facultyProfileId")} className={INPUT} />
-        </label>
       </section>
       <section className="rounded-md border border-line bg-surface p-5">
         {list.loading && !list.data ? (

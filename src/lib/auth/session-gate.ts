@@ -69,6 +69,19 @@ export type SessionGate = {
   requestStatus?: string | null;
   /** True when the user holds an `admin_roles` row. */
   isAdmin: boolean;
+  /**
+   * True when auth is on, the visitor is NOT signed in, but a session
+   * credential was still presented (the session-token cookie was sent
+   * with a non-empty value, or a bearer token was forwarded) and it no
+   * longer resolves to a user — i.e. the session genuinely expired (or
+   * was revoked). False/absent when no credential was presented at
+   * all: never signed in, or deliberately signed out (logout clears
+   * the cookie), so the "session expired" notice must NOT be shown
+   * (owner directive 2026-12-12). Set by `getSessionGateImpl`; the
+   * redirect mappers use it to choose between the plain login page
+   * and the `?session=expired` notice.
+   */
+  sessionExpired?: boolean;
   /** True when auth is disabled while a real database is configured. */
   authMisconfigured?: boolean;
 };

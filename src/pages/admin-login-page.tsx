@@ -4,7 +4,6 @@ import { useEffect, useState, type FormEvent } from "react";
 import { authClient, signOut, storePreviewSessionToken } from "@/lib/auth/client";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import {
-  SESSION_EXPIRED_ADMIN_LOGIN_HREF,
   SESSION_EXPIRED_MESSAGE,
   hasSessionExpiredNotice,
 } from "@/lib/auth/session-expired";
@@ -105,12 +104,13 @@ export function AdminLoginPage() {
     };
   }, [hydrated, gateChecked, navigate]);
 
-  // Session-expired notice (BUG 2, 2026-12-07): after a logout, or when
-  // an admin route guard redirects an unauthenticated visitor here, the
-  // URL carries `?session=expired` — show the message. A plain visit to
-  // /admin/login shows nothing. Runs as an effect (not a state
-  // initializer) so the server render stays identical and hydration
-  // never mismatches.
+  // Session-expired notice (BUG 2, 2026-12-07; scope narrowed
+  // 2026-12-12): ONLY when the visitor's session genuinely expired
+  // does the URL carry `?session=expired` — show the message. A
+  // deliberate logout goes to the plain login page (no flag, no
+  // notice), and a plain visit to /admin/login shows nothing. Runs as
+  // an effect (not a state initializer) so the server render stays
+  // identical and hydration never mismatches.
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (hasSessionExpiredNotice(window.location.search)) {
@@ -125,7 +125,7 @@ export function AdminLoginPage() {
   async function onSignOutClick() {
     setSigningOut(true);
     try {
-      await signOut(SESSION_EXPIRED_ADMIN_LOGIN_HREF);
+      await signOut("/admin/login");
       signOutStore();
       setAlreadyStudent(false);
     } catch {

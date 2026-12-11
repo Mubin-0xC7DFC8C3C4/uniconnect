@@ -43,7 +43,7 @@ export const Route = createFileRoute("/admin/")({
     } catch {
       throw redirect({ to: "/admin/login" });
     }
-    const href = adminAreaRedirect(classifyGate(gate, "admin"));
+    const href = adminAreaRedirect(classifyGate(gate, "admin"), gate.sessionExpired ?? false);
     if (href) throw redirect({ href });
   },
   component: AdminControlCenterPage,
@@ -104,12 +104,9 @@ function AdminControlCenterPage() {
 
       {/* Admin Footer */}
       <footer className="border-t border-line bg-surface/50 py-6 text-center text-xs text-muted">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <p>
             UniConnect Registrar &amp; Academic Administration Control Center · Metropolitan University
-          </p>
-          <p className="type-xs text-muted">
-            Every figure and queue on this page comes from the university database
           </p>
         </div>
       </footer>

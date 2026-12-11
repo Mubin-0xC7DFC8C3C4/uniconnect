@@ -75,6 +75,12 @@ import {
   ReRegistrationError,
   type ApplicantKind,
 } from "./reregistration-ledger.server.ts";
+import {
+  getSelfDeletionUsage,
+  isFreshRegistrationBlockedBySelfDeletion,
+  SELF_DELETION_LIMIT_MESSAGE,
+  SELF_DELETION_LIMIT_REACHED,
+} from "./self-deletion-ledger.server.ts";
 
 /** Max ID image size: 5 MB each. */
 export const MAX_ID_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -587,6 +593,33 @@ export async function registerStudent(
         DUPLICATE_REGISTRATION,
         409,
         DUPLICATE_REGISTRATION_MESSAGE,
+      );
+    }
+    // Part 2 (owner directive 2026-12-12 ~01:11 +06): the self-deletion
+    // gate, on the fresh path only. A pair that completed more than 5
+    // delete → re-register cycles may not sign up again until the
+    // platform admin grants an extra cycle. The cycle is consumed AT
+    // DELETION, so the 5th re-registration arrives when `cyclesUsed`
+    // is already 5 and must still be allowed — refuse only when MORE
+    // than 5 + granted cycles are recorded (see
+    // `isFreshRegistrationBlockedBySelfDeletion`). The specific
+    // message is returned (not the generic duplicate): after
+    // anonymization neither the email nor the student ID is taken,
+    // so the generic message would be factually false and leave the
+    // legitimate student with no path forward. This gate never fires
+    // on the re-registration path above — that path is governed by
+    // the separate 3-attempt rejection ledger (P-10 / 0029), keyed by
+    // `user_id`, and the two counters are independent.
+    const selfDeletionUsage = await getSelfDeletionUsage(
+      db,
+      input.personalEmail,
+      input.studentId,
+    );
+    if (isFreshRegistrationBlockedBySelfDeletion(selfDeletionUsage)) {
+      throw new RegistrationError(
+        SELF_DELETION_LIMIT_REACHED,
+        409,
+        SELF_DELETION_LIMIT_MESSAGE,
       );
     }
     const userId = randomUUID();

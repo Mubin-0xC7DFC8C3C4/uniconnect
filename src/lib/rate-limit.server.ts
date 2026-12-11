@@ -86,6 +86,11 @@ export const OTP_VERIFY_IP_LIMIT: RateLimitOptions = {
   limit: 20,
   windowMs: 60 * 60 * 1000,
 };
+/** Student self-deletion: each attempt burns a scrypt verification; same shape as the faculty deletion-request limit (5/hr per user). */
+export const SELF_DELETION_USER_LIMIT: RateLimitOptions = {
+  limit: 5,
+  windowMs: 60 * 60 * 1000,
+};
 
 // ── Login rate limiting (Stream D, S-02) ────────────────────────────────────
 //

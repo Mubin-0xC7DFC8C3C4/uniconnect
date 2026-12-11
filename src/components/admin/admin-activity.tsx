@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/empty-state";
 import { formatDateLabel } from "@/lib/format";
+import { auditActionLabel, auditTargetLabel } from "@/lib/admin/audit-labels";
 import {
   fetchAdminActivity,
   type ActivityEntry,
@@ -58,9 +59,8 @@ export function AdminActivity() {
       <div>
         <h2 className="type-xl font-semibold text-fg">System Monitoring</h2>
         <p className="type-sm text-muted">
-          Searchable, timestamped activity from the audit log. Every
-          row below is a real recorded event. Background-job and
-          notification-delivery status is on the Overview tab.
+          Recent admin activity. Background-job and notification-delivery
+          status is on the Overview tab.
         </p>
       </div>
 
@@ -84,7 +84,7 @@ export function AdminActivity() {
           type="text"
           value={action}
           onChange={(e) => { setAction(e.target.value); setPage(1); }}
-          placeholder="Exact action, e.g. routine.published"
+          placeholder="Search actions, targets, or types…"
           className="w-full max-w-xs rounded-lg border border-line bg-bg px-3.5 py-2 type-sm text-fg placeholder:text-muted focus:outline-none"
         />
       </div>
@@ -112,9 +112,9 @@ export function AdminActivity() {
                   items.map((a) => (
                     <tr key={a.id} className="transition-ui hover:bg-sunken/40">
                       <td className="px-4 py-3.5 text-xs text-muted whitespace-nowrap tabular-nums">{a.createdAt ? formatDateLabel(a.createdAt) : "—"}</td>
-                      <td className="px-4 py-3.5 font-medium text-fg">{a.action}</td>
-                      <td className="px-4 py-3.5 type-xs text-muted">{a.targetType ?? "—"}{a.targetId ? ` · ${a.targetId}` : ""}</td>
-                      <td className="px-4 py-3.5 type-xs text-muted truncate max-w-40">{a.actorId ?? "—"}</td>
+                      <td className="px-4 py-3.5 font-medium text-fg">{auditActionLabel(a.action)}</td>
+                      <td className="px-4 py-3.5 type-xs text-muted">{a.targetName ?? auditTargetLabel(a.targetType)}</td>
+                      <td className="px-4 py-3.5 type-xs text-muted truncate max-w-40">{a.actorName ?? "—"}</td>
                     </tr>
                   ))
                 )}

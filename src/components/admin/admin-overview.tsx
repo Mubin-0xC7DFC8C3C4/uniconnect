@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/empty-state";
 import { fetchAdminOverview, retryFailedNotification, type OverviewResult } from "@/lib/admin/control-center";
 import { formatDateLabel } from "@/lib/format";
+import { auditActionLabel, auditTargetLabel, policyLabel, uploadStatusLabel } from "@/lib/admin/audit-labels";
 
 // Admin overview (Phase 2 Stage B): every figure is a REAL count from
 // the database — students, faculty, academic records, published
@@ -72,7 +73,7 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
     { label: "Published results", value: c.publishedResults, note: "Current result publications" },
     { label: "Pending marks", value: c.pendingMarksSubmissions, note: "Marks sheets awaiting Admin review" },
     { label: "Pending approvals", value: c.pendingApprovals, note: "All workflows awaiting a decision" },
-    { label: "Policies missing", value: data.policiesMissing.length, note: data.policiesMissing.length > 0 ? `CGPA blocked: ${data.policiesMissing.join(", ")}` : "Grading policies configured" },
+    { label: "Policies missing", value: data.policiesMissing.length, note: data.policiesMissing.length > 0 ? `CGPA blocked: ${data.policiesMissing.map((k) => policyLabel(k)).join(", ")}` : "Grading policies configured" },
   ];
 
   return (
@@ -82,10 +83,6 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
         <h2 className="mt-1 type-2xl font-semibold tracking-tight text-fg">
           Administrative Control Dashboard
         </h2>
-        <p className="mt-1 type-sm text-muted">
-          Live figures. Nothing on this page is sample data — a zero means
-          there is nothing there yet, not a placeholder.
-        </p>
       </div>
 
       {data.warnings.length > 0 ? (
@@ -122,9 +119,9 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
             <ul className="mt-4 space-y-3">
               {data.recentActivity.map((a) => (
                 <li key={a.id} className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line pb-3 last:border-0 last:pb-0">
-                  <span className="type-sm font-medium text-fg">{a.action}</span>
+                  <span className="type-sm font-medium text-fg">{auditActionLabel(a.action)}</span>
                   <span className="type-xs text-muted tabular-nums">{a.createdAt ? formatDateLabel(a.createdAt) : "—"}</span>
-                  {a.targetType ? <span className="w-full type-xs text-muted">{a.targetType} · {a.targetId ?? "—"}</span> : null}
+                  <span className="w-full type-xs text-muted">{a.targetName ?? auditTargetLabel(a.targetType)}</span>
                 </li>
               ))}
             </ul>
@@ -141,12 +138,12 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
           <p className="type-label">Processing &amp; notifications</p>
           <h3 className="mt-1 type-lg font-medium text-fg">Processing status</h3>
           <dl className="mt-4 space-y-2 type-sm">
-            <div className="flex justify-between gap-2"><dt className="text-muted">Email outbox — queued</dt><dd className="font-medium tabular-nums text-fg">{data.jobStatus.outboxQueued}</dd></div>
-            <div className="flex justify-between gap-2"><dt className="text-muted">Email outbox — sending</dt><dd className="font-medium tabular-nums text-fg">{data.jobStatus.outboxSending}</dd></div>
-            <div className="flex justify-between gap-2"><dt className="text-muted">Email outbox — failed</dt><dd className={`font-medium tabular-nums ${data.jobStatus.outboxFailed > 0 ? "text-danger" : "text-fg"}`}>{data.jobStatus.outboxFailed}</dd></div>
-            <div className="flex justify-between gap-2"><dt className="text-muted">Failed approval emails</dt><dd className={`font-medium tabular-nums ${data.approvalEmailFailures > 0 ? "text-danger" : "text-fg"}`}>{data.approvalEmailFailures}</dd></div>
-            <div className="flex justify-between gap-2"><dt className="text-muted">Latest routine upload</dt><dd className="font-medium text-fg">{data.jobStatus.latestRoutineUpload ? `${data.jobStatus.latestRoutineUpload.status}` : "none yet"}</dd></div>
-            <div className="flex justify-between gap-2"><dt className="text-muted">Latest result upload</dt><dd className="font-medium text-fg">{data.jobStatus.latestResultUpload ? `${data.jobStatus.latestResultUpload.status}` : "none yet"}</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-muted">Emails waiting to send</dt><dd className="font-medium tabular-nums text-fg">{data.jobStatus.outboxQueued}</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-muted">Emails being sent</dt><dd className="font-medium tabular-nums text-fg">{data.jobStatus.outboxSending}</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-muted">Emails that could not be sent</dt><dd className={`font-medium tabular-nums ${data.jobStatus.outboxFailed > 0 ? "text-danger" : "text-fg"}`}>{data.jobStatus.outboxFailed}</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-muted">Approval emails that could not be sent</dt><dd className={`font-medium tabular-nums ${data.approvalEmailFailures > 0 ? "text-danger" : "text-fg"}`}>{data.approvalEmailFailures}</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-muted">Latest routine upload</dt><dd className="font-medium text-fg">{data.jobStatus.latestRoutineUpload ? uploadStatusLabel(data.jobStatus.latestRoutineUpload.status) : "none yet"}</dd></div>
+            <div className="flex justify-between gap-2"><dt className="text-muted">Latest result upload</dt><dd className="font-medium text-fg">{data.jobStatus.latestResultUpload ? uploadStatusLabel(data.jobStatus.latestResultUpload.status) : "none yet"}</dd></div>
           </dl>
           {data.failedNotifications.length > 0 ? (
             <div className="mt-4 border-t border-line pt-4">
@@ -155,7 +152,7 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
                 {data.failedNotifications.map((n) => (
                   <li key={n.id} className="type-xs text-muted">
                     <span className="font-medium text-fg">{n.subject}</span> → {n.recipient}
-                    {n.error ? <span className="block truncate">{n.error}</span> : null}
+                    <span className="block">Could not be sent — try again, or contact support if it keeps failing.</span>
                     <button
                       type="button"
                       className="mt-1 block font-medium text-fg underline underline-offset-4 disabled:opacity-50"

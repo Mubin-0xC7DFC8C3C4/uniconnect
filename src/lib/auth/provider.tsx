@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from "react";
-import { authClient, authEnabled } from "./client";
+import { authEnabled } from "./client";
 import { loginRedirectForPath } from "./session-expired";
 
 /**
@@ -17,11 +17,15 @@ import { loginRedirectForPath } from "./session-expired";
  * the route guards never re-check the session — a logged-out visitor
  * would see the stale protected page. On a persisted restore, ask the
  * server whether the session still exists; if it does not, and the
- * restored page is not public, leave for the login page (with the
- * session-expired notice). A live session means the restore is
- * legitimate, so nothing happens — authenticated Back navigation keeps
- * working exactly as before. A failed check reloads the page so the
- * guards run on a fresh boot instead of trusting stale DOM.
+ * restored page is not public, leave for the login page. The
+ * "session expired" notice is shown ONLY when the session genuinely
+ * expired (`sessionExpired` on the gate — a credential was presented
+ * but no longer resolves); a restore after a deliberate logout goes
+ * to the plain login page with no notice (owner directive 2026-12-12).
+ * A live session means the restore is legitimate, so nothing happens
+ * — authenticated Back navigation keeps working exactly as before. A
+ * failed check reloads the page so the guards run on a fresh boot
+ * instead of trusting stale DOM.
  * (The `no-store` header in `server/middleware/security-headers.ts` is
  * the first layer: it keeps the browser from keeping the page for
  * bfcache at all. This is the second layer, for restores that still
@@ -35,14 +39,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!authEnabled) return;
       void (async () => {
         try {
-          const { data } = await authClient.getSession();
-          if (data?.session) return;
+          const { getSessionGate } = await import("./session.functions");
+          const gate = await getSessionGate();
+          if (gate.signedIn) return;
+          const target = loginRedirectForPath(
+            window.location.pathname,
+            gate.sessionExpired ?? false,
+          );
+          if (target) window.location.href = target;
         } catch {
           window.location.reload();
           return;
         }
-        const target = loginRedirectForPath(window.location.pathname);
-        if (target) window.location.href = target;
       })();
     }
     window.addEventListener("pageshow", onPageShow);

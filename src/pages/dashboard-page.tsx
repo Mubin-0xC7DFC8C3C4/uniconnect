@@ -27,7 +27,7 @@ import {
   User,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { formatDateLabel, initials } from "@/lib/format";
 import { useNow } from "@/lib/use-now";
@@ -38,6 +38,13 @@ import {
   markMyNotificationRead,
 } from "@/lib/notifications-client";
 import { signOut } from "@/lib/auth/client";
+import { ACCOUNT_DELETED_LOGIN_HREF } from "@/lib/auth/session-expired";
+import { DELETION_CONFIRMATION_TEXT } from "@/lib/faculty/deletion-constants";
+import {
+  fetchMySelfDeletionUsage,
+  requestSelfDeletion,
+  type MySelfDeletionUsage,
+} from "@/lib/registration/self-deletion-client";
 
 type SettingsSectionId =
   | "account"
@@ -1072,6 +1079,8 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                         </div>
                       </div>
                     </div>
+
+                    <StudentSelfDeletionSection />
                   </div>
                 ) : null}
 
@@ -1483,6 +1492,185 @@ function Stat({ label, value, note }: { label: string; value: string; note: stri
       <dt className="type-label">{label}</dt>
       <dd className="mt-2 type-xl tabular-nums text-fg">{value}</dd>
       <p className="mt-1 type-xs text-faint">{note}</p>
+    </div>
+  );
+}
+
+/**
+ * Student self-deletion — Danger zone at the bottom of the Settings
+ * Account tab (Part 2, owner directive 2026-12-12 ~01:11 +06).
+ *
+ * Mirrors the faculty DeletionSection
+ * (`src/pages/faculty/faculty-settings-page.tsx`): a preservation
+ * notice, password re-entry, typing the exact confirmation phrase,
+ * an optional reason, and a danger button. The deletion is immediate
+ * anonymization (not a request for admin review): the name, email,
+ * phone and ID images are removed, the account is kept only as an
+ * anonymized record, and enrolments, results, CGPA and the audit
+ * trail are preserved exactly as they are. After deleting, the
+ * student can sign up again with the same email and student ID — up
+ * to 5 times; on the 6th attempt the sign-up is refused and the
+ * admin must grant an extra cycle. The section shows the count and
+ * hides the form once the cap is reached (or the profile is not
+ * active).
+ */
+function StudentSelfDeletionSection() {
+  const [usage, setUsage] = useState<MySelfDeletionUsage | null>(null);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchMySelfDeletionUsage()
+      .then((result) => {
+        if (!cancelled) setUsage(result);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setUsageError(err instanceof Error ? err.message : "Could not load deletion info.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await requestSelfDeletion({
+        password,
+        confirmation,
+        reason: reason || undefined,
+      });
+      toast(
+        `Your account has been deleted. This was self-deletion ${result.cycleNo} of ${result.maxCycles} — you can sign up again with the same email and student ID.`,
+      );
+      // Sessions are revoked server-side; sign out locally and land
+      // on the login page with the deletion notice.
+      await signOut(ACCOUNT_DELETED_LOGIN_HREF);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not delete your account.";
+      setError(message);
+      toast.error(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <p className="mb-2 type-xs font-medium text-danger">Danger zone</p>
+      <div className="overflow-hidden rounded-xl border border-danger/40 bg-bg/50 px-4 py-3.5">
+        <p className="type-sm font-medium text-fg">Delete my account</p>
+        {usageError ? (
+          <p className="mt-1 type-xs text-muted">{usageError}</p>
+        ) : usage ? (
+          <p className="mt-1 type-xs text-muted">
+            You have used {usage.cyclesUsed} of {usage.maxCycles} self-deletions
+            {usage.extraGranted > 0 ? ` (${usage.extraGranted} extra granted by the admin)` : ""}.{" "}
+            {usage.cyclesRemaining > 0
+              ? `You can delete and sign up again ${usage.cyclesRemaining} more time${usage.cyclesRemaining === 1 ? "" : "s"}.`
+              : "You have used all 5 self-deletions — please contact the admin to sign up again."}
+          </p>
+        ) : (
+          <p className="mt-1 type-xs text-muted">Loading your deletion info…</p>
+        )}
+        {usage && !usage.canDelete ? (
+          <p className="mt-3 type-sm text-muted">
+            {usage.profileStatus !== "active"
+              ? "Account deletion is available once your account is active."
+              : "You have used all 5 self-deletions. Please contact the admin if you need to sign up again."}
+          </p>
+        ) : usage?.canDelete ? (
+          <form onSubmit={submit} className="mt-3 flex flex-col gap-3">
+            <div
+              className="rounded-xl border border-line bg-sunken px-4 py-3 type-sm"
+              role="note"
+              aria-label="What happens to your data"
+            >
+              <p className="font-medium text-fg">What happens when you delete your account</p>
+              <ul className="mt-1 list-disc space-y-1 pl-5 text-muted">
+                <li>
+                  Your name, email address, phone number and ID images are removed. Your account is kept
+                  only as an anonymized record, so nothing that references it breaks.
+                </li>
+                <li>
+                  Your academic history is preserved exactly as it is: enrolments, results, CGPA and the
+                  audit trail.
+                </li>
+                <li>
+                  Your sessions are revoked and you cannot sign in again. You can sign up again with the
+                  same email and student ID — up to 5 times in total.
+                </li>
+              </ul>
+            </div>
+
+            <label className="flex flex-col gap-1 type-sm">
+              <span className="font-medium text-fg">Your password</span>
+              <input
+                type="password"
+                className="h-9 w-full rounded-xl border border-line bg-surface px-3 type-sm text-fg placeholder:text-muted focus:border-fg/40 focus:outline-none"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                required
+                autoComplete="current-password"
+              />
+              <span className="type-xs text-muted">
+                Re-enter your password to confirm this deletion is really from you.
+              </span>
+            </label>
+
+            <label className="flex flex-col gap-1 type-sm">
+              <span className="font-medium text-fg">
+                Type <code>{DELETION_CONFIRMATION_TEXT}</code> to confirm
+              </span>
+              <input
+                type="text"
+                className="h-9 w-full rounded-xl border border-line bg-surface px-3 type-sm text-fg placeholder:text-muted focus:border-fg/40 focus:outline-none"
+                value={confirmation}
+                onChange={(event) => setConfirmation(event.target.value)}
+                placeholder={DELETION_CONFIRMATION_TEXT}
+                required
+                autoComplete="off"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 type-sm">
+              <span className="font-medium text-fg">Reason (optional)</span>
+              <textarea
+                className="w-full rounded-xl border border-line bg-surface px-3 py-2 type-sm text-fg placeholder:text-muted focus:border-fg/40 focus:outline-none"
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+                maxLength={500}
+                rows={3}
+              />
+            </label>
+
+            {error ? (
+              <p className="type-sm text-danger" role="alert">
+                {error}
+              </p>
+            ) : null}
+
+            <div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="inline-flex h-9 items-center rounded-full bg-danger px-4 type-xs font-medium text-white transition-ui disabled:opacity-50"
+              >
+                {busy ? "Deleting…" : "Delete my account"}
+              </button>
+            </div>
+          </form>
+        ) : null}
+      </div>
     </div>
   );
 }

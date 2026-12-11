@@ -21,7 +21,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 export const Route = createFileRoute("/faculty/settings")({
   beforeLoad: async () => {
     const gate = await getFacultyGate();
-    const href = facultyAreaRedirect(gate.decision);
+    const href = facultyAreaRedirect(gate.decision, gate.gate.sessionExpired ?? false);
     if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "Settings · Faculty · UniConnect" }] }),

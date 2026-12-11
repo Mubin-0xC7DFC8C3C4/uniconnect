@@ -85,7 +85,7 @@ export function AdminAssignmentsPage() {
           </div>
           <div className="grid grid-cols-2 gap-4">
             <label className={LABEL}>
-              Batch ID (UniConnect)
+              Batch ID
               <input name="batchRef" required className={INPUT} />
             </label>
             <label className={LABEL}>
@@ -95,7 +95,7 @@ export function AdminAssignmentsPage() {
           </div>
           <div className="grid grid-cols-2 gap-4">
             <label className={LABEL}>
-              Section ID (UniConnect)
+              Section ID
               <input name="sectionRef" required className={INPUT} />
             </label>
             <label className={LABEL}>

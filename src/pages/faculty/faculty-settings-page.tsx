@@ -40,7 +40,6 @@ import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
 import { signOut } from "@/lib/auth/client";
-import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { useAppStore } from "@/lib/store";
 import { DELETION_CONFIRMATION_TEXT } from "@/lib/faculty/deletion-constants";
 import type { DeletionRequestView } from "@/lib/faculty/deletion-constants";
@@ -314,7 +313,7 @@ function SignOutSection() {
     setBusy(true);
     setError(null);
     try {
-      await signOut(SESSION_EXPIRED_LOGIN_HREF);
+      await signOut("/login");
     } catch (err) {
       // The server confirms the revocation before the redirect; a
       // failure means the visitor is still signed in, so report it

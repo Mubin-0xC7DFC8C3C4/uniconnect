@@ -1,6 +1,6 @@
 import { getRequest } from "@tanstack/react-start/server";
 import { gateIdentityEnabled } from "./gate-identity.server";
-import { auth, authConfigured } from "./server";
+import { auth, authConfigured, SESSION_TOKEN_COOKIE } from "./server";
 
 /**
  * Server-side session resolution (server-only).
@@ -68,6 +68,36 @@ export async function getSessionUser(
   const session = await auth.api.getSession({ headers });
   if (!session?.user) return null;
   return { id: session.user.id, email: session.user.email ?? null };
+}
+
+/**
+ * True when the current request presented a session credential — the
+ * Better Auth session-token cookie (non-empty value) or a bearer token
+ * (live preview) — regardless of whether it still resolves to a user.
+ *
+ * This is how the session gate tells a genuinely expired session
+ * (credential presented but invalid: the browser still sends the
+ * cookie after the 7-day session lapsed, or after the session row was
+ * revoked) from "never signed in / deliberately signed out" (no
+ * credential at all — a logout clears the cookie server-side, so a
+ * logged-out visitor presents nothing). Only the former may show the
+ * "session expired" notice (owner directive 2026-12-12); the latter
+ * goes to the plain login page. The `session_data` cache cookie is
+ * deliberately NOT consulted: it is only a cache, and its presence
+ * says nothing about a live session.
+ */
+export function presentedSessionCredential(bearerToken?: string): boolean {
+  if (bearerToken && bearerToken.trim() !== "") return true;
+  const request = getRequest();
+  if (!request) return false;
+  const cookieHeader = request.headers.get("cookie") ?? "";
+  for (const pair of cookieHeader.split(";")) {
+    const trimmed = pair.trim();
+    if (!trimmed.startsWith(`${SESSION_TOKEN_COOKIE}=`)) continue;
+    const value = trimmed.slice(SESSION_TOKEN_COOKIE.length + 1).trim();
+    if (value !== "") return true;
+  }
+  return false;
 }
 
 /**

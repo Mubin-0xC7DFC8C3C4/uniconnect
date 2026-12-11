@@ -205,3 +205,112 @@ describe("events & news (0033)", () => {
     assert.deepEqual(onlyEvents.items, []);
   });
 });
+
+describe("events & news publish notifications (0046)", () => {
+  async function seedStudents() {
+    await t.pg.exec(`
+      insert into "user"(id, name, email, "emailVerified") values
+        ('stu-b','Student B','b@e2e-test.example', true),
+        ('stu-c','Student C','c@e2e-test.example', true);
+      insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
+        values ('${STUDENT}','Student A','01000000001','a@e2e-test.example','Metropolitan University','CSE','60','232-115-001','active'),
+               ('stu-b','Student B','01000000002','b@e2e-test.example','Metropolitan University','CSE','60','232-115-002','suspended'),
+               ('stu-c','Student C','01000000003','c@e2e-test.example','Metropolitan University','CSE','60','232-115-003','pending_review');
+    `);
+  }
+
+  async function notificationRows() {
+    return t.sql.query<{ user_id: string; type: string }>(
+      `select user_id, type from notifications order by created_at`,
+    );
+  }
+
+  async function outboxRows() {
+    return t.sql.query<{ recipient: string; purpose: string }>(
+      `select recipient, purpose from email_outbox order by created_at`,
+    );
+  }
+
+  it("publish notifies exactly the active students, in-app + email", async () => {
+    await seedStudents();
+    const { item } = await createImpl(ADMIN, noticeInput, { db });
+    await setStatusImpl(ADMIN, item.id, "published", { db });
+
+    const notes = await notificationRows();
+    assert.deepEqual(
+      notes.map((r) => [r.user_id, r.type]),
+      [[STUDENT, "events_news_published"]],
+    );
+    const note = await t.sql.query<{ title: string; body: string; entity_type: string }>(
+      `select title, body, entity_type from notifications`,
+    );
+    assert.equal(note[0].title, `New notice: ${noticeInput.title}`);
+    assert.equal(note[0].body, noticeInput.body);
+    assert.equal(note[0].entity_type, "events_news");
+
+    const outbox = await outboxRows();
+    assert.deepEqual(
+      outbox.map((r) => [r.recipient, r.purpose]),
+      [["a@e2e-test.example", "events_news_published"]],
+    );
+  });
+
+  it("no notification on draft-create, update, archive or unpublish", async () => {
+    await seedStudents();
+    const { item } = await createImpl(ADMIN, noticeInput, { db });
+    await updateImpl(ADMIN, item.id, { ...noticeInput, title: "Edited title" }, { db });
+    assert.deepEqual(await notificationRows(), []);
+    assert.deepEqual(await outboxRows(), []);
+
+    await setStatusImpl(ADMIN, item.id, "archived", { db });
+    assert.deepEqual(await notificationRows(), []);
+    assert.deepEqual(await outboxRows(), []);
+
+    await setStatusImpl(ADMIN, item.id, "draft", { db });
+    assert.deepEqual(await notificationRows(), []);
+    assert.deepEqual(await outboxRows(), []);
+  });
+
+  it("re-publish after unpublish notifies again (distinct publication event)", async () => {
+    await seedStudents();
+    const { item } = await createImpl(ADMIN, noticeInput, { db });
+    await setStatusImpl(ADMIN, item.id, "published", { db });
+    await setStatusImpl(ADMIN, item.id, "archived", { db });
+    await setStatusImpl(ADMIN, item.id, "published", { db });
+
+    const notes = await notificationRows();
+    assert.equal(notes.length, 2);
+    assert.ok(notes.every((r) => r.user_id === STUDENT && r.type === "events_news_published"));
+    const entityIds = await t.sql.query<{ entity_id: string }>(
+      `select entity_id from notifications order by created_at`,
+    );
+    assert.notEqual(entityIds[0].entity_id, entityIds[1].entity_id);
+    assert.equal((await outboxRows()).length, 2);
+  });
+
+  it("a throwing notifier never rolls back the publish", async () => {
+    await seedStudents();
+    const { item } = await createImpl(ADMIN, noticeInput, { db });
+    const published = await setStatusImpl(ADMIN, item.id, "published", {
+      db,
+      notifyPublished: async () => {
+        throw new Error("BOOM: notifier down");
+      },
+    });
+    assert.equal(published.item.status, "published");
+    assert.deepEqual(await notificationRows(), []);
+    const audit = await t.sql.query<{ action: string }>(
+      `select action from audit_logs where target_type = 'events_news' and target_id = $1 and action = 'notification.failed'`,
+      [item.id],
+    );
+    assert.equal(audit.length, 1);
+  });
+
+  it("delete notifies nobody (and does not retract the publish notice)", async () => {
+    await seedStudents();
+    const { item } = await createImpl(ADMIN, noticeInput, { db });
+    await setStatusImpl(ADMIN, item.id, "published", { db });
+    await deleteImpl(ADMIN, item.id, { db });
+    assert.equal((await notificationRows()).length, 1);
+  });
+});

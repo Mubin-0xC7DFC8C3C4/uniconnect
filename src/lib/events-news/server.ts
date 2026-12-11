@@ -22,6 +22,13 @@
  */
 import type { DbPort } from "../registration/register.server.ts";
 import { requireAdmin } from "../admin/control-center.server.ts";
+import {
+  notifyEventsNewsPublished,
+  runNotificationBestEffort,
+  type DispatchResult,
+  type EventsNewsPublishedInput,
+  type NotifyDb,
+} from "../notifications.server.ts";
 
 export type { DbPort };
 
@@ -348,12 +355,26 @@ const TRANSITIONS: Record<EventNewsStatus, EventNewsStatus[]> = {
  * `published_at`; unpublishing keeps the stamp (it records when the
  * item was last published). The transition table above is the whole
  * state machine — any other move is refused.
+ *
+ * Publishing notifies every ACTIVE student (in-app + email), via the
+ * same `runNotificationBestEffort` pattern as routine/result publish:
+ * the notification runs AFTER the status update + audit have
+ * committed, and a dispatcher failure is audited as
+ * `notification.failed` and swallowed — it can never roll back or
+ * report this publish as failed. Draft-create, update, archive,
+ * unpublish and delete notify nobody.
  */
 export async function setStatusImpl(
   adminUserId: string,
   id: string,
   status: EventNewsStatus,
-  deps: { db?: DbPort } = {},
+  deps: {
+    db?: DbPort;
+    notifyPublished?: (
+      db: NotifyDb,
+      input: EventsNewsPublishedInput,
+    ) => Promise<DispatchResult>;
+  } = {},
 ): Promise<{ item: AdminEventNewsRow }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
@@ -390,6 +411,32 @@ export async function setStatusImpl(
     from,
     to: next,
   });
+  // Notification AFTER the publish committed (status + audit above).
+  // Best effort only: a dispatcher failure is audited as
+  // `notification.failed` and swallowed — it can never roll back or
+  // report this publish as failed. Only a publish notifies; draft,
+  // archive and unpublish are silent.
+  if (next === "published") {
+    const notify = deps.notifyPublished ?? notifyEventsNewsPublished;
+    await runNotificationBestEffort(
+      db,
+      () =>
+        notify(db, {
+          itemId: item.id,
+          kind: item.kind,
+          title: item.title,
+          body: item.body,
+          category: item.category,
+          publishedAt: item.publishedAt,
+        }),
+      {
+        actorUserId: adminUserId,
+        targetType: "events_news",
+        targetId: item.id,
+        detail: `events_news_published ${item.kind}`,
+      },
+    );
+  }
   return { item };
 }
 

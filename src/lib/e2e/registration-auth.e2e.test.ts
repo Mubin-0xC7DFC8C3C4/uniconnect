@@ -1024,6 +1024,36 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
       create index if not exists re_registration_attempts_user_idx
         on re_registration_attempts (user_id, applicant_kind, created_at desc);
     `);
+    // Part 2 / 0047: the fresh-registration path consults the
+    // self-deletion ledger (`student_self_deletion_cycles`) before the
+    // insert. Migration 0047 itself cannot be applied here — its
+    // `student_profiles.status` CHECK widening needs the 0002 table
+    // shape this harness already has, but the phone DROP NOT NULL and
+    // the ledger table are the only parts the registration flow reads,
+    // so the ledger table is created inline, copied verbatim from 0047
+    // (table + both indexes). The 'deleted' status value is never
+    // written by these scenarios.
+    await pg.exec(`
+      create table if not exists student_self_deletion_cycles (
+        id text primary key default gen_random_uuid()::text,
+        email_normalized text not null,
+        student_id_normalized text not null,
+        previous_user_id text references "user" (id) on delete set null,
+        cycle_no integer check (cycle_no is null or cycle_no > 0),
+        granted_by text references "user" (id) on delete set null,
+        granted_reason text,
+        created_at timestamptz not null default now(),
+        check (
+          (cycle_no is not null and granted_by is null)
+          or (cycle_no is null and granted_by is not null)
+        )
+      );
+      create unique index if not exists uq_student_self_deletion_cycles_no
+        on student_self_deletion_cycles (email_normalized, student_id_normalized, cycle_no)
+        where cycle_no is not null;
+      create index if not exists student_self_deletion_cycles_lookup_idx
+        on student_self_deletion_cycles (email_normalized, student_id_normalized, created_at desc);
+    `);
     resetPasswordResetLimits();
     resetActivationOtpLimits();
     resetReregistrationOtpLimits();

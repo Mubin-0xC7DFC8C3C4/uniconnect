@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Field, TextArea } from "@/components/ui/field";
 import { Modal } from "@/components/ui/modal";
 import { formatDateLabel } from "@/lib/format";
+import { auditActionLabel } from "@/lib/admin/audit-labels";
 import {
   decideApplication,
   fetchAuditLog,
@@ -55,7 +56,9 @@ function AuditTrail({ applicationId }: { applicationId: string }) {
   }, [applicationId]);
 
   // Only these metadata fields are ever rendered — the rest of the
-  // metadata blob (if any) stays server-side.
+  // metadata blob (if any) stays server-side. Part 4: the storage
+  // file id is an internal identifier and is never shown; the side
+  // renders as a plain word ("Front"/"Back").
   function auditDetail(entry: AuditLogEntry): string | null {
     const metadata = entry.metadata;
     if (metadata == null || typeof metadata !== "object" || Array.isArray(metadata)) {
@@ -65,9 +68,9 @@ function AuditTrail({ applicationId }: { applicationId: string }) {
     const reason = (metadata as Record<string, unknown>).reason;
     if (typeof reason === "string" && reason) parts.push(reason);
     const side = (metadata as Record<string, unknown>).side;
-    if (typeof side === "string" && side) parts.push(`side: ${side}`);
-    const fileId = (metadata as Record<string, unknown>).file_id;
-    if (typeof fileId === "string" && fileId) parts.push(`file: ${fileId}`);
+    if (typeof side === "string" && side) {
+      parts.push(side === "front" ? "Front" : side === "back" ? "Back" : side);
+    }
     return parts.length > 0 ? parts.join(" · ") : null;
   }
 
@@ -91,10 +94,10 @@ function AuditTrail({ applicationId }: { applicationId: string }) {
                 key={entry.id}
                 className="rounded-lg border border-line bg-sunken/40 px-3 py-2 type-sm"
               >
-                <span className="font-medium">{entry.action}</span>
+                <span className="font-medium">{auditActionLabel(entry.action)}</span>
                 {detail ? <span className="text-muted"> · {detail}</span> : null}
                 <span className="block type-xs text-muted">
-                  {entry.actorId ?? "Unknown actor"}
+                  {entry.actorName ?? "Unknown actor"}
                   {entry.createdAt ? ` · ${formatDateLabel(entry.createdAt)}` : ""}
                 </span>
               </li>
@@ -456,7 +459,7 @@ export function AdminReviewDetail({
             </span>
             {application.decidedBy ? (
               <span className="type-xs text-muted">
-                Decided by {application.decidedBy}
+                Decided by {application.decidedByName ?? "an admin"}
                 {application.decidedAt ? ` · ${formatDateLabel(application.decidedAt)}` : ""}
               </span>
             ) : null}
@@ -566,11 +569,6 @@ export function AdminReviewDetail({
                   <p className="type-sm text-danger font-medium">
                     The activation email could not be sent.
                   </p>
-                  {application.activationEmailError ? (
-                    <p className="type-sm text-fg break-words">
-                      {application.activationEmailError}
-                    </p>
-                  ) : null}
                   {application.activationEmailSentAt ? (
                     <p className="type-xs text-muted">
                       Last attempt {formatDateLabel(application.activationEmailSentAt)}
@@ -644,7 +642,7 @@ export function AdminReviewDetail({
                     <span className="font-medium capitalize">{review.decision ?? "—"}</span>
                     {review.reason ? <span className="text-muted"> · {review.reason}</span> : null}
                     <span className="block type-xs text-muted">
-                      {review.reviewerId ?? "Unknown reviewer"}
+                      {review.reviewerName ?? "Unknown reviewer"}
                       {review.createdAt ? ` · ${formatDateLabel(review.createdAt)}` : ""}
                     </span>
                   </li>

@@ -161,14 +161,15 @@ export function AdminReview({ onPendingCountChange }: { onPendingCountChange?: (
     setDraining(true);
     try {
       const result = await drainEmailOutbox();
+      // Part 4: plain language — no "outbox" plumbing jargon, and the
+      // log-only dev adapter is never mentioned to the admin.
       toast.success(
-        `Outbox drained: ${result.sent} sent, ${result.failed} failed out of ${result.claimed} claimed.` +
-          (result.logOnlyNotDelivered > 0
-            ? ` ${result.logOnlyNotDelivered} reached only the log-only dev adapter and were not delivered.`
-            : ""),
+        result.failed > 0
+          ? `${result.sent} email(s) sent, ${result.failed} could not be sent.`
+          : `${result.sent} email(s) sent.`,
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to drain the email outbox.");
+      toast.error(err instanceof Error ? err.message : "Failed to send the queued emails.");
     } finally {
       setDraining(false);
     }

@@ -5,7 +5,9 @@ import { authClient } from "@/lib/auth/client";
 import { resolvePostLoginDecision } from "@/lib/auth/login-destination";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import {
+  ACCOUNT_DELETED_MESSAGE,
   SESSION_EXPIRED_MESSAGE,
+  hasAccountDeletedNotice,
   hasSessionExpiredNotice,
 } from "@/lib/auth/session-expired";
 import { getFacultyGate } from "@/lib/faculty/route-gate.functions";
@@ -153,16 +155,26 @@ export function LoginPage() {
   // `signOut()` helper in `@/lib/auth/client`: that helper redirects
   // away, which would lose the denial message; here the session is
   // revoked server-side and the page stays put to show it.
-  // Session-expired notice (BUG 2, 2026-12-07): after a logout, or when
-  // a route guard redirects an unauthenticated visitor here, the URL
-  // carries `?session=expired` — show the message. A plain visit to
-  // /login shows nothing. Runs as an effect (not a state initializer)
-  // so the server render stays identical and hydration never mismatches.
+  // Session-expired notice (BUG 2, 2026-12-07; scope narrowed
+  // 2026-12-12): ONLY when the visitor's session genuinely expired
+  // does the URL carry `?session=expired` — show the message. A
+  // deliberate logout goes to the plain login page (no flag, no
+  // notice), and a plain visit to /login shows nothing. Runs as an
+  // effect (not a state initializer) so the server render stays
+  // identical and hydration never mismatches.
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (hasSessionExpiredNotice(window.location.search)) {
       setErrors((prev) =>
         prev.form ? prev : { ...prev, form: SESSION_EXPIRED_MESSAGE },
+      );
+    } else if (hasAccountDeletedNotice(window.location.search)) {
+      // Self-deletion (Part 2, 2026-12-12): after deleting their own
+      // account the student lands here with `?deleted=1` — show the
+      // deletion notice (and the re-registration path) instead of
+      // the expired-session text.
+      setErrors((prev) =>
+        prev.form ? prev : { ...prev, form: ACCOUNT_DELETED_MESSAGE },
       );
     }
   }, []);

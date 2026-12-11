@@ -76,6 +76,9 @@ describe("control center overview", () => {
     assert.equal(o.failedNotifications[0].recipient, "x@e2e-test.example");
     assert.equal(o.recentActivity.length, 1);
     assert.equal(o.recentActivity[0].action, "APPLICATION_APPROVED");
+    // Part 4: the overview shows the actor/target names, never raw UUIDs.
+    assert.equal(o.recentActivity[0].actorName, "Admin One");
+    assert.equal(o.recentActivity[0].targetName, "Test Two");
     assert.equal(o.policiesMissing.length, 3);
     assert.ok(o.warnings.some((w) => w.includes("CGPA finalisation is blocked")));
     assert.ok(o.warnings.some((w) => w.includes("No routine is currently published")));
@@ -205,6 +208,9 @@ describe("academic management + policies", () => {
     const log = await listActivityImpl(ADMIN, {}, { db });
     assert.equal(log.total, 1);
     assert.equal(log.items[0].action, "APPLICATION_APPROVED");
+    // Part 4: the panel shows the actor/target names, never raw UUIDs.
+    assert.equal(log.items[0].actorName, "Admin One");
+    assert.equal(log.items[0].targetName, "Test Two");
     const filtered = await listActivityImpl(ADMIN, { action: "NOPE" }, { db });
     assert.equal(filtered.total, 0);
     await t.pg.close();

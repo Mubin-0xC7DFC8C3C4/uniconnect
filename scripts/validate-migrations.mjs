@@ -185,6 +185,23 @@
  *     nothing is silently lost. Strict superset — no existing row
  *     is re-validated into failure. The next free number after
  *     0045 is 0046; assign before implementation, not during.
+ *   0046 — admit the `events_news_published` notification type
+ *     (Part 3, owner directive 2026-12-12 ~01:11 +06): widen the
+ *     `notifications.type` CHECK and the `email_outbox`
+ *     purpose/template CHECKs to admit one new value, so publishing
+ *     an event/news can notify active students (in-app + email),
+ *     like routine/result publish. Strict superset — no existing
+ *     row is re-validated into failure. The next free number after
+ *     0046 is 0047; assign before implementation, not during.
+ *   0047 — student self-deletion cycles ledger (Part 2, owner
+ *     directive 2026-12-12 ~01:11 +06): new
+ *     `student_self_deletion_cycles` table keyed by normalized
+ *     email + normalized student ID (the counter must survive the
+ *     deletion itself), plus the `student_profiles.status` CHECK
+ *     widened to admit 'deleted' and `phone` made nullable so
+ *     anonymization can clear it. Strict superset for the CHECK;
+ *     the ledger is append-only. The next free number after 0047
+ *     is 0048; assign before implementation, not during.
  *   RESERVED ORDER (Q-014): 0029 -> 0031 -> 0032 landed first, in
  *     that order, and only then 0035+. The Q-014 narrow exception for
  *     0033/0034 self-expired the moment 0029 landed; it does NOT

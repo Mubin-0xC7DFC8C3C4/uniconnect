@@ -38,8 +38,10 @@ import {
   listNotifications,
   markAllNotificationsRead,
   markNotificationRead,
+  notifyEventsNewsPublished,
   notifyResultsPublished,
   notifyRoutinePublished,
+  resolveEventsNewsRecipients,
   resolveResultRecipients,
   resolveRoutineRecipients,
   type DispatchResult,
@@ -345,6 +347,70 @@ describe("notifications: result publish", () => {
   });
 });
 
+describe("notifications: events/news publish (0046)", () => {
+  beforeEach(seed);
+
+  const INPUT = {
+    itemId: "ev-1",
+    kind: "notice" as const,
+    title: "Midterm routine published",
+    body: "The midterm routine is now available on the Routine page.",
+    category: "Academic",
+    publishedAt: "2026-12-12T01:00:00.000Z",
+  };
+
+  it("notifies every active student in-app and by email; suspended students get nothing", async () => {
+    await t.pg.exec(`
+      insert into "user"(id, name, email, "emailVerified") values
+        ('stu-sus','Student Suspended','sus@e2e-test.example', true);
+      insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
+        values ('stu-sus','Student Suspended','01000000003','sus@e2e-test.example','Metropolitan University','CSE','60','232-115-003','suspended');
+    `);
+    const recipients = await resolveEventsNewsRecipients(db);
+    assert.deepEqual(
+      recipients.map((r) => r.userId).sort(),
+      ["stu-a", "stu-b"],
+    );
+
+    const result = await notifyEventsNewsPublished(db, INPUT);
+    assert.equal(result.notified, 2);
+    assert.equal(result.emailed, 2);
+    assert.deepEqual(result.failures, []);
+    assert.equal(await countNotifications("stu-a", "events_news_published"), 1);
+    assert.equal(await countNotifications("stu-b", "events_news_published"), 1);
+    assert.equal(await countNotifications("stu-sus", "events_news_published"), 0);
+    const inbox = await listNotifications(db, "stu-a");
+    assert.equal(inbox.unreadCount, 1);
+    assert.equal(inbox.notifications[0].entityType, "events_news");
+    assert.equal(inbox.notifications[0].entityId, `${INPUT.itemId}#${INPUT.publishedAt}`);
+    assert.match(inbox.notifications[0].title, /Midterm routine published/);
+    assert.equal(await countOutbox("events_news_published", "a@e2e-test.example"), 1);
+    assert.equal(await countOutbox("events_news_published", "b@e2e-test.example"), 1);
+    assert.equal(await countOutbox("events_news_published", "sus@e2e-test.example"), 0);
+    const rows = await t.sql.query<Record<string, unknown>>(
+      `select * from email_outbox where purpose = 'events_news_published' and recipient = 'a@e2e-test.example'`,
+    );
+    const rendered = renderOutboxEmail(parseOutboxRow(rows[0]), { baseUrl: "https://example.invalid" });
+    assert.match(rendered.text, /Midterm routine published/);
+    await t.pg.close();
+  });
+
+  it("replaying the same publication creates no duplicate; a re-publish notifies again", async () => {
+    await notifyEventsNewsPublished(db, INPUT);
+    assert.equal(await countNotifications("stu-a", "events_news_published"), 1);
+    assert.equal(await countOutbox("events_news_published", "a@e2e-test.example"), 1);
+    // Same publication event replayed (same published_at): dedup.
+    await notifyEventsNewsPublished(db, INPUT);
+    assert.equal(await countNotifications("stu-a", "events_news_published"), 1);
+    assert.equal(await countOutbox("events_news_published", "a@e2e-test.example"), 1);
+    // A new publication of the same item (new published_at): a new notice.
+    await notifyEventsNewsPublished(db, { ...INPUT, publishedAt: "2026-12-12T02:00:00.000Z" });
+    assert.equal(await countNotifications("stu-a", "events_news_published"), 2);
+    assert.equal(await countOutbox("events_news_published", "a@e2e-test.example"), 2);
+    await t.pg.close();
+  });
+});
+
 describe("notifications: suspended faculty are never notified (H-10)", () => {
   beforeEach(seed);
 
@@ -514,7 +580,7 @@ describe("notifications: inbox, rendering, failure visibility + retry", () => {
     await t.pg.close();
   });
 
-  it("all six notification email templates render without secrets", async () => {
+  it("all seven notification email templates render without secrets", async () => {
     const purposes = [
       "routine_published",
       "result_published",
@@ -522,6 +588,7 @@ describe("notifications: inbox, rendering, failure visibility + retry", () => {
       "marks_approved",
       "marks_returned",
       "marks_reopened",
+      "events_news_published",
     ] as const;
     for (const purpose of purposes) {
       const { id } = await enqueueOutboxEmail(db, {

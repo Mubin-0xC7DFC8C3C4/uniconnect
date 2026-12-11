@@ -201,7 +201,7 @@ export function AdminRoutinePage() {
       toast.success("Reading resumed — starting from the beginning.");
       void loadPreview(id);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not resume extraction.");
+      toast.error(err instanceof Error ? err.message : "Could not read the file again.");
     } finally {
       setResuming(false);
     }
@@ -342,7 +342,7 @@ export function AdminRoutinePage() {
             />
           </label>
           <Button className="h-10 px-4 text-sm" disabled={!file || uploading} onClick={() => void handleUpload()}>
-            {uploading ? "Uploading…" : "Upload & extract"}
+            {uploading ? "Uploading…" : "Upload & read"}
           </Button>
         </div>
       </section>
@@ -420,17 +420,17 @@ export function AdminRoutinePage() {
                       <div className="h-full bg-accent transition-all" style={{ width: `${progress ?? 10}%` }} />
                     </div>
                     <p className="mt-1 type-xs text-muted">
-                      Extracting… this page updates automatically.
+                      Reading… this page updates automatically.
                     </p>
                   </div>
                 ) : null}
                 {isStalled ? (
                   <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
-                    Reading stalled — it stopped part-way through. No records were published. Resume to start again.
+                    Reading stopped part-way — try again. No records were published.
                   </p>
                 ) : null}
                 {extractError ? (
-                  <p className="mt-3 type-sm text-danger">{extractError}</p>
+                  <p className="mt-3 type-sm text-danger">The file could not be read. Please try again, or check the file and upload it again.</p>
                 ) : null}
                 {preview.validation.warnings > 0 ? (
                   <p className="mt-2 type-sm text-muted">{preview.validation.warnings} warning(s) — ambiguous entries need review but do not block publishing on their own.</p>
@@ -444,7 +444,7 @@ export function AdminRoutinePage() {
               </div>
               <div className="flex flex-wrap gap-2">
                 {isStalled || isFailed ? (
-                  <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Resuming…" : "Resume extraction"}</Button>
+                  <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Reading again…" : "Try reading again"}</Button>
                 ) : null}
                 <Button
                   className="h-9 px-3.5 text-xs"

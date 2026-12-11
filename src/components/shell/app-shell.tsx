@@ -10,7 +10,6 @@ import {
   markMyNotificationRead,
   type NotificationRow,
 } from "@/lib/notifications-client";
-import { SESSION_EXPIRED_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { fetchMyProfile } from "@/lib/student/client";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
@@ -346,7 +345,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                       <DropdownMenu.Item
                         className="block w-full cursor-pointer px-2 py-2 text-left type-sm text-danger r-sm outline-none data-[highlighted]:bg-sunken"
                         onSelect={() => {
-                          void serverSignOut(SESSION_EXPIRED_LOGIN_HREF)
+                          void serverSignOut("/login")
                             .then(() => clearLocalSession())
                             .catch(() => undefined);
                         }}

@@ -97,7 +97,7 @@ export function AdminFacultyPage() {
         action === "approve"
           ? res.emailSent
             ? res.departmentUnmapped
-              ? "Approved — email sent. The department could not be matched, so the host profile needs admin review."
+              ? "Approved — email sent. The department could not be matched, so the faculty record needs admin review."
               : "Approved — email sent"
             : "Approved — email could not be sent"
           : `Faculty ${action}ed`,

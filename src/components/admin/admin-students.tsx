@@ -13,6 +13,7 @@ import {
   type StudentListResult,
 } from "@/lib/admin/control-center";
 import { fetchIdImage, fetchIdImageBytes, resolvePendingEnrollment } from "@/lib/admin-review";
+import { auditActionLabel } from "@/lib/admin/audit-labels";
 
 const STATUS_OPTIONS = [
   { value: "all", label: "All statuses" },
@@ -344,7 +345,7 @@ export function AdminStudents() {
                 <ul className="mt-2 space-y-2">
                   {selected.activity.slice(0, 10).map((a) => (
                     <li key={a.id} className="type-sm text-muted">
-                      <span className="font-medium text-fg">{a.action}</span>
+                      <span className="font-medium text-fg">{auditActionLabel(a.action)}</span>
                       {" · "}{a.createdAt ? formatDateLabel(a.createdAt) : "—"}
                     </li>
                   ))}

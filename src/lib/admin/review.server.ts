@@ -231,6 +231,8 @@ export interface IdDocumentRef {
 export interface AdminReviewEntry {
   id: string;
   reviewerId: string | null;
+  /** Resolved display name of the reviewer (Part 4: never show a raw UUID). */
+  reviewerName: string | null;
   decision: string | null;
   reason: string | null;
   createdAt: string | null;
@@ -244,6 +246,8 @@ export interface ApplicationDetail {
   submittedAt: string;
   decidedAt: string | null;
   decidedBy: string | null;
+  /** Resolved display name of the deciding admin (Part 4). */
+  decidedByName: string | null;
   name: string | null;
   email: string | null;
   phone: string | null;
@@ -406,6 +410,8 @@ export interface DrainOutboxResult {
 export interface AuditLogEntry {
   id: string;
   actorId: string | null;
+  /** Resolved display name of the actor (Part 4: never show a raw UUID). */
+  actorName: string | null;
   action: string;
   targetUserId: string | null;
   targetType: string | null;
@@ -573,7 +579,7 @@ export async function getApplicationImpl(
   const params: unknown[] = [id];
   const rows = await sql.query<Record<string, unknown>>(
     `select vr.id, vr.user_id, vr.status, vr.decision_reason,
-            vr.submitted_at, vr.decided_at, vr.decided_by,
+            vr.submitted_at, vr.decided_at, vr.decided_by, du."name" as decided_by_name,
             vr.activation_email_status, vr.activation_email_error,
             vr.activation_email_sent_at, vr.academic_selection,
             sp.full_name as name, sp.personal_email as email, sp.phone, sp.university,
@@ -582,6 +588,7 @@ export async function getApplicationImpl(
      from verification_requests vr
      left join student_profiles sp on sp.user_id = vr.user_id
      left join "user" u on u.id = vr.user_id
+     left join "user" du on du.id = vr.decided_by
      where vr.id = $1`,
     params,
   );
@@ -604,8 +611,10 @@ export async function getApplicationImpl(
     ]),
   );
   const reviews = await sql.query<Record<string, unknown>>(
-    `select id, reviewer_id, decision, note as reason, created_at from admin_reviews
-     where verification_request_id = $1 order by created_at desc`,
+    `select ar.id, ar.reviewer_id, ru."name" as reviewer_name, ar.decision, ar.note as reason, ar.created_at
+     from admin_reviews ar
+     left join "user" ru on ru.id = ar.reviewer_id
+     where ar.verification_request_id = $1 order by ar.created_at desc`,
     [id],
   );
   const activationEmailStatusRaw = (row.activation_email_status as string | null) ?? null;
@@ -638,6 +647,7 @@ export async function getApplicationImpl(
     submittedAt: toIso(row.submitted_at) ?? "",
     decidedAt: toIso(row.decided_at),
     decidedBy: (row.decided_by as string | null) ?? null,
+    decidedByName: (row.decided_by_name as string | null) ?? null,
     name: (row.name as string | null) ?? null,
     email: (row.email as string | null) ?? null,
     phone: (row.phone as string | null) ?? null,
@@ -668,6 +678,7 @@ export async function getApplicationImpl(
     reviews: reviews.map((r) => ({
       id: String(r.id),
       reviewerId: (r.reviewer_id as string | null) ?? null,
+      reviewerName: (r.reviewer_name as string | null) ?? null,
       decision: (r.decision as string | null) ?? null,
       reason: (r.reason as string | null) ?? null,
       createdAt: toIso(r.created_at),
@@ -1515,23 +1526,26 @@ export async function getAuditLogImpl(
   // scoping — the `university_moderator` role was removed).
   const rows = applicationId
     ? await sql.query<Record<string, unknown>>(
-        `select id, actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at
-         from audit_logs
-         where target_type = 'verification_request' and target_id = $1
-         order by created_at desc limit 50`,
+        `select a.id, a.actor_user_id, au."name" as actor_name, a.action, a.target_user_id, a.target_type, a.target_id, a.metadata, a.created_at
+         from audit_logs a
+         left join "user" au on au.id = a.actor_user_id
+         where a.target_type = 'verification_request' and a.target_id = $1
+         order by a.created_at desc limit 50`,
         [applicationId],
       )
     : await sql.query<Record<string, unknown>>(
-        `select id, actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at
-         from audit_logs
-         where target_type = 'verification_request'
-         order by created_at desc limit 50`,
+        `select a.id, a.actor_user_id, au."name" as actor_name, a.action, a.target_user_id, a.target_type, a.target_id, a.metadata, a.created_at
+         from audit_logs a
+         left join "user" au on au.id = a.actor_user_id
+         where a.target_type = 'verification_request'
+         order by a.created_at desc limit 50`,
         [],
       );
   return {
     entries: rows.map((r) => ({
       id: String(r.id),
       actorId: (r.actor_user_id as string | null) ?? null,
+      actorName: (r.actor_name as string | null) ?? null,
       action: String(r.action),
       targetUserId: (r.target_user_id as string | null) ?? null,
       targetType: (r.target_type as string | null) ?? null,

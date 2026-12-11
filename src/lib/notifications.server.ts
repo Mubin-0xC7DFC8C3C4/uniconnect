@@ -57,7 +57,8 @@ export type NotificationType =
   | "marks_submitted"
   | "marks_approved"
   | "marks_returned"
-  | "marks_reopened";
+  | "marks_reopened"
+  | "events_news_published";
 
 export type MarksDecision = "approved" | "returned" | "reopened";
 
@@ -703,6 +704,69 @@ export async function notifyResultsPublished(
       detail: `Term: ${label} · ${input.published} record${input.published === 1 ? "" : "s"}`,
       entityType: "result_upload",
       entityId: input.uploadId,
+    },
+  });
+}
+
+/**
+ * Events/news publish recipients (Part 3, owner directive
+ * 2026-12-12 ~01:11 +06): every student with an ACTIVE profile.
+ * Unlike routine/result publish, an event/notice is not tied to a
+ * batch, section or course offering, so there is no enrollment to
+ * gate on — the whole active student body is the audience. X-11
+ * (owner decision 2026-12-10): suspended students receive NO
+ * publication notifications. Pending students cannot read the inbox
+ * anyway (`listNotifications` requires an active student), so they
+ * are excluded here as well. Faculty and admin are NOT notified:
+ * the owner's direction is students.
+ */
+export async function resolveEventsNewsRecipients(
+  db: NotifyDb,
+): Promise<NotificationRecipient[]> {
+  return loadRecipients(
+    db,
+    `select distinct sp.user_id as user_id, u.email, u."name" as name
+     from student_profiles sp
+     join "user" u on u.id = sp.user_id
+     where sp.status = 'active'`,
+    [],
+  );
+}
+
+export interface EventsNewsPublishedInput {
+  itemId: string;
+  kind: "event" | "notice";
+  title: string;
+  body: string;
+  category: string | null;
+  /**
+   * The `published_at` timestamp of THIS publication (set by the
+   * publish UPDATE). The notification dedup key is
+   * (type, entity_type, entity_id, user_id), so the entity id must
+   * be distinct per publication event: publish → unpublish →
+   * publish again is a new publication and notifies again. Without
+   * the suffix the second publish would be silently swallowed
+   * behind the first notice (and the same for the email
+   * check-before-enqueue on (purpose, entityId, recipient)).
+   */
+  publishedAt: string | null;
+}
+
+export async function notifyEventsNewsPublished(
+  db: NotifyDb,
+  input: EventsNewsPublishedInput,
+): Promise<DispatchResult> {
+  const recipients = await resolveEventsNewsRecipients(db);
+  const kindLabel = input.kind === "event" ? "event" : "notice";
+  return notifyRecipients(db, {
+    recipients,
+    content: {
+      type: "events_news_published",
+      title: `New ${kindLabel}: ${input.title}`,
+      body: input.body,
+      detail: `${kindLabel === "event" ? "Event" : "Notice"} · ${input.category ?? "General"}`,
+      entityType: "events_news",
+      entityId: input.publishedAt ? `${input.itemId}#${input.publishedAt}` : input.itemId,
     },
   });
 }

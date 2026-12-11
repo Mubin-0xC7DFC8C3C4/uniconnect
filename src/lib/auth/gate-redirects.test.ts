@@ -29,8 +29,13 @@ import {
  * decision to the wrong page fails here before it ships.
  *
  * Destination legend (null = the route renders):
- * - `/login?session=expired` — student login + "session expired" notice
- * - `/admin/login?session=expired` — admin login + notice
+ * - `/login?session=expired` — student login + "session expired" notice,
+ *   ONLY when the visitor's session genuinely expired (a session
+ *   credential was presented but no longer resolves)
+ * - `/admin/login?session=expired` — admin login + notice (same rule)
+ * - `/login`, `/admin/login` — plain login pages, no notice: a signed-out
+ *   visitor, or one who deliberately signed out (owner directive
+ *   2026-12-12 — after a logout nothing about expiry is shown)
  * - `/admin/login` — admin login, plain: the page detects the live
  *   student session and explains the account has no admin access
  * - `/register`, `/faculty/register`, `/admin` — as named
@@ -74,29 +79,47 @@ function decidePostLogin(input: {
 }
 
 describe("gate redirect mapping (each route guard's destination)", () => {
-  it("admin area: allow renders; admin-login -> /admin/login; everything else fails closed to /admin/login?session=expired", () => {
+  it("admin area: allow renders; admin-login -> /admin/login; a signed-out visitor goes to the plain /admin/login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(adminAreaRedirect("allow"), null);
     assert.equal(adminAreaRedirect("admin-login"), "/admin/login");
-    assert.equal(adminAreaRedirect("login"), SESSION_EXPIRED_ADMIN_LOGIN_HREF);
+    assert.equal(adminAreaRedirect("login"), "/admin/login");
+    assert.equal(
+      adminAreaRedirect("login", true),
+      SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+    );
     // Decisions the admin area never produces still fail closed
     // instead of admitting the visitor.
-    assert.equal(adminAreaRedirect("register"), SESSION_EXPIRED_ADMIN_LOGIN_HREF);
-    assert.equal(adminAreaRedirect("admin"), SESSION_EXPIRED_ADMIN_LOGIN_HREF);
+    assert.equal(adminAreaRedirect("register"), "/admin/login");
+    assert.equal(
+      adminAreaRedirect("register", true),
+      SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+    );
+    assert.equal(adminAreaRedirect("admin"), "/admin/login");
+    assert.equal(
+      adminAreaRedirect("admin", true),
+      SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+    );
   });
 
-  it("student area: allow renders; register -> /register; admin -> /admin; login fails closed to /login?session=expired", () => {
+  it("student area: allow renders; register -> /register; admin -> /admin; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(studentAreaRedirect("allow"), null);
     assert.equal(studentAreaRedirect("register"), "/register");
     assert.equal(studentAreaRedirect("admin"), "/admin");
-    assert.equal(studentAreaRedirect("login"), SESSION_EXPIRED_LOGIN_HREF);
-    assert.equal(studentAreaRedirect("admin-login"), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(studentAreaRedirect("login"), "/login");
+    assert.equal(studentAreaRedirect("login", true), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(studentAreaRedirect("admin-login"), "/login");
+    assert.equal(
+      studentAreaRedirect("admin-login", true),
+      SESSION_EXPIRED_LOGIN_HREF,
+    );
   });
 
-  it("faculty area: allow renders; admin -> /admin; register -> /faculty/register; login fails closed to /login?session=expired", () => {
+  it("faculty area: allow renders; admin -> /admin; register -> /faculty/register; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(facultyAreaRedirect("allow"), null);
     assert.equal(facultyAreaRedirect("admin"), "/admin");
     assert.equal(facultyAreaRedirect("register"), "/faculty/register");
-    assert.equal(facultyAreaRedirect("login"), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(facultyAreaRedirect("login"), "/login");
+    assert.equal(facultyAreaRedirect("login", true), SESSION_EXPIRED_LOGIN_HREF);
   });
 });
 
@@ -112,10 +135,17 @@ describe("authorization matrix: session type x student/admin area", () => {
     {
       label: "signed out",
       gate: {},
-      studentArea: SESSION_EXPIRED_LOGIN_HREF,
-      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      studentArea: "/login",
+      adminArea: "/admin/login",
       // The /login mount effect never calls the decision unsigned-in;
       // onSubmit keeps this historical default.
+      postLogin: "dashboard",
+    },
+    {
+      label: "signed out, session genuinely expired (stale credential presented)",
+      gate: { sessionExpired: true },
+      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
       postLogin: "dashboard",
     },
     {
@@ -128,21 +158,21 @@ describe("authorization matrix: session type x student/admin area", () => {
     {
       label: "pending_review student",
       gate: { signedIn: true, userId: "u1", studentStatus: "pending_review" },
-      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      studentArea: "/login",
       adminArea: "/admin/login",
       postLogin: "sign-out-denial",
     },
     {
       label: "rejected student",
       gate: { signedIn: true, userId: "u1", studentStatus: "rejected" },
-      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      studentArea: "/login",
       adminArea: "/admin/login",
       postLogin: "sign-out-denial",
     },
     {
       label: "suspended student",
       gate: { signedIn: true, userId: "u1", studentStatus: "suspended" },
-      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      studentArea: "/login",
       adminArea: "/admin/login",
       postLogin: "sign-out-denial",
     },
@@ -154,7 +184,7 @@ describe("authorization matrix: session type x student/admin area", () => {
         studentStatus: "pending_review",
         requestStatus: "approved",
       },
-      studentArea: SESSION_EXPIRED_LOGIN_HREF,
+      studentArea: "/login",
       adminArea: "/admin/login",
       postLogin: "sign-out-denial",
     },
@@ -200,7 +230,7 @@ describe("authorization matrix: session type x student/admin area", () => {
       label: "dev mode (no VITE_DEV_ADMIN opt-in)",
       gate: { mode: "dev", devMode: true, signedIn: true, userId: "dev-user", studentStatus: "active" },
       studentArea: null,
-      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      adminArea: "/admin/login",
       postLogin: "dashboard",
     },
     {
@@ -220,8 +250,8 @@ describe("authorization matrix: session type x student/admin area", () => {
     {
       label: "auth misconfigured (DB set, auth off) — fail closed",
       gate: { authMisconfigured: true, signedIn: true, userId: "dev-user" },
-      studentArea: SESSION_EXPIRED_LOGIN_HREF,
-      adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      studentArea: "/login",
+      adminArea: "/admin/login",
       // The live gate resolves a misconfigured visitor as signed out,
       // so the decision is never reached signed-in; the default holds.
       postLogin: "dashboard",
@@ -232,12 +262,12 @@ describe("authorization matrix: session type x student/admin area", () => {
     it(row.label, () => {
       const g = gate(row.gate);
       assert.equal(
-        studentAreaRedirect(classifyGate(g, "student")),
+        studentAreaRedirect(classifyGate(g, "student"), g.sessionExpired ?? false),
         row.studentArea,
         `${row.label}: student area`,
       );
       assert.equal(
-        adminAreaRedirect(classifyGate(g, "admin")),
+        adminAreaRedirect(classifyGate(g, "admin"), g.sessionExpired ?? false),
         row.adminArea,
         `${row.label}: admin area`,
       );
@@ -286,6 +316,7 @@ describe("authorization matrix: session type x faculty area", () => {
   type Row = {
     label: string;
     input: Partial<FacultyGateInput>;
+    sessionExpired?: boolean;
     facultyArea: string | null;
     postLogin: PostLoginDecision;
   };
@@ -293,6 +324,13 @@ describe("authorization matrix: session type x faculty area", () => {
     {
       label: "signed out",
       input: {},
+      facultyArea: "/login",
+      postLogin: "dashboard",
+    },
+    {
+      label: "signed out, session genuinely expired (stale credential presented)",
+      input: {},
+      sessionExpired: true,
       facultyArea: SESSION_EXPIRED_LOGIN_HREF,
       postLogin: "dashboard",
     },
@@ -331,7 +369,7 @@ describe("authorization matrix: session type x faculty area", () => {
     {
       label: "auth misconfigured — fail closed",
       input: { authMisconfigured: true, signedIn: true },
-      facultyArea: SESSION_EXPIRED_LOGIN_HREF,
+      facultyArea: "/login",
       // The live gate resolves a misconfigured visitor as signed out,
       // so the post-login decision is never reached signed-in.
       postLogin: "dashboard",
@@ -342,7 +380,7 @@ describe("authorization matrix: session type x faculty area", () => {
     it(row.label, () => {
       const input = facultyInput(row.input);
       assert.equal(
-        facultyAreaRedirect(classifyFacultyGate(input)),
+        facultyAreaRedirect(classifyFacultyGate(input), row.sessionExpired ?? false),
         row.facultyArea,
         `${row.label}: faculty area`,
       );

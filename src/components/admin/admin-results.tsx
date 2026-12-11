@@ -35,6 +35,7 @@ import {
   type ExtractionJobStatus,
 } from "@/lib/jobs/extraction-jobs-client";
 import { pairingNoteVisible } from "@/lib/results/pairing-display";
+import { policyLabel } from "@/lib/admin/audit-labels";
 import {
   resultAccountingLine,
   resultsPublishedSummary,
@@ -254,7 +255,7 @@ export function AdminResultsPage() {
       toast.success("Extraction resumed — running from page 1.");
       void loadPreview(id);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not resume extraction.");
+      toast.error(err instanceof Error ? err.message : "Could not read the file again.");
     } finally {
       setResuming(false);
     }
@@ -364,17 +365,17 @@ export function AdminResultsPage() {
 
   async function handleVoid(recordId: string) {
     if (!voidReason.trim()) {
-      toast.error("A reason is required to void a record.");
+      toast.error("A reason is required to set a record aside.");
       return;
     }
     try {
       await voidResultRecord(recordId, voidReason.trim());
-      toast.success("Record voided — it stays in the audit trail but will never publish.");
+      toast.success("Record set aside — it stays on record but will never publish.");
       setVoiding(null);
       setVoidReason("");
       if (selectedId) void loadPreview(selectedId);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Voiding failed.");
+      toast.error(err instanceof Error ? err.message : "Setting the record aside failed.");
     }
   }
 
@@ -516,7 +517,7 @@ export function AdminResultsPage() {
                   {header?.batch ? ` · Batch ${String(header.batch)}` : ""}
                 </p>
                 <p className="mt-1 type-sm text-muted">
-                  {preview.validation.total} records · {preview.validation.matched} matched · {preview.validation.ambiguous} ambiguous · {preview.validation.unknownStudent} unknown student · {preview.validation.duplicate} duplicate · {preview.validation.missingField} missing field · {preview.validation.invalidCourse} invalid course · {preview.validation.wrongSemester} wrong semester · {preview.validation.inconsistent} inconsistent{preview.validation.voided > 0 ? ` · ${preview.validation.voided} set aside (voided)` : ""}
+                  {preview.validation.total} records · {preview.validation.matched} matched · {preview.validation.ambiguous} ambiguous · {preview.validation.unknownStudent} unknown student · {preview.validation.duplicate} duplicate · {preview.validation.missingField} missing field · {preview.validation.invalidCourse} invalid course · {preview.validation.wrongSemester} wrong semester · {preview.validation.inconsistent} inconsistent{preview.validation.voided > 0 ? ` · ${preview.validation.voided} set aside` : ""}
                 </p>
                 {preview.records.length > 0 ? (
                   <p className="mt-1 type-sm text-muted">
@@ -536,13 +537,13 @@ export function AdminResultsPage() {
                 ) : null}
                 {isStalled ? (
                   <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
-                    Reading stalled — it stopped part-way through. No records were published. Resume to start again from page 1.
+                    Reading stopped part-way — try again. No records were published.
                   </p>
                 ) : null}
-                {extractError ? <p className="mt-3 type-sm text-danger">{extractError}</p> : null}
+                {extractError ? <p className="mt-3 type-sm text-danger">The file could not be read. Please try again, or check the file and upload it again.</p> : null}
                 {preview.policiesMissing.length > 0 ? (
                   <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
-                    CGPA finalisation is blocked — grading policies not configured: {preview.policiesMissing.join(", ")}. Configure them in Academic management → Policies.
+                    CGPA finalisation is blocked — grading policies not configured: {preview.policiesMissing.map((k) => policyLabel(k)).join(", ")}. Configure them in Academic management → Policies.
                   </p>
                 ) : null}
                 <div className="mt-4 rounded-lg border border-line bg-sunken/40 p-4">
@@ -552,7 +553,7 @@ export function AdminResultsPage() {
                     {preview.publication.studentsAllMatched} fully matched · {preview.publication.studentsWithIssues} with issues ·{" "}
                     {preview.publication.duplicateIdentities} duplicate identities · {preview.publication.invalidGrades} invalid grades ·{" "}
                     {preview.publication.ambiguousValues} ambiguous values
-                    {preview.publication.voided > 0 ? ` · ${preview.publication.voided} set aside (voided — never published)` : ""}
+                    {preview.publication.voided > 0 ? ` · ${preview.publication.voided} set aside — never published` : ""}
                     {preview.publication.missingCourseCells !== null
                       ? ` · ${preview.publication.missingCourseCells} blank course cells`
                       : ""}
@@ -560,22 +561,19 @@ export function AdminResultsPage() {
                   {preview.pairing ? (
                     <div className="mt-3 space-y-2">
                       <p className="type-sm text-muted">
-                        Page pairing: {preview.pairing.pairs.length} odd/even pair(s) ·{" "}
-                        {preview.pairing.misalignedPairs} misaligned · {preview.pairing.totalStudents} students ·{" "}
+                        Page check: {preview.pairing.pairs.length} page pair(s) ·{" "}
+                        {preview.pairing.misalignedPairs} don&apos;t line up · {preview.pairing.totalStudents} students ·{" "}
                         {preview.pairing.singleSideStudents.length} on one side only
-                        {preview.pairing.schemaApplied ? " · 10-course schema checked" : " · no reference schema for this examination"}
+                        {preview.pairing.schemaApplied ? " · course list checked" : " · no course list for this examination"}
                       </p>
                       <ul className="space-y-1 type-sm text-muted">
                         {preview.pairing.pairs.map((pair) => (
                           <li key={pair.oddPage}>
-                            Pages {pair.oddPage}{pair.evenPage !== null ? `–${pair.evenPage}` : " (no even partner)"}:{" "}
-                            {pair.oddRolls.length} + {pair.evenRolls.length} rolls, {pair.commonRolls.length} on both sides —{" "}
-                            {pair.aligned ? "aligned" : "MISALIGNED — review before publishing"}
+                            Pages {pair.oddPage}{pair.evenPage !== null ? `–${pair.evenPage}` : " (no partner page)"}:{" "}
+                            {pair.oddRolls.length} + {pair.evenRolls.length} students, {pair.commonRolls.length} on both pages —{" "}
+                            {pair.aligned ? "aligned" : "don't line up — review before publishing"}
                             {pair.unknownCourses.length > 0 ? ` · unknown course(s): ${pair.unknownCourses.join(", ")}` : ""}
                             {pair.missingSchemaCourses.length > 0 ? ` · missing course(s): ${pair.missingSchemaCourses.join(", ")}` : ""}
-                            {pair.oddOnly.length > 0 ? ` · only on odd page: ${pair.oddOnly.join(", ")}` : ""}
-                            {pair.evenOnly.length > 0 ? ` · only on even page: ${pair.evenOnly.join(", ")}` : ""}
-                            {pair.duplicateKeys.length > 0 ? ` · duplicates: ${pair.duplicateKeys.join("; ")}` : ""}
                           </li>
                         ))}
                       </ul>
@@ -627,14 +625,14 @@ export function AdminResultsPage() {
                     </div>
                   ) : pairingNoteVisible(preview.upload.status, jobState, false) ? (
                     <p className="mt-2 type-sm text-muted">
-                      No page-pairing report — this upload was extracted before pairing was added. Re-run extraction to generate one.
+                      No page check for this upload — it was read before this check was added. Read it again to generate one.
                     </p>
                   ) : null}
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
                 {isStalled || isFailed ? (
-                  <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Resuming…" : "Resume extraction"}</Button>
+                  <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Reading again…" : "Try reading again"}</Button>
                 ) : null}
                 <Button
                   className="h-9 px-3.5 text-xs"
@@ -692,7 +690,6 @@ export function AdminResultsPage() {
                     <th className="px-3 py-2.5">Letter grade</th>
                     <th className="px-3 py-2.5">Grade point</th>
                     <th className="px-3 py-2.5">Status</th>
-                    <th className="px-3 py-2.5">Confidence</th>
                     <th className="px-3 py-2.5 text-center">Match</th>
                     <th className="px-3 py-2.5 text-right">Actions</th>
                   </tr>
@@ -704,15 +701,14 @@ export function AdminResultsPage() {
                       <td className="px-3 py-2.5">{r.courseCodeRaw ?? "—"}{r.courseTitleRaw ? <span className="block type-xs text-muted">{r.courseTitleRaw}</span> : null}</td>
                       <td className="px-3 py-2.5">{r.letterGrade ?? "—"}</td>
                       <td className="px-3 py-2.5">{r.gradePoint === null ? "—" : String(r.gradePoint)}</td>
-                      <td className="px-3 py-2.5 capitalize">{r.status}{r.attemptNo > 1 ? ` · attempt ${r.attemptNo}` : ""}</td>
-                      <td className="px-3 py-2.5 tabular-nums">{r.ocrConfidence === null ? "—" : `${r.ocrConfidence.toFixed(0)}%`}</td>
+                      <td className="px-3 py-2.5 capitalize">{r.status}</td>
                       <td className="px-3 py-2.5 text-center whitespace-nowrap">
                         <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${matchBadge(r.matchStatus)}`}>{r.matchStatus.replace("_", " ")}</span>
                         {r.matchNotes ? <span className="block max-w-56 truncate type-xs text-muted" title={r.matchNotes}>{r.matchNotes}</span> : null}
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
                         {r.isVoided ? (
-                          <span className="inline-block rounded-full border border-line bg-sunken px-2.5 py-0.5 text-[11px] font-medium text-muted">voided</span>
+                          <span className="inline-block rounded-full border border-line bg-sunken px-2.5 py-0.5 text-[11px] font-medium text-muted">Set aside</span>
                         ) : (
                           <>
                             <Button
@@ -745,13 +741,13 @@ export function AdminResultsPage() {
                               variant="secondary"
                               className="h-8 px-3 text-xs"
                               disabled={r.isPublished}
-                              title="Void this record — it stays in the audit trail but never publishes"
+                              title="Set aside this record — it stays on record but never publishes"
                               onClick={() => {
                                 setVoiding(r.id);
                                 setVoidReason("");
                               }}
                             >
-                              Void
+                              Set aside
                             </Button>
                           </>
                         )}
@@ -972,14 +968,14 @@ export function AdminResultsPage() {
         </div>
       </Modal>
 
-      {/* Void modal (0032): an unpublished record that turns out to be
-          spurious is voided, never deleted — the row stays for audit
+      {/* Set-aside modal (0032): an unpublished record that turns out to be
+          spurious is set aside, never deleted — the row stays for audit
           but is excluded from validation counts and publication. */}
       <Modal
         open={voiding !== null}
         onOpenChange={(open) => { if (!open) setVoiding(null); }}
-        title="Void result record"
-        description="The record is kept for audit but will never publish, and it stops counting against its page pair. A published record cannot be voided — use republication instead."
+        title="Set aside result record"
+        description="The record is kept on file but will never publish, and it stops counting against its page pair. A published record cannot be set aside — use republication instead."
       >
         <div className="space-y-4">
           <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
@@ -987,7 +983,7 @@ export function AdminResultsPage() {
           </label>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setVoiding(null)}>Cancel</Button>
-            <Button className="h-9 px-3.5 text-xs" disabled={!voiding || !voidReason.trim()} onClick={() => voiding && void handleVoid(voiding)}>Void record</Button>
+            <Button className="h-9 px-3.5 text-xs" disabled={!voiding || !voidReason.trim()} onClick={() => voiding && void handleVoid(voiding)}>Set aside record</Button>
           </div>
         </div>
       </Modal>

@@ -36,7 +36,7 @@ export const Route = createFileRoute("/_app")({
     } catch {
       throw redirect({ to: "/login" });
     }
-    const href = studentAreaRedirect(classifyGate(gate, "student"));
+    const href = studentAreaRedirect(classifyGate(gate, "student"), gate.sessionExpired ?? false);
     if (href) throw redirect({ href });
   },
   component: AppLayout,

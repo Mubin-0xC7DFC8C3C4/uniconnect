@@ -12,6 +12,16 @@ import {
   type AcademicKind,
 } from "@/lib/admin/control-center";
 import { displaySessionStatus, normalizeSessionStatus } from "@/lib/admin/session-status";
+import { policyLabel } from "@/lib/admin/audit-labels";
+
+/** A value that looks like a database UUID is never shown in the panel. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Plain-language label for a record field name (`batch_no` → "Batch no"). */
+function fieldLabel(key: string): string {
+  const cleaned = key.replace(/_/g, " ").trim().toLowerCase();
+  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : key;
+}
 
 const KINDS: { kind: AcademicKind; label: string }[] = [
   { kind: "department", label: "Departments" },
@@ -316,7 +326,7 @@ export function AdminAcademic() {
           )}
           {["grading_scale", "pass_mark", "retake_policy"].map((key) => (
             <section key={key} className="rounded-xl border border-line bg-surface p-5">
-              <h3 className="type-sm font-medium text-fg">{key}</h3>
+              <h3 className="type-sm font-medium text-fg">{policyLabel(key)}</h3>
               <p className="mt-1 type-xs text-muted">{policyHelp[key]}</p>
               <textarea
                 value={policyDrafts[key] ?? (policies.find((p) => p.key === key) ? JSON.stringify(policies.find((p) => p.key === key)?.value, null, 2) : "")}
@@ -373,10 +383,16 @@ export function AdminAcademic() {
                     {items.map((item) => {
                       const id = String(item.id ?? "");
                       const title = displayValue(item.name ?? item.code ?? item.key ?? item.id);
+                      // Part 4: the Details column used to render raw DB
+                      // column names and raw UUID values
+                      // (`department_id: <uuid> · …`). UUID values and
+                      // JSON blobs are hidden; the remaining keys get
+                      // plain-language labels.
                       const details = Object.entries(item)
                         .filter(([k]) => !["id", "name", "code", "key", "created_at", "updated_at"].includes(k))
+                        .filter(([, v]) => typeof v !== "object" && !(typeof v === "string" && UUID_RE.test(v)))
                         .slice(0, 4)
-                        .map(([k, v]) => `${k}: ${displayValue(v)}`)
+                        .map(([k, v]) => `${fieldLabel(k)}: ${displayValue(v)}`)
                         .join(" · ");
                       return (
                         <tr key={id} className="transition-ui hover:bg-sunken/40">

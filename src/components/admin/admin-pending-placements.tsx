@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { SelectInput } from "@/components/ui/field";
+import { statusLabel } from "@/lib/admin/audit-labels";
 import {
   fetchPendingPlacements,
   resolvePendingEnrollment,
@@ -168,12 +169,12 @@ export function AdminPendingPlacementsPage() {
                     <td className="px-4 py-3">
                       <span className="font-medium text-fg">{item.studentName}</span>
                       <span className="block type-xs tabular-nums text-muted">
-                        {item.studentId} · {item.profileStatus}
+                        {item.studentId} · {statusLabel(item.profileStatus)}
                       </span>
                     </td>
                     <td className="px-4 py-3">
                       {item.departmentName ? `${item.departmentName} · ` : ""}
-                      {item.batchName ?? item.batchId} · {item.sectionName ?? item.sectionId}
+                      {item.batchName ?? "—"} · {item.sectionName ?? "—"}
                     </td>
                     <td className="px-4 py-3">
                       <span

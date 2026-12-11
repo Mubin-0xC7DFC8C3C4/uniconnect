@@ -21,6 +21,7 @@
 import type { DbPort } from "../registration/register.server.ts";
 import { requeueOutboxEmail } from "../email-outbox.server.ts";
 import { sessionHasBothMilestones } from "../academic/session.server.ts";
+import { policyLabel } from "./audit-labels.ts";
 import {
   isAdminRole,
   isValidAdminScope,
@@ -161,8 +162,12 @@ export interface OverviewCounts {
 export interface ActivityEntry {
   id: string;
   actorId: string | null;
+  /** Resolved display name of the actor (Part 4: never show a raw UUID). */
+  actorName: string | null;
   action: string;
   targetUserId: string | null;
+  /** Resolved display name of the target person, when the target is one. */
+  targetName: string | null;
   targetType: string | null;
   targetId: string | null;
   createdAt: string | null;
@@ -275,14 +280,20 @@ export async function getOverviewImpl(
   };
 
   const activityRows = await db.query(
-    `select id, actor_user_id, action, target_user_id, target_type, target_id, created_at
-     from audit_logs order by created_at desc limit 10`,
+    `select a.id, a.actor_user_id, au."name" as actor_name, a.action,
+            a.target_user_id, tu."name" as target_name, a.target_type, a.target_id, a.created_at
+     from audit_logs a
+     left join "user" au on au.id = a.actor_user_id
+     left join "user" tu on tu.id = a.target_user_id
+     order by a.created_at desc limit 10`,
   );
   const recentActivity: ActivityEntry[] = activityRows.map((r) => ({
     id: String(r.id),
     actorId: (r.actor_user_id as string | null) ?? null,
+    actorName: (r.actor_name as string | null) ?? null,
     action: String(r.action),
     targetUserId: (r.target_user_id as string | null) ?? null,
+    targetName: (r.target_name as string | null) ?? null,
     targetType: (r.target_type as string | null) ?? null,
     targetId: (r.target_id as string | null) ?? null,
     createdAt: toIso(r.created_at),
@@ -363,8 +374,11 @@ export async function getOverviewImpl(
   );
   const warnings: string[] = [];
   if (policiesMissing.length > 0) {
+    // Part 4: policy keys are internal identifiers — the panel shows
+    // their plain-language names ("Grading scale", not "grading_scale").
+    const names = policiesMissing.map((k) => policyLabel(k));
     warnings.push(
-      `CGPA finalisation is blocked — grading policies not configured: ${policiesMissing.join(", ")}.`,
+      `CGPA finalisation is blocked — grading policies not configured: ${names.join(", ")}.`,
     );
   }
   if (jobStatus.outboxFailed > 0) {
@@ -634,8 +648,12 @@ export async function getStudentDetailImpl(
     [studentUserId],
   );
   const activityRows = await db.query(
-    `select id, actor_user_id, action, target_user_id, target_type, target_id, created_at
-     from audit_logs where target_user_id = $1 order by created_at desc limit 20`,
+    `select a.id, a.actor_user_id, au."name" as actor_name, a.action,
+            a.target_user_id, tu."name" as target_name, a.target_type, a.target_id, a.created_at
+     from audit_logs a
+     left join "user" au on au.id = a.actor_user_id
+     left join "user" tu on tu.id = a.target_user_id
+     where a.target_user_id = $1 order by a.created_at desc limit 20`,
     [studentUserId],
   );
   const published = await count(
@@ -696,8 +714,10 @@ export async function getStudentDetailImpl(
     activity: activityRows.map((r) => ({
       id: String(r.id),
       actorId: (r.actor_user_id as string | null) ?? null,
+      actorName: (r.actor_name as string | null) ?? null,
       action: String(r.action),
       targetUserId: (r.target_user_id as string | null) ?? null,
+      targetName: (r.target_name as string | null) ?? null,
       targetType: (r.target_type as string | null) ?? null,
       targetId: (r.target_id as string | null) ?? null,
       createdAt: toIso(r.created_at),
@@ -1321,8 +1341,11 @@ export async function listActivityImpl(
   }
   const where = conditions.length ? `where ${conditions.join(" and ")}` : "";
   const rows = await db.query(
-    `select id, actor_user_id, action, target_user_id, target_type, target_id, created_at
-     from audit_logs ${where} order by created_at desc
+    `select a.id, a.actor_user_id, au."name" as actor_name, a.action,
+            a.target_user_id, tu."name" as target_name, a.target_type, a.target_id, a.created_at
+     from audit_logs a
+     left join "user" au on au.id = a.actor_user_id
+     left join "user" tu on tu.id = a.target_user_id ${where} order by a.created_at desc
      limit $${params.length + 1} offset $${params.length + 2}`,
     [...params, pageSize, (page - 1) * pageSize],
   );
@@ -1334,8 +1357,10 @@ export async function listActivityImpl(
     items: rows.map((r) => ({
       id: String(r.id),
       actorId: (r.actor_user_id as string | null) ?? null,
+      actorName: (r.actor_name as string | null) ?? null,
       action: String(r.action),
       targetUserId: (r.target_user_id as string | null) ?? null,
+      targetName: (r.target_name as string | null) ?? null,
       targetType: (r.target_type as string | null) ?? null,
       targetId: (r.target_id as string | null) ?? null,
       createdAt: toIso(r.created_at),

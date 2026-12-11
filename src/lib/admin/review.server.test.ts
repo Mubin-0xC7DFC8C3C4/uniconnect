@@ -684,6 +684,67 @@ describe("getApplicationImpl — submitted Batch/Section + live enrollment count
   });
 });
 
+describe("review detail — actor/reviewer names, never raw UUIDs (Part 4)", () => {
+  it("the detail loader resolves the deciding admin and reviewer names", () => {
+    const block = functionBlock(reviewServerSrc, "getApplicationImpl");
+    assert.ok(
+      block.includes('left join "user" du on du.id = vr.decided_by'),
+      "the detail query must join the deciding admin's name",
+    );
+    assert.ok(
+      block.includes('left join "user" ru on ru.id = ar.reviewer_id'),
+      "the reviews query must join the reviewer's name",
+    );
+    assert.ok(
+      block.includes("decidedByName: (row.decided_by_name as string | null) ?? null"),
+      "the detail must carry the deciding admin's name",
+    );
+    assert.ok(
+      block.includes("reviewerName: (r.reviewer_name as string | null) ?? null"),
+      "each review must carry the reviewer's name",
+    );
+  });
+
+  it("the audit-log loader resolves the actor name", () => {
+    const block = functionBlock(reviewServerSrc, "getAuditLogImpl");
+    assert.ok(
+      block.includes('left join "user" au on au.id = a.actor_user_id'),
+      "the audit-log query must join the actor's name",
+    );
+    assert.ok(
+      block.includes("actorName: (r.actor_name as string | null) ?? null"),
+      "each audit entry must carry the actor's name",
+    );
+  });
+
+  it("the detail panel renders names and plain labels, not UUIDs or raw errors", () => {
+    assert.ok(
+      adminReviewDetailSrc.includes("application.decidedByName ?? \"an admin\""),
+      "the decided-by line must show the admin's name",
+    );
+    assert.ok(
+      adminReviewDetailSrc.includes("review.reviewerName ?? \"Unknown reviewer\""),
+      "review history must show the reviewer's name",
+    );
+    assert.ok(
+      adminReviewDetailSrc.includes("entry.actorName ?? \"Unknown actor\""),
+      "the audit trail must show the actor's name",
+    );
+    assert.ok(
+      adminReviewDetailSrc.includes("auditActionLabel(entry.action)"),
+      "the audit trail must label actions in plain language",
+    );
+    assert.ok(
+      !adminReviewDetailSrc.includes("{application.activationEmailError}"),
+      "the mail-provider error text must never be rendered verbatim",
+    );
+    assert.ok(
+      !adminReviewDetailSrc.includes("`file: ${fileId}`"),
+      "the storage file id must never be rendered",
+    );
+  });
+});
+
 describe("decideApplicationImpl — enrollment is created by the approval transaction (A6)", () => {
   it("the decision statement has an enrollment CTE gated on approval", () => {
     const block = functionBlock(reviewServerSrc, "decideApplicationImpl");
