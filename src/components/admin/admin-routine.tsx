@@ -68,6 +68,11 @@ export function AdminRoutinePage() {
   const ENTRIES_PER_PAGE = 50;
   const [correcting, setCorrecting] = useState<string | null>(null);
   const [correctForm, setCorrectForm] = useState({ course: "", room: "", faculty: "", reason: "" });
+  // The error list is paginated (20 per page) so every error is
+  // reachable: the 8 genuine conflicts in the Autumn 2026 routine
+  // used to sit past the first-20 cutoff with no category at all.
+  const [errorsPage, setErrorsPage] = useState(0);
+  const ERRORS_PER_PAGE = 20;
   const [conflictEntry, setConflictEntry] = useState<{ id: string; label: string } | null>(null);
   const [conflictAction, setConflictAction] = useState<"delete_entry" | "change_room">("change_room");
   const [newRoom, setNewRoom] = useState("");
@@ -150,6 +155,7 @@ export function AdminRoutinePage() {
   // CB-3: back to page 1 whenever the entry set changes.
   useEffect(() => {
     setEntriesPage(0);
+    setErrorsPage(0);
   }, [batchFilter, statusFilter, selectedId]);
 
   async function handleUpload() {
@@ -263,6 +269,21 @@ export function AdminRoutinePage() {
   const isStalled = jobState === "stalled";
   const isFailed = jobState === "failed" || preview?.upload.status === "failed";
   const displayStatus = jobState ?? preview?.upload.status ?? "—";
+  // The session is derived from inside the PDF (owner ruling
+  // 2026-12-11) and stored on the upload summary — the page never
+  // showed it, so the admin could not tell which session an upload
+  // belonged to.
+  const sessionName =
+    typeof preview?.upload.summary.sessionName === "string"
+      ? (preview.upload.summary.sessionName as string)
+      : null;
+  const errorIssues = (preview?.validation.issues ?? []).filter((i) => i.severity === "error");
+  const errorPages = Math.max(1, Math.ceil(errorIssues.length / ERRORS_PER_PAGE));
+  const safeErrorsPage = Math.min(errorsPage, errorPages - 1);
+  const pageErrorIssues = errorIssues.slice(
+    safeErrorsPage * ERRORS_PER_PAGE,
+    (safeErrorsPage + 1) * ERRORS_PER_PAGE,
+  );
 
   return (
     <div className="flex flex-col gap-8">
@@ -309,6 +330,7 @@ export function AdminRoutinePage() {
               <thead>
                 <tr className="border-b border-line bg-sunken/60 text-xs font-semibold text-muted uppercase tracking-wider">
                   <th className="px-4 py-3.5">File</th>
+                  <th className="px-4 py-3.5">Session</th>
                   <th className="px-4 py-3.5">Status</th>
                   <th className="px-4 py-3.5">Entries</th>
                   <th className="px-4 py-3.5 whitespace-nowrap">Uploaded</th>
@@ -319,6 +341,7 @@ export function AdminRoutinePage() {
                 {uploads.map((u) => (
                   <tr key={u.id} className={`transition-ui hover:bg-sunken/40 cursor-pointer ${selectedId === u.id ? "bg-sunken/40" : ""}`} onClick={() => setSelectedId(u.id)}>
                     <td className="px-4 py-3.5 font-medium text-fg">{u.originalFilename}</td>
+                    <td className="px-4 py-3.5 whitespace-nowrap">{typeof u.summary.sessionName === "string" && u.summary.sessionName ? u.summary.sessionName : "—"}</td>
                     <td className="px-4 py-3.5"><span className="inline-block rounded-full border border-line bg-sunken px-2.5 py-0.5 text-[11px] font-medium capitalize text-muted">{u.status}</span></td>
                     <td className="px-4 py-3.5 tabular-nums">{typeof u.summary.total === "number" ? String(u.summary.total) : "—"}</td>
                     <td className="px-4 py-3.5 text-xs text-muted whitespace-nowrap tabular-nums">{u.createdAt ? formatDateLabel(u.createdAt) : "—"}</td>
@@ -343,6 +366,7 @@ export function AdminRoutinePage() {
                 <h2 className="type-lg font-medium text-fg">{preview.upload.originalFilename}</h2>
                 <p className="mt-1 type-sm text-muted">
                   Status: <strong className="text-fg capitalize">{displayStatus}</strong>
+                  {sessionName ? ` · Session: ${sessionName}` : ""}
                   {typeof preview.upload.summary.total === "number" ? ` · ${String(preview.upload.summary.total)} entries` : ""}
                   {typeof preview.upload.summary.matched === "number" ? ` · ${String(preview.upload.summary.matched)} matched` : ""}
                   {typeof preview.upload.summary.unknownCourse === "number" ? ` · ${String(preview.upload.summary.unknownCourse)} unknown course` : ""}
@@ -387,14 +411,23 @@ export function AdminRoutinePage() {
             </div>
 
             {/* Conflicts */}
-            {preview.validation.issues.filter((i) => i.severity === "error").length > 0 ? (
+            {errorIssues.length > 0 ? (
               <div className="mt-5 rounded-xl border border-rose-500/30 bg-rose-50 p-4 dark:bg-rose-950/30">
                 <p className="type-sm font-medium text-rose-700 dark:text-rose-400">
                   {preview.validation.errors} error(s) block publishing — resolve each one below.
                 </p>
+                {/* Breakdown by type: the counts add up to the total
+                    above, so the conflicts (7 room + 1 faculty in the
+                    Autumn 2026 routine) are visible as their own
+                    category instead of hiding in the total. */}
+                {preview.errorTypes.length > 0 ? (
+                  <p className="mt-1 type-sm text-rose-700 dark:text-rose-400">
+                    {preview.errorTypes.map((t) => `${t.count} ${t.label}`).join(" · ")}
+                  </p>
+                ) : null}
                 <ul className="mt-3 space-y-3">
-                  {preview.validation.issues.filter((i) => i.severity === "error").slice(0, 20).map((issue, idx) => (
-                    <li key={`${issue.type}-${idx}`} className="flex flex-wrap items-start justify-between gap-2 type-sm text-rose-700 dark:text-rose-400">
+                  {pageErrorIssues.map((issue, idx) => (
+                    <li key={`${issue.type}-${safeErrorsPage * ERRORS_PER_PAGE + idx}`} className="flex flex-wrap items-start justify-between gap-2 type-sm text-rose-700 dark:text-rose-400">
                       <span>{issue.message}</span>
                       <span className="flex gap-2">
                         {issue.entryIndexes.slice(0, 2).map((ei) => {
@@ -415,7 +448,34 @@ export function AdminRoutinePage() {
                     </li>
                   ))}
                 </ul>
-                {preview.validation.errors > 20 ? <p className="mt-2 type-xs text-muted">Showing the first 20 errors.</p> : null}
+                {errorPages > 1 ? (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                    <p className="type-xs text-muted">
+                      Showing {safeErrorsPage * ERRORS_PER_PAGE + 1}–{Math.min((safeErrorsPage + 1) * ERRORS_PER_PAGE, errorIssues.length)} of {errorIssues.length} errors.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        className="h-8 px-3 text-xs"
+                        disabled={safeErrorsPage === 0}
+                        onClick={() => setErrorsPage((p) => Math.max(0, p - 1))}
+                      >
+                        Previous
+                      </Button>
+                      <span className="type-xs text-muted">
+                        Page {safeErrorsPage + 1} of {errorPages}
+                      </span>
+                      <Button
+                        variant="secondary"
+                        className="h-8 px-3 text-xs"
+                        disabled={safeErrorsPage >= errorPages - 1}
+                        onClick={() => setErrorsPage((p) => Math.min(errorPages - 1, p + 1))}
+                      >
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : (
               <p className="mt-4 type-sm text-muted">No errors — this routine is publishable once every entry is matched and has a course offering.</p>

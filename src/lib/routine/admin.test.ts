@@ -114,6 +114,10 @@ describe("routine admin against the real PDF", () => {
     // The session is derived from inside the PDF (owner ruling
     // 2026-12-11): the Autumn 2026 routine links the seeded as1.
     assert.equal(preview.upload.academicSessionId, "as1");
+    // The derived session name is stored on the summary — the page
+    // shows it, so the admin can tell which session this upload
+    // belongs to.
+    assert.equal(preview.upload.summary.sessionName, "Autumn 2026");
     assert.equal(preview.entries.length, 600);
     // The 8 genuine conflicts in the SOURCE routine surface here (7
     // room + 1 faculty). The total error count is higher in this test
@@ -124,6 +128,20 @@ describe("routine admin against the real PDF", () => {
     // data and corrects them.
     assert.equal(preview.validation.issues.filter((x) => x.type === "overlap_room").length, 7);
     assert.equal(preview.validation.issues.filter((x) => x.type === "overlap_faculty").length, 1);
+    // The error-type breakdown the page shows adds up to the error
+    // total, with the conflicts as their own category.
+    assert.equal(
+      preview.errorTypes.reduce((n, t) => n + t.count, 0),
+      preview.validation.errors,
+    );
+    assert.equal(
+      preview.errorTypes.find((t) => t.type === "overlap_room")?.count,
+      7,
+    );
+    assert.equal(
+      preview.errorTypes.find((t) => t.type === "overlap_faculty")?.count,
+      1,
+    );
     assert.equal(preview.validation.publishable, false);
     await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     await t.pg.close();

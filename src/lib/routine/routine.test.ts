@@ -18,7 +18,10 @@ import {
   type RoutineEntry,
 } from "./extract.server.ts";
 import { createSqlRoutineDb, matchRoutineEntries } from "./match.server.ts";
-import { validateRoutineEntries } from "./validate.server.ts";
+import {
+  summarizeIssueTypes,
+  validateRoutineEntries,
+} from "./validate.server.ts";
 
 const ROUTINE_PDF = "/home/hatch/workspace/user/files/CSE_DAY__Routine_-_Autumn_2026.pdf";
 
@@ -199,6 +202,39 @@ describe("routine matching (synthetic PGLite)", () => {
     assert.equal(entries[2].matchStatus, "unknown_faculty");
     assert.equal(entries[3].matchStatus, "missing_batch_section");
   });
+
+  it("counts each unresolved reference independently — one entry can carry all three", async () => {
+    // Live 2026-12-11: every routine entry had an unknown course AND
+    // an unknown faculty AND a missing batch/section, while the
+    // summary said "0 unknown faculty · 0 missing batch/section"
+    // because it counted only each entry's FIRST failure. The
+    // primary status stays the first failure (it drives the
+    // validator), but the summary must agree with the notes.
+    const db = createSqlRoutineDb(() => Promise.resolve(sql));
+    const { entries, summary } = await matchRoutineEntries(
+      [
+        entry({
+          courseShortForm: "NOPE",
+          rawCourse: "NOPE",
+          facultyShortForm: "ZZZ",
+          rawFaculty: "ZZZ",
+          batchNo: "99",
+          batchLabel: "99 A",
+        }),
+      ],
+      db,
+      "as1",
+    );
+    assert.equal(entries[0].matchStatus, "unknown_course");
+    assert.equal(summary.total, 1);
+    assert.equal(summary.matched, 0);
+    assert.equal(summary.unknownCourse, 1);
+    assert.equal(summary.unknownFaculty, 1);
+    assert.equal(summary.missingBatchSection, 1);
+    assert.match(entries[0].matchNotes ?? "", /unknown course short form/);
+    assert.match(entries[0].matchNotes ?? "", /unknown faculty short form/);
+    assert.match(entries[0].matchNotes ?? "", /not found in the academic DB/);
+  });
 });
 
 describe("routine validation (synthetic)", () => {
@@ -243,5 +279,59 @@ describe("routine validation (synthetic)", () => {
     assert.equal(r.issues.filter((i) => i.type === "unknown_course").length, 1);
     assert.equal(r.issues.filter((i) => i.type === "unknown_faculty").length, 1);
     assert.equal(r.publishable, false);
+  });
+
+  it("issue messages never leak the unresolved-<id> key", () => {
+    // Re-validation from stored rows gives unresolved entries a
+    // synthetic `unresolved-<id>` batch/section key (admin.server.ts)
+    // so they are not false-reported as duplicates. Live 2026-12-11
+    // that key leaked into an error the admin read: `unknown course
+    // short form "AD&A" ( section unresolved-8c52a39d-…, Sunday
+    // slot 1)`.
+    const id = "8c52a39d-0452-4aa7-bc51-7d06a15d0b31";
+    const r = validateRoutineEntries([
+      {
+        ...entry(),
+        batchNo: `unresolved-${id}`,
+        batchLabel: "",
+        section: `unresolved-${id}`,
+        matchStatus: "unknown_course",
+      },
+    ]);
+    assert.equal(r.errors, 1);
+    assert.ok(
+      !r.issues.some((i) => i.message.includes("unresolved-")),
+      JSON.stringify(r.issues),
+    );
+    assert.match(r.issues[0].message, /batch and section not resolved/);
+  });
+
+  it("summarizeIssueTypes breaks errors down by type and adds up to the total", () => {
+    const r = validateRoutineEntries([
+      { ...entry(), matchStatus: "unknown_course" },
+      { ...entry({ slotIndex: 1, startTime: "10:30", endTime: "12:00" }), matchStatus: "unknown_course" },
+      {
+        ...entry({ batchNo: "61", batchLabel: "61 A", section: "A", facultyShortForm: "AAA" }),
+        matchStatus: "matched",
+      },
+      {
+        ...entry({ batchNo: "62", batchLabel: "62 A", section: "A", courseShortForm: "DSP", facultyShortForm: "BBB" }),
+        matchStatus: "matched",
+      },
+    ]);
+    // 2 unknown-course + 1 room conflict (entries 1, 3 and 4 share
+    // room 503, Sunday slot 1, with different courses).
+    assert.equal(r.errors, 3);
+    const byType = summarizeIssueTypes(r.issues);
+    assert.deepEqual(byType, [
+      { type: "unknown_course", label: "unknown course", count: 2 },
+      { type: "overlap_room", label: "room conflict", count: 1 },
+    ]);
+    assert.equal(
+      byType.reduce((n, t) => n + t.count, 0),
+      r.errors,
+    );
+    // Warnings are excluded by default.
+    assert.deepEqual(summarizeIssueTypes(r.issues, "warning"), []);
   });
 });

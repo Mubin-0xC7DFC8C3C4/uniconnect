@@ -39,7 +39,11 @@ import {
 } from "./match.server.ts";
 import { deriveSession } from "../academic/session-from-pdf.ts";
 import { findOrCreateAcademicSession } from "../academic/session.server.ts";
-import { validateRoutineEntries } from "./validate.server.ts";
+import {
+  summarizeIssueTypes,
+  validateRoutineEntries,
+  type RoutineIssueTypeSummary,
+} from "./validate.server.ts";
 import {
   notifyRoutinePublished,
   runNotificationBestEffort,
@@ -393,6 +397,14 @@ export interface RoutinePreview {
   upload: RoutineUploadRow;
   entries: RoutineEntryRow[];
   validation: ReturnType<typeof validateRoutineEntries>;
+  /**
+   * Error issues grouped by type (from the same re-validation), so
+   * the UI can show a breakdown that adds up to
+   * `validation.errors` — the 8 genuine conflicts in the Autumn
+   * 2026 routine used to be invisible (no category, past the
+   * first-20 cutoff).
+   */
+  errorTypes: RoutineIssueTypeSummary[];
   versions: {
     id: string;
     versionNo: number;
@@ -485,7 +497,7 @@ export async function getRoutineUploadImpl(
       });
     }
   }
-  return { upload, entries, validation, versions };
+  return { upload, entries, validation, errorTypes: summarizeIssueTypes(validation.issues), versions };
 }
 
 /**

@@ -50,6 +50,78 @@ function key(...parts: (string | number | null | undefined)[]): string {
   return parts.map((p) => String(p ?? "")).join("|");
 }
 
+/**
+ * Plain-language batch/section for issue messages. Entries whose
+ * batch/section did not resolve are re-validated from stored rows
+ * with a synthetic `unresolved-<id>` key (see admin.server.ts) so
+ * they are not false-reported as duplicates of each other — that
+ * key must never leak into what the admin reads (live 2026-12-11:
+ * an error read `unknown course short form "AD&A" ( section
+ * unresolved-8c52a39d-…, Sunday slot 1)`).
+ */
+function describeBatchSection(e: {
+  batchLabel?: string | null;
+  section?: string | null;
+}): string {
+  const section = (e.section ?? "").trim();
+  const label = (e.batchLabel ?? "").trim();
+  if (section.startsWith("unresolved-") || label === "") {
+    return "batch and section not resolved";
+  }
+  return `${label} section ${section}`;
+}
+
+/**
+ * Count of validation issues by type, in a fixed display order, so
+ * the UI can show a breakdown that adds up to the error total.
+ * (Live 2026-12-11: 608 errors = 600 unknown course + 7 room
+ * conflicts + 1 faculty conflict, but the page showed no conflict
+ * category at all — the 8 conflicts were invisible.)
+ */
+export interface RoutineIssueTypeSummary {
+  type: RoutineIssue["type"];
+  label: string;
+  count: number;
+}
+
+const ISSUE_TYPE_LABELS: Record<RoutineIssue["type"], string> = {
+  duplicate: "duplicate",
+  overlap_room: "room conflict",
+  overlap_batch: "batch conflict",
+  overlap_faculty: "faculty conflict",
+  invalid_time: "invalid time",
+  missing_batch_section: "missing batch/section",
+  unknown_course: "unknown course",
+  unknown_faculty: "unknown faculty",
+  ambiguous: "ambiguous",
+};
+
+const ISSUE_TYPE_ORDER: RoutineIssue["type"][] = [
+  "unknown_course",
+  "unknown_faculty",
+  "missing_batch_section",
+  "duplicate",
+  "overlap_room",
+  "overlap_faculty",
+  "overlap_batch",
+  "invalid_time",
+  "ambiguous",
+];
+
+export function summarizeIssueTypes(
+  issues: RoutineIssue[],
+  severity: RoutineIssueSeverity = "error",
+): RoutineIssueTypeSummary[] {
+  const counts = new Map<RoutineIssue["type"], number>();
+  for (const issue of issues) {
+    if (issue.severity !== severity) continue;
+    counts.set(issue.type, (counts.get(issue.type) ?? 0) + 1);
+  }
+  return ISSUE_TYPE_ORDER.filter((t) => (counts.get(t) ?? 0) > 0).map(
+    (t) => ({ type: t, label: ISSUE_TYPE_LABELS[t], count: counts.get(t) ?? 0 }),
+  );
+}
+
 export function validateRoutineEntries(
   entries: Array<RoutineEntry & { matchStatus?: string }>,
 ): RoutineValidationReport {
@@ -64,14 +136,14 @@ export function validateRoutineEntries(
       issues.push({
         type: "invalid_time",
         severity: "error",
-        message: `invalid time "${e.startTime}–${e.endTime}" for ${e.batchLabel} section ${e.section} (${e.dayName} slot ${e.slotIndex + 1})`,
+        message: `invalid time "${e.startTime}–${e.endTime}" for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     } else if (e.endTime <= e.startTime) {
       issues.push({
         type: "invalid_time",
         severity: "error",
-        message: `end time ${e.endTime} is not after start time ${e.startTime} for ${e.batchLabel} section ${e.section} (${e.dayName} slot ${e.slotIndex + 1})`,
+        message: `end time ${e.endTime} is not after start time ${e.startTime} for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     }
@@ -82,28 +154,28 @@ export function validateRoutineEntries(
       issues.push({
         type: "unknown_course",
         severity: "error",
-        message: `unknown course short form "${e.courseShortForm}" (${e.batchLabel} section ${e.section}, ${e.dayName} slot ${e.slotIndex + 1})`,
+        message: `unknown course short form "${e.courseShortForm}" (${describeBatchSection(e)}, ${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     } else if (status === "unknown_faculty") {
       issues.push({
         type: "unknown_faculty",
         severity: "error",
-        message: `unknown faculty short form "${e.facultyShortForm}" (${e.batchLabel} section ${e.section}, ${e.dayName} slot ${e.slotIndex + 1})`,
+        message: `unknown faculty short form "${e.facultyShortForm}" (${describeBatchSection(e)}, ${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     } else if (status === "missing_batch_section") {
       issues.push({
         type: "missing_batch_section",
         severity: "error",
-        message: `batch ${e.batchNo} section ${e.section} not found (${e.dayName} slot ${e.slotIndex + 1})`,
+        message: `${describeBatchSection(e) === "batch and section not resolved" ? "batch and section not resolved" : `batch ${e.batchNo} section ${e.section} not found`} (${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     } else if (status === "ambiguous") {
       issues.push({
         type: "ambiguous",
         severity: "warning",
-        message: `ambiguous extraction for ${e.batchLabel} section ${e.section} (${e.dayName} slot ${e.slotIndex + 1}): "${e.rawCourse}"`,
+        message: `ambiguous extraction for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): "${e.rawCourse}"`,
         entryIndexes: [i],
       });
     }
@@ -143,7 +215,7 @@ export function validateRoutineEntries(
 
   reportGroup(byKey, "duplicate", "error", (idxs) => {
     const e = entries[idxs[0]];
-    return `duplicate entry: ${e.batchLabel} section ${e.section} appears ${idxs.length}x on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime})`;
+    return `duplicate entry: ${describeBatchSection(e)} appears ${idxs.length}x on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime})`;
   });
   // Room double-booking: same room+time, different courses. Entries that
   // agree on course (a joint class across sections) are one class.
@@ -155,7 +227,7 @@ export function validateRoutineEntries(
     issues.push({
       type: "overlap_room",
       severity: "error",
-      message: `room ${e.room} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${entries[i].batchLabel} ${entries[i].section} (${entries[i].courseShortForm})`).join(", ")}`,
+      message: `room ${e.room} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm})`).join(", ")}`,
       entryIndexes: indexes,
     });
   }
@@ -170,7 +242,7 @@ export function validateRoutineEntries(
     issues.push({
       type: "overlap_faculty",
       severity: "error",
-      message: `faculty ${e.facultyShortForm} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${entries[i].batchLabel} ${entries[i].section} (${entries[i].courseShortForm}, ${entries[i].room})`).join(", ")}`,
+      message: `faculty ${e.facultyShortForm} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm}, ${entries[i].room})`).join(", ")}`,
       entryIndexes: indexes,
     });
   }

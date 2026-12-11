@@ -26,6 +26,7 @@ import {
   resumeExtractionJob,
   type ExtractionJobStatus,
 } from "@/lib/jobs/extraction-jobs-client";
+import { pairingNoteVisible } from "@/lib/results/pairing-display";
 
 function matchBadge(status: string): string {
   switch (status) {
@@ -41,8 +42,8 @@ function matchBadge(status: string): string {
 /**
  * Result Admin (Phase 2 Stage B): upload an official semester Result
  * PDF → background OCR extraction, one page at a time with progress
- * (about 30 seconds per page — the full 14-page sheet takes minutes
- * and never blocks the request) → preview records with match status
+ * (about a minute per page — the full 14-page sheet takes over ten
+ * minutes and never blocks the request) → preview records with match status
  * and OCR confidence → Admin correction of ambiguous/unknown records
  * → validation → publish (retakes are new attempts, never overwrites;
  * previous semesters are never erased) → CGPA finalisation, blocked
@@ -325,7 +326,7 @@ export function AdminResultsPage() {
       <section className="rounded-xl border border-line bg-surface p-5">
         <h2 className="type-sm font-medium text-fg">Upload a Result PDF</h2>
         <p className="mt-1 type-xs text-muted">
-          The results are read from the PDF, which takes about 30 seconds
+          The results are read from the PDF, which takes about a minute
           per page. This page shows the progress. If reading fails, the
           reason is shown here and nothing is saved.
         </p>
@@ -496,11 +497,11 @@ export function AdminResultsPage() {
                         </div>
                       ) : null}
                     </div>
-                  ) : (
+                  ) : pairingNoteVisible(preview.upload.status, jobState, false) ? (
                     <p className="mt-2 type-sm text-muted">
                       No page-pairing report — this upload was extracted before pairing was added. Re-run extraction to generate one.
                     </p>
-                  )}
+                  ) : null}
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">

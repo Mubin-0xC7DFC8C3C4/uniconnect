@@ -90,9 +90,24 @@ export function createSqlRoutineDb(
 
 export interface RoutineMatchSummary {
   total: number;
+  /** Entries whose primary match status is `matched`. */
   matched: number;
+  /**
+   * Entries whose course short form did not resolve. Counted
+   * independently of the other categories: one entry can carry
+   * several unresolved references at once (its notes list them
+   * all), so these counts are NOT a partition of `total` — they
+   * are "entries with this problem", and they must agree with the
+   * per-entry notes. (Live 2026-12-11: every entry had an unknown
+   * course AND an unknown faculty AND a missing batch/section,
+   * while the summary said "0 unknown faculty · 0 missing
+   * batch/section" because it counted only each entry's FIRST
+   * failure.)
+   */
   unknownCourse: number;
+  /** Entries whose faculty short form did not resolve (see above). */
   unknownFaculty: number;
+  /** Entries whose batch/section did not resolve (see above). */
   missingBatchSection: number;
   ambiguous: number;
 }
@@ -198,17 +213,17 @@ export async function matchRoutineEntries(
       notes.push("matched on course/faculty/batch/section; offering must be created before publishing");
     }
 
-    summary[
-      status === "matched"
-        ? "matched"
-        : status === "unknown_course"
-          ? "unknownCourse"
-          : status === "unknown_faculty"
-            ? "unknownFaculty"
-            : status === "missing_batch_section"
-              ? "missingBatchSection"
-              : "ambiguous"
-    ] += 1;
+    // The primary status is the FIRST failure (it drives the
+    // validator's one issue per entry and the publish guard). The
+    // summary counts every unresolved reference independently, so
+    // it agrees with the notes below, which list them all.
+    // (The matcher never produces an "ambiguous" status, so that
+    // count stays 0 — the validator's ambiguous issue only fires
+    // for entries handed to it with that status.)
+    if (status === "matched") summary.matched += 1;
+    if (!course) summary.unknownCourse += 1;
+    if (e.facultyShortForm && !faculty) summary.unknownFaculty += 1;
+    if (!batch || !section) summary.missingBatchSection += 1;
     out.push({
       ...e,
       matchStatus: status,
