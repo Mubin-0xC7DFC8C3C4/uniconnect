@@ -8,15 +8,22 @@ import {
   ID_IMAGE_RETENTION_DAYS,
   LocalStorageAdapter,
   MAX_ID_IMAGE_BYTES,
+  MAX_PDF_BYTES,
+  PDF_CONTENT_TYPE,
   R2StorageAdapter,
   SupabaseStorageAdapter,
   detectImageContentType,
+  detectPdfContentType,
+  detectStoredContentType,
   findPurgeableIdImages,
   getStorage,
   purgeExpiredIdImages,
+  resolveStoredContentType,
   retentionCutoff,
   sha256Hex,
   validateIdImage,
+  validatePdf,
+  validateUpload,
   type RetentionDb,
 } from "./storage.server.ts";
 
@@ -25,6 +32,7 @@ const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2
 const WEBP = new Uint8Array([
   0x52, 0x49, 0x46, 0x46, 4, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 1, 2,
 ]);
+const PDF = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
 const NOT_AN_IMAGE = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
 
 describe("detectImageContentType", () => {
@@ -68,6 +76,65 @@ describe("validateIdImage", () => {
   });
 });
 
+describe("detectPdfContentType", () => {
+  it("detects %PDF magic bytes and returns null otherwise", () => {
+    assert.equal(detectPdfContentType(PDF), "application/pdf");
+    assert.equal(detectPdfContentType(JPEG), null);
+    assert.equal(detectPdfContentType(new Uint8Array(0)), null);
+  });
+});
+
+describe("validatePdf", () => {
+  it("accepts a valid PDF", () => {
+    validatePdf(PDF, "application/pdf");
+    assert.equal(PDF_CONTENT_TYPE, "application/pdf");
+  });
+
+  it("rejects empty and oversize bodies", () => {
+    assert.throws(() => validatePdf(new Uint8Array(0), "application/pdf"), /empty/);
+    assert.throws(
+      () => validatePdf(new Uint8Array(MAX_PDF_BYTES + 1), "application/pdf"),
+      /exceeds/,
+    );
+  });
+
+  it("rejects non-PDF types and non-PDF bytes", () => {
+    assert.throws(() => validatePdf(PDF, "image/png"), /Unsupported PDF content type/);
+    assert.throws(() => validatePdf(JPEG, "application/pdf"), /does not match the PDF format/);
+  });
+});
+
+describe("validateUpload", () => {
+  it("dispatches images to the image validator and PDFs to the PDF validator", () => {
+    validateUpload(JPEG, "image/jpeg");
+    validateUpload(PDF, "application/pdf");
+  });
+
+  it("rejects unknown types and cross-type bytes", () => {
+    assert.throws(() => validateUpload(PNG, "image/gif"), /Unsupported/);
+    // PDF bytes declared as an image: the image validator rejects them.
+    assert.throws(() => validateUpload(PDF, "image/png"), /known image format/);
+    // Image bytes declared as a PDF: the PDF validator rejects them.
+    assert.throws(() => validateUpload(PNG, "application/pdf"), /does not match the PDF format/);
+  });
+});
+
+describe("detectStoredContentType / resolveStoredContentType", () => {
+  it("detects images and PDFs from magic bytes", () => {
+    assert.equal(detectStoredContentType(PNG), "image/png");
+    assert.equal(detectStoredContentType(PDF), "application/pdf");
+    assert.equal(detectStoredContentType(new Uint8Array([1, 2, 3])), null);
+  });
+
+  it("trusts a known response header, otherwise falls back to magic bytes", () => {
+    assert.equal(resolveStoredContentType("application/pdf", PDF), "application/pdf");
+    assert.equal(resolveStoredContentType("image/jpeg", JPEG), "image/jpeg");
+    assert.equal(resolveStoredContentType(null, PDF), "application/pdf");
+    assert.equal(resolveStoredContentType("application/octet-stream", PNG), "image/png");
+    assert.equal(resolveStoredContentType(null, new Uint8Array([1, 2, 3])), null);
+  });
+});
+
 describe("LocalStorageAdapter", () => {
   it("round-trips put/exists/delete and reports size + SHA-256", async () => {
     const root = await mkdtemp(join(tmpdir(), "uniconnect-storage-"));
@@ -97,6 +164,30 @@ describe("LocalStorageAdapter", () => {
       assert.deepEqual(got.body, PNG);
       assert.equal(got.contentType, "image/png");
       await assert.rejects(adapter.get("user-1/missing.png"), /ENOENT/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("round-trips a routine/result PDF via put/get", async () => {
+    const root = await mkdtemp(join(tmpdir(), "uniconnect-storage-"));
+    try {
+      const adapter = new LocalStorageAdapter(root);
+      const result = await adapter.put("routine-uploads/u1/routine.pdf", PDF, "application/pdf");
+      assert.equal(result.key, "routine-uploads/u1/routine.pdf");
+      assert.equal(result.byteSize, PDF.byteLength);
+      const got = await adapter.get("routine-uploads/u1/routine.pdf");
+      assert.deepEqual(got.body, PDF);
+      assert.equal(got.contentType, "application/pdf");
+      // Cross-type bytes are rejected on put, never stored.
+      await assert.rejects(
+        adapter.put("routine-uploads/u2/routine.pdf", JPEG, "application/pdf"),
+        /does not match the PDF format/,
+      );
+      await assert.rejects(
+        adapter.put("user-1/front.png", PDF, "image/png"),
+        /known image format/,
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

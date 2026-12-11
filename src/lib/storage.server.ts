@@ -1,9 +1,13 @@
 /**
- * Object storage for private ID card images — server-only.
+ * Object storage for private ID card images and routine/result PDFs —
+ * server-only.
  *
  * Contract (shared with the other registration streams):
- * - Images are validated before storage: JPEG/PNG/WebP only, magic-byte
- *   checked against the declared content type, 1 byte .. 5 MiB.
+ * - Uploads are validated before storage by content type: ID images
+ *   JPEG/PNG/WebP only, magic-byte checked against the declared type,
+ *   1 byte .. 5 MiB; routine/result PDFs `application/pdf` only,
+ *   `%PDF` magic checked, 1 byte .. 30 MiB (callers enforce tighter
+ *   caps). See `validateUpload`.
  * - Only the storage key, byte size and SHA-256 hex are persisted in the
  *   database (see migrations/0002_registration.sql, id_documents). Image
  *   bytes, base64 and signed URLs are NEVER logged or stored in the DB.
@@ -120,6 +124,94 @@ export function sha256Hex(body: Uint8Array): string {
   return createHash("sha256").update(body).digest("hex");
 }
 
+// ---------------------------------------------------------------------------
+// PDF uploads (routine + result PDFs — the only non-image content storage
+// accepts). The generic `put` below validates by content type, so a PDF
+// must never be forced through the ID-image validator (that rejected
+// `application/pdf` and broke routine/result upload end to end).
+// ---------------------------------------------------------------------------
+
+/** The only non-image content type storage accepts: routine/result PDFs. */
+export const PDF_CONTENT_TYPE = "application/pdf" as const;
+
+/**
+ * Maximum PDF size: 30 MiB — the largest caller cap (results 30 MiB,
+ * routine 20 MiB). Callers enforce their own tighter limits; the
+ * storage-level cap only guards against unbounded uploads.
+ */
+export const MAX_PDF_BYTES = 30 * 1024 * 1024;
+
+const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46]; // "%PDF"
+
+/** Detect a PDF from its magic bytes, or null when unrecognised. */
+export function detectPdfContentType(
+  body: Uint8Array,
+): "application/pdf" | null {
+  const startsWith = PDF_MAGIC.every((byte, i) => body[i] === byte);
+  return startsWith ? PDF_CONTENT_TYPE : null;
+}
+
+/**
+ * Validate a routine/result PDF upload. Throws on empty/oversize bodies,
+ * a non-PDF content type, or magic bytes that are not `%PDF` (e.g. a
+ * renamed executable).
+ */
+export function validatePdf(body: Uint8Array, contentType: string): void {
+  if (body.byteLength === 0) {
+    throw new Error("PDF is empty");
+  }
+  if (body.byteLength > MAX_PDF_BYTES) {
+    throw new Error(`PDF exceeds the ${MAX_PDF_BYTES} byte limit`);
+  }
+  if (contentType !== PDF_CONTENT_TYPE) {
+    throw new Error(`Unsupported PDF content type: ${contentType}`);
+  }
+  if (detectPdfContentType(body) === null) {
+    throw new Error("PDF content does not match the PDF format");
+  }
+}
+
+/**
+ * Validate any storage upload by content type: ID images (JPEG/PNG/WebP)
+ * via `validateIdImage`, routine/result PDFs via `validatePdf`. Anything
+ * else is rejected. Callers (registration, routine upload, result upload)
+ * pick the content type; the adapter never guesses the kind from the key.
+ */
+export function validateUpload(body: Uint8Array, contentType: string): void {
+  if (contentType === PDF_CONTENT_TYPE) {
+    validatePdf(body, contentType);
+    return;
+  }
+  validateIdImage(body, contentType);
+}
+
+/** Detect a stored object's content type from its magic bytes (image or PDF). */
+export function detectStoredContentType(
+  body: Uint8Array,
+): AllowedIdImageContentType | "application/pdf" | null {
+  return detectImageContentType(body) ?? detectPdfContentType(body);
+}
+
+/**
+ * Resolve a downloaded object's content type. A response header is only
+ * trusted when it names a known type (image or PDF); otherwise the magic
+ * bytes decide. Returns null when neither identifies a known format.
+ */
+export function resolveStoredContentType(
+  headerType: string | null | undefined,
+  body: Uint8Array,
+): AllowedIdImageContentType | "application/pdf" | null {
+  if (
+    headerType === PDF_CONTENT_TYPE ||
+    (ALLOWED_ID_IMAGE_CONTENT_TYPES as readonly string[]).includes(
+      headerType ?? "",
+    )
+  ) {
+    return headerType as AllowedIdImageContentType | "application/pdf";
+  }
+  return detectStoredContentType(body);
+}
+
 /** Reject keys that could escape the storage root (absolute, `..`, `\`). */
 export function assertSafeStorageKey(key: string): void {
   if (!key || key.startsWith("/") || key.includes("\\")) {
@@ -159,7 +251,7 @@ export class LocalStorageAdapter implements StorageAdapter {
     body: Uint8Array,
     contentType: string,
   ): Promise<{ key: string; byteSize: number; sha256Hex: string }> {
-    validateIdImage(body, contentType);
+    validateUpload(body, contentType);
     const path = this.resolveKey(key);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, body);
@@ -170,10 +262,11 @@ export class LocalStorageAdapter implements StorageAdapter {
     const path = this.resolveKey(key);
     const body = await readFile(path);
     // Content type is re-derived from the magic bytes, never trusted from
-    // the filename — the bytes on disk are the authority.
-    const contentType = detectImageContentType(body);
+    // the filename — the bytes on disk are the authority. Images and
+    // routine/result PDFs are both recognised here.
+    const contentType = detectStoredContentType(body);
     if (!contentType) {
-      throw new Error("Stored ID image content does not match a known image format");
+      throw new Error("Stored content does not match a known image or PDF format");
     }
     return { body: new Uint8Array(body), contentType };
   }
@@ -343,7 +436,7 @@ export class R2StorageAdapter implements StorageAdapter {
     body: Uint8Array,
     contentType: string,
   ): Promise<{ key: string; byteSize: number; sha256Hex: string }> {
-    validateIdImage(body, contentType);
+    validateUpload(body, contentType);
     const hash = sha256Hex(body);
     const res = await this.signedFetch("PUT", key, { body, contentType });
     if (!res.ok) {
@@ -362,12 +455,9 @@ export class R2StorageAdapter implements StorageAdapter {
     }
     const body = new Uint8Array(await res.arrayBuffer());
     const headerType = res.headers.get("content-type")?.split(";")[0]?.trim();
-    const contentType =
-      (ALLOWED_ID_IMAGE_CONTENT_TYPES as readonly string[]).includes(headerType ?? "")
-        ? (headerType as AllowedIdImageContentType)
-        : detectImageContentType(body);
+    const contentType = resolveStoredContentType(headerType, body);
     if (!contentType) {
-      throw new Error("Stored ID image content does not match a known image format");
+      throw new Error("Stored content does not match a known image or PDF format");
     }
     return { body, contentType };
   }
@@ -514,7 +604,7 @@ export class SupabaseStorageAdapter implements StorageAdapter {
     body: Uint8Array,
     contentType: string,
   ): Promise<{ key: string; byteSize: number; sha256Hex: string }> {
-    validateIdImage(body, contentType);
+    validateUpload(body, contentType);
     const hash = sha256Hex(body);
     const res = await this.supabaseFetch(this.objectUrl(key), {
       method: "POST",
@@ -549,12 +639,9 @@ export class SupabaseStorageAdapter implements StorageAdapter {
     // Content type is re-derived from the magic bytes when the response
     // header is absent or untrusted — the bytes are the authority,
     // mirroring the R2 adapter.
-    const contentType =
-      (ALLOWED_ID_IMAGE_CONTENT_TYPES as readonly string[]).includes(headerType ?? "")
-        ? (headerType as AllowedIdImageContentType)
-        : detectImageContentType(body);
+    const contentType = resolveStoredContentType(headerType, body);
     if (!contentType) {
-      throw new Error("Stored ID image content does not match a known image format");
+      throw new Error("Stored content does not match a known image or PDF format");
     }
     return { body, contentType };
   }

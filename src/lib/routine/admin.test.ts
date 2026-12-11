@@ -9,8 +9,12 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createTestPglite, type TestPglite } from "../test-pglite.ts";
 import type { DbPort } from "../registration/register.server.ts";
+import { LocalStorageAdapter } from "../storage.server.ts";
 import { createSqlRoutineDb } from "./match.server.ts";
 import {
   correctRoutineEntryImpl,
@@ -120,6 +124,43 @@ describe("routine admin against the real PDF", () => {
     assert.equal(preview.validation.publishable, false);
     await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     await t.pg.close();
+  });
+
+  it("uploads + extracts the real PDF through the REAL storage adapter (no fake)", { timeout: 120000 }, async (tt) => {
+    if (!existsSync(ROUTINE_PDF)) {
+      tt.skip("real Routine PDF not present");
+      return;
+    }
+    // Regression: the storage adapters used to validate every upload as an
+    // ID image and rejected `application/pdf`, so routine upload failed
+    // end to end even though the fake-storage tests passed.
+    const root = await mkdtemp(join(tmpdir(), "uniconnect-routine-storage-"));
+    try {
+      const storage = new LocalStorageAdapter(root);
+      const pdf = readFileSync(ROUTINE_PDF);
+      const { uploadId } = await createRoutineUploadImpl(
+        ADMIN,
+        { filename: "routine.pdf", base64: pdf.toString("base64"), academicSessionId: "as1" },
+        { db, storage },
+      );
+      assert.equal(await storage.exists(`routine-uploads/${uploadId}/routine.pdf`), true);
+      const started = await startRoutineExtractionImpl(ADMIN, uploadId, {
+        db,
+        storage,
+        routineDb: createSqlRoutineDb(async () => t.sql),
+      });
+      assert.equal(started.status, "processing");
+      let preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
+      for (let i = 0; i < 30 && preview.upload.status === "processing"; i += 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
+      }
+      assert.equal(preview.upload.status, "extracted");
+      assert.equal(preview.entries.length, 600);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await t.pg.close();
+    }
   });
 });
 

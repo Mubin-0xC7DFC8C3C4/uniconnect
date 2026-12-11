@@ -225,10 +225,35 @@ describe("SupabaseStorageAdapter — behaviour", () => {
         await assert.rejects(adapter().get(KEY), /Supabase object not found/);
       },
     );
+    // Truly unrecognised bytes (not an image, not a PDF).
     await withStubbedFetch(
-      () => new Response(NOT_AN_IMAGE, { status: 200 }),
+      () => new Response(new Uint8Array([0x01, 0x02, 0x03, 0x04]), { status: 200 }),
       async () => {
-        await assert.rejects(adapter().get(KEY), /known image format/);
+        await assert.rejects(adapter().get(KEY), /known image or PDF format/);
+      },
+    );
+  });
+
+  it("get returns application/pdf for stored PDF bytes", async () => {
+    const PDF = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+    await withStubbedFetch(
+      () => new Response(PDF, { status: 200 }),
+      async () => {
+        const got = await adapter().get(KEY);
+        assert.deepEqual(got.body, PDF);
+        assert.equal(got.contentType, "application/pdf");
+      },
+    );
+    // A PDF header is trusted, matching the image-header behaviour.
+    await withStubbedFetch(
+      () =>
+        new Response(PDF, {
+          status: 200,
+          headers: { "content-type": "application/pdf" },
+        }),
+      async () => {
+        const got = await adapter().get(KEY);
+        assert.equal(got.contentType, "application/pdf");
       },
     );
   });
