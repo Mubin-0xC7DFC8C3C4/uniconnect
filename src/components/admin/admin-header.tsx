@@ -94,9 +94,7 @@ export function AdminHeader({ currentTab, onTabChange, pendingReviewCount, activ
               </span>
             </div>
             <p className="type-xs text-muted">
-              Real registrar records from the university database — every
-              count, queue and action here reads from and writes to real
-              tables.
+              Real registrar records — everything here is live.
             </p>
           </div>
         </div>

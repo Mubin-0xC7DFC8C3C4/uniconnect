@@ -17,7 +17,6 @@ import {
   type RoutinePreview,
   type RoutineUploadRow,
 } from "@/lib/routine/routine-client";
-import { fetchAcademicRecords } from "@/lib/admin/control-center";
 import {
   fetchExtractionJobStatus,
   resumeExtractionJob,
@@ -54,8 +53,6 @@ export function AdminRoutinePage() {
   const [uploads, setUploads] = useState<RoutineUploadRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [sessions, setSessions] = useState<{ id: string; name: string }[]>([]);
-  const [sessionId, setSessionId] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -93,9 +90,6 @@ export function AdminRoutinePage() {
 
   useEffect(() => {
     void loadUploads();
-    fetchAcademicRecords("session")
-      .then((res) => setSessions(res.items.map((s) => ({ id: String(s.id), name: String(s.name) }))))
-      .catch(() => undefined);
   }, [loadUploads]);
 
   const loadJob = useCallback(async (id: string) => {
@@ -166,8 +160,8 @@ export function AdminRoutinePage() {
     setUploading(true);
     try {
       const base64 = await fileToBase64(file);
-      const { uploadId } = await uploadRoutinePdf(file.name, base64, sessionId || null);
-      toast.success("Routine uploaded — extraction started.");
+      const { uploadId } = await uploadRoutinePdf(file.name, base64);
+      toast.success("Routine uploaded — reading has started.");
       setFile(null);
       await loadUploads();
       setSelectedId(uploadId);
@@ -184,7 +178,7 @@ export function AdminRoutinePage() {
     setResuming(true);
     try {
       await resumeExtractionJob("routine", id);
-      toast.success("Extraction resumed — running from the start.");
+      toast.success("Reading resumed — starting from the beginning.");
       void loadPreview(id);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not resume extraction.");
@@ -282,23 +276,10 @@ export function AdminRoutinePage() {
       <section className="rounded-xl border border-line bg-surface p-5">
         <h2 className="type-sm font-medium text-fg">Upload a Routine PDF</h2>
         <p className="mt-1 type-xs text-muted">
-          The original PDF is kept as the official source. Routine
-          extraction is pure JavaScript (pdfjs-dist) — no server binary
-          is needed. If extraction fails, the job reports the reason and
-          nothing is extracted.
+          The routine is read from the PDF. If reading fails, the reason is
+          shown here and nothing is saved.
         </p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
-          <label className="block flex-1">
-            <span className="type-label">Academic session</span>
-            <select
-              value={sessionId}
-              onChange={(e) => setSessionId(e.target.value)}
-              className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none"
-            >
-              <option value="">No session (entries cannot be published)</option>
-              {sessions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </label>
           <label className="block flex-1">
             <span className="type-label">Routine PDF</span>
             <input
@@ -380,7 +361,7 @@ export function AdminRoutinePage() {
                 ) : null}
                 {isStalled ? (
                   <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
-                    Extraction stalled — the server stopped during the run. No records were published. Resume to re-run the extraction from the start.
+                    Reading stalled — it stopped part-way through. No records were published. Resume to start again.
                   </p>
                 ) : null}
                 {extractError ? (
@@ -595,7 +576,7 @@ export function AdminRoutinePage() {
         open={correcting !== null}
         onOpenChange={(open) => { if (!open) setCorrecting(null); }}
         title="Correct routine entry"
-        description="The corrected short forms are re-matched against the academic database — an entry only becomes matched when the course, faculty and batch/section really exist."
+        description="A correction only takes effect when the course, faculty and batch/section exist."
       >
         <div className="space-y-4">
           <label className="block"><span className="type-label">Course short form</span>
@@ -634,7 +615,7 @@ export function AdminRoutinePage() {
               <input value={newRoom} onChange={(e) => setNewRoom(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. 504" />
             </label>
           ) : (
-            <p className="type-sm text-muted">The class entry is removed from this upload. The original PDF is kept as the official source, and the removal is recorded in the audit log.</p>
+            <p className="type-sm text-muted">The class entry is removed from this upload. The removal is recorded in the audit log.</p>
           )}
           <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
             <input value={conflictReason} onChange={(e) => setConflictReason(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />

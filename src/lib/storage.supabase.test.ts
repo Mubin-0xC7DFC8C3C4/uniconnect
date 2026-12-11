@@ -345,6 +345,82 @@ describe("SupabaseStorageAdapter — behaviour", () => {
     );
   });
 
+  it("put surfaces the Supabase error body, not just the status", async () => {
+    // Regression (2026-12-11, routine PDF upload): the adapter threw a
+    // bare "Supabase upload failed (HTTP 400)" while Supabase's body
+    // carried the real reason — "mime type application/pdf is not
+    // supported". The body is what makes a 400 diagnosable, so it must
+    // be part of the thrown error.
+    const mimeBody = JSON.stringify({
+      statusCode: "415",
+      error: "invalid_mime_type",
+      message: "mime type application/pdf is not supported",
+      code: "InvalidMimeType",
+    });
+    await withStubbedFetch(
+      () => new Response(mimeBody, { status: 400 }),
+      async () => {
+        await assert.rejects(
+          adapter().put(KEY, JPEG, "image/jpeg"),
+          /Supabase upload failed \(HTTP 400\): .*mime type application\/pdf is not supported/,
+        );
+      },
+    );
+  });
+
+  it("routine PDF upload through the real adapter path, against a faithful Supabase bucket stub", async () => {
+    // Faithful reproduction of the 2026-12-11 production failure: the
+    // stub enforces a bucket's allowed-MIME list exactly like Supabase
+    // Storage does (HTTP 400 + the real InvalidMimeType body for a
+    // disallowed type, 200 otherwise). The adapter sends the same
+    // request the routine upload sends (POST, application/pdf,
+    // apikey-only, x-upsert) — only the transport is stubbed.
+    const PDF = new Uint8Array([
+      0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3,
+    ]);
+    const ROUTINE_KEY =
+      "routine-uploads/11111111-2222-3333-4444-555555555555/CSE_DAY__Routine_-_Autumn_2026.pdf";
+    const mimeBody = (contentType: string): string =>
+      JSON.stringify({
+        statusCode: "415",
+        error: "invalid_mime_type",
+        message: `mime type ${contentType} is not supported`,
+        code: "InvalidMimeType",
+      });
+    const bucketStub = (allowed: string[]) =>
+      withStubbedFetch(
+        (_url, init) => {
+          const headers = init.headers as Record<string, string>;
+          const contentType = headers["content-type"] ?? "";
+          if (!allowed.includes(contentType)) {
+            return new Response(mimeBody(contentType), { status: 400 });
+          }
+          return new Response(
+            JSON.stringify({ Key: `${BUCKET}/${ROUTINE_KEY}` }),
+            { status: 200 },
+          );
+        },
+        async (seen) => {
+          const result = await adapter().put(ROUTINE_KEY, PDF, "application/pdf");
+          assert.equal(result.key, ROUTINE_KEY);
+          assert.equal(result.byteSize, PDF.byteLength);
+          assert.equal(seen.length, 1);
+          assert.equal(seen[0].init.method, "POST");
+          assert.equal(seen[0].headers["content-type"], "application/pdf");
+          assert.equal(seen[0].headers["x-upsert"], "true");
+          assertApikeyOnly(seen[0].headers);
+        },
+      );
+    // The production bucket before the 2026-12-11 fix allowed images
+    // only: the routine PDF is rejected with the exact live error.
+    await assert.rejects(
+      bucketStub(["image/jpeg", "image/png", "image/webp"]),
+      /Supabase upload failed \(HTTP 400\): .*mime type application\/pdf is not supported/,
+    );
+    // The fixed bucket (images + application/pdf) accepts the same call.
+    await bucketStub(["image/jpeg", "image/png", "image/webp", "application/pdf"]);
+  });
+
   it("rejects .. and leading-slash keys on every method", async () => {
     const a = adapter();
     // No fetch call should ever be attempted for an unsafe key.

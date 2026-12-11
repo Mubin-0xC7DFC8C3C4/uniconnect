@@ -26,9 +26,8 @@ export function fetchRoutineUploads(): Promise<{ uploads: RoutineUploadRow[] }> 
 export function uploadRoutinePdf(
   filename: string,
   base64: string,
-  academicSessionId?: string | null,
 ): Promise<{ uploadId: string }> {
-  return createRoutineUploadFn({ data: { filename, base64, academicSessionId: academicSessionId ?? null } });
+  return createRoutineUploadFn({ data: { filename, base64 } });
 }
 
 export function startRoutineExtraction(uploadId: string): Promise<{ uploadId: string; status: string }> {

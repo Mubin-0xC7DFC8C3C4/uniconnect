@@ -189,8 +189,8 @@ review).
   (expect zero policy rows; expect `public = false` for the bucket).
 - **Steps:**
   1. Owner confirms in the Supabase dashboard that bucket
-     `student-id-images` exists, is private, 5 MB maximum,
-     JPEG/PNG/WebP only.
+     `student-id-images` exists, is private, 30 MB maximum,
+     JPEG/PNG/WebP + PDF (`application/pdf`).
   2. Owner verifies the RLS zero-policy state with the SQL in
      `docs/SUPABASE_STORAGE.md`.
   3. Owner sets `SUPABASE_SECRET_KEY` as the Worker secret

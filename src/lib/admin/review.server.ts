@@ -106,6 +106,7 @@ import {
 } from "@/lib/registration/activation.server";
 import { ID_IMAGE_URL_TTL_SECONDS } from "@/lib/storage.server";
 import { warnIfReasonContainsPii } from "./audit-metadata.ts";
+import { reviewSearchClause } from "./review-search.ts";
 import {
   decisionToStatus,
   isAdminRole,
@@ -457,11 +458,15 @@ function scopeWhere(
     conditions.push(`vr.status = $${params.length}`);
   }
   if (q) {
-    params.push(`%${q}%`);
-    const p = params.length;
-    conditions.push(
-      `(sp.full_name ilike $${p} or sp.student_id ilike $${p} or sp.personal_email ilike $${p} or sp.department ilike $${p})`,
-    );
+    // Dash normalisation (2026-12-11): the clause matches the raw
+    // query against the text columns AND the normalised query against
+    // the SQL-side normalised student_id, so searching "232-999-111"
+    // finds the stored "232999111". See ./review-search.ts.
+    const clause = reviewSearchClause(q, params.length + 1);
+    if (clause) {
+      params.push(...clause.params);
+      conditions.push(clause.condition);
+    }
   }
   return { text: conditions.length ? `where ${conditions.join(" and ")}` : "", params };
 }

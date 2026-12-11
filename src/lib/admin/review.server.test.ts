@@ -726,3 +726,25 @@ describe("decideApplicationImpl — enrollment is created by the approval transa
   });
 });
 
+
+// ── (10) Applications search — dash normalisation (2026-12-11) ──────────────
+// Source pin — `review.server.ts` cannot be imported under node:test (the
+// `@/` alias). The clause itself is unit-tested behaviourally in
+// `review-search.test.ts`; this pin only proves `scopeWhere` wires it in
+// (and that the raw student_id ilike was not dropped for legacy dashed IDs).
+describe("scopeWhere — search normalises dashes (source pin, 2026-12-11)", () => {
+  it("scopeWhere delegates the search to reviewSearchClause", () => {
+    assert.ok(
+      reviewServerSrc.includes("reviewSearchClause(q, params.length + 1)"),
+      "scopeWhere must build the search clause via reviewSearchClause",
+    );
+    assert.ok(
+      reviewServerSrc.includes('import { reviewSearchClause } from "./review-search.ts"'),
+      "review.server.ts must import reviewSearchClause from ./review-search.ts",
+    );
+    assert.ok(
+      reviewServerSrc.includes("params.push(...clause.params)"),
+      "scopeWhere must push the clause params (raw + normalised)",
+    );
+  });
+});

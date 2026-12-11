@@ -296,7 +296,7 @@ export function AdminStudents() {
 
             <section>
               <h3 className="type-sm font-medium text-fg">ID card images</h3>
-              <p className="mt-1 type-xs text-muted">Viewed through the audited admin endpoint; the view is logged. Images expire and must not be shared.</p>
+              <p className="mt-1 type-xs text-muted">This view is logged. Images expire and must not be shared.</p>
               <div className="mt-2 flex gap-2">
                 <Button variant="secondary" className="h-9 px-3 text-xs" disabled={idImageLoading || selected.documents.length === 0} onClick={() => void viewIdImage("front")}>View front</Button>
                 <Button variant="secondary" className="h-9 px-3 text-xs" disabled={idImageLoading || selected.documents.length === 0} onClick={() => void viewIdImage("back")}>View back</Button>

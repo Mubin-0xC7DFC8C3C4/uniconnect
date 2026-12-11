@@ -88,9 +88,12 @@ async function publishWithEntries(
 ): Promise<{ uploadId: string; versionNo: number }> {
   const { uploadId } = await createRoutineUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session is set by extraction (Autumn 2026 -> as1);
+  // these tests bypass extraction, so they link it directly.
+  await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
   await t.pg.exec(entriesSql.replaceAll("UPLOAD", uploadId));
   const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
   return { uploadId, versionNo: published.versionNo };

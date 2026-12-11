@@ -148,4 +148,33 @@ describe("result matching gaps (Phase 2D)", () => {
     assert.equal(records[0].gradePoint, null);
     assert.equal(records[0].matchStatus, "inconsistent");
   });
+
+  it("matches a dashed PDF student ID against the normalised stored ID (2026-12-11)", async () => {
+    // Production scenario: registration stores the ID normalised
+    // (232999101) while the result PDF prints it dashed
+    // (232-999-101). Both must resolve to the same profile.
+    await pg.exec(
+      `insert into "user"(id,name,email,"emailVerified") values
+         ('stu-norm','Student Normalised','snorm@e2e-test.example',true);
+       insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
+         values ('stu-norm','Student Normalised','01000000009','snorm@e2e-test.example','232999101')`,
+    );
+    const db = createSqlResultDb(() => Promise.resolve(sql));
+    const { records, summary } = await matchResultRecords(
+      [
+        record({ studentIdRaw: "232-999-101" }),
+        record({ studentIdRaw: "232 999 101", courseCodeRaw: "CSE-238" }),
+        // Dashed stored ID (legacy seed) still matches a normalised input.
+        record({ studentIdRaw: "232115001", courseCodeRaw: "CSE-238" }),
+      ],
+      db,
+      { semesterId: "sem1", academicSessionId: "as1" },
+    );
+    assert.equal(summary.matched, 3);
+    assert.equal(summary.unknownStudent, 0);
+    assert.equal(records[0].matchStatus, "matched");
+    assert.equal(records[0].studentUserId, "stu-norm");
+    assert.equal(records[1].studentUserId, "stu-norm");
+    assert.equal(records[2].studentUserId, "stu-60");
+  });
 });

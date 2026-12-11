@@ -97,9 +97,11 @@ function fakeStorage(): RoutineStorage {
 async function makeUpload(entrySql: string): Promise<string> {
   const { uploadId } = await createRoutineUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session is set by extraction; this test bypasses it, so it links as1 directly.
+  await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
   await t.pg.exec(entrySql.replaceAll("UPLOAD", uploadId));
   return uploadId;
 }

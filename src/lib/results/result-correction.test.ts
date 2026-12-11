@@ -119,9 +119,12 @@ interface Rec {
 async function makeUpload(records: Rec[]): Promise<string> {
   const { uploadId } = await createResultUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session + semester are set by extraction;
+  // these tests bypass extraction, so they link them directly.
+  await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
   for (const r of records) {
     await t.pg.exec(`
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)

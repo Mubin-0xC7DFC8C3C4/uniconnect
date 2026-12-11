@@ -24,6 +24,7 @@ import {
   type AuditLogEntry,
 } from "@/lib/admin-review";
 import type { ReviewStatus } from "@/lib/admin/review-decisions";
+import type { QueueDecision } from "@/lib/admin/review-queue-update";
 
 /**
  * Read-only audit trail for one application. Renders only action / actor /
@@ -109,8 +110,14 @@ interface AdminReviewDetailProps {
   application: ApplicationDetail | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** Called after a decision/claim succeeds so the parent can reload the queue. */
-  onDecided: () => void;
+  /**
+   * Called after a decision/claim succeeds so the parent can reload the
+   * queue. The decision (item id + from/to status) is passed so the
+   * parent can patch the list immediately (2026-12-11 staleness fix);
+   * calls that change no status (resend, resolve-enrollment) pass
+   * nothing and the parent just refetches.
+   */
+  onDecided: (decision?: QueueDecision) => void;
 }
 
 function statusLabel(status: ReviewStatus): string {
@@ -294,7 +301,7 @@ export function AdminReviewDetail({
             `Application approved, but the activation email could not be sent: ${result.emailError ?? "Unknown error"}. Use Resend Activation Link to try again.`,
           );
           setConfirmApproveOpen(false);
-          onDecided();
+          onDecided({ id: application.id, from: application.status, to: result.status });
           return;
         }
         toast.success("Application approved.");
@@ -305,7 +312,7 @@ export function AdminReviewDetail({
         toast.info(result.emailPendingReason);
       }
       setConfirmApproveOpen(false);
-      onDecided();
+      onDecided({ id: application.id, from: application.status, to: result.status });
       onOpenChange(false);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Decision failed.";
@@ -344,9 +351,9 @@ export function AdminReviewDetail({
     if (!application) return;
     setSubmitting(true);
     try {
-      await claimApplication(application.id, true);
+      const result = await claimApplication(application.id, true);
       toast.success("Application marked in review.");
-      onDecided();
+      onDecided({ id: application.id, from: application.status, to: result.status });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to mark in review.");
     } finally {
@@ -500,10 +507,7 @@ export function AdminReviewDetail({
               ID Card Images
             </h3>
             <p className="type-xs text-muted mb-3">
-              Loaded through the authorized admin image endpoint only — a
-              signed URL where the storage driver supports one, otherwise
-              the same image streamed as bytes after the same check. Images
-              are never cached and never stored in the browser.
+              These images must not be shared.
             </p>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <IdImage

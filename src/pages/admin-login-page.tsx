@@ -344,7 +344,7 @@ export function AdminLoginPage() {
               <h1 className="type-2xl font-semibold text-fg">Admin sign-in</h1>
               <p className="mt-2 type-sm text-muted">
                 Sign in with your admin email and password to access the Registrar control
-                center. Admin accounts are provisioned by the university — there is no
+                center. Admin accounts are created by the university — there is no
                 self-registration for admins.
               </p>
 

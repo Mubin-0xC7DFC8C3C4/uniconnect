@@ -134,7 +134,11 @@
 1. **Bucket already exists (owner-confirmed) — do not create another.**
    Supabase project `uniconnect-storage`
    (`https://bvpejiepcxbmapgjyoyu.supabase.co`), bucket
-   `student-id-images`, private, 5 MB maximum, JPEG/PNG/WebP only.
+   `student-id-images`, private, 30 MB maximum,
+   JPEG/PNG/WebP + PDF (`application/pdf`). The bucket is shared by
+   ID images and by routine/result PDFs — PDF uploads are rejected
+   with HTTP 400 (`invalid_mime_type`) when PDF is not in the
+   allowed list (fixed 2026-12-11).
    Confirm in the Supabase dashboard (Storage → `student-id-images`)
    that the bucket exists and is private before proceeding.
 2. **Set the secret — owner only.** In the Cloudflare dashboard

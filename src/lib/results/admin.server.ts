@@ -46,6 +46,11 @@ import {
 } from "./match.server.ts";
 import { computeCgpa, parsePolicies } from "./cgpa.server.ts";
 import { pairResultPages, type PairingReport } from "./pairing.ts";
+import { deriveSessionFromResultHeader } from "../academic/session-from-pdf.ts";
+import {
+  findOrCreateAcademicSession,
+  findOrCreateSemester,
+} from "../academic/session.server.ts";
 import {
   checkPairPublishGate,
   persistPairRows,
@@ -205,8 +210,6 @@ export async function createResultUploadImpl(
   input: {
     filename: string;
     base64: string;
-    academicSessionId?: string | null;
-    semesterId?: string | null;
   },
   deps: ResultAdminDeps = {},
 ): Promise<{ uploadId: string }> {
@@ -230,29 +233,17 @@ export async function createResultUploadImpl(
   if (body[0] !== 0x25 || body[1] !== 0x50 || body[2] !== 0x44 || body[3] !== 0x46) {
     throw new Error("INVALID_FILE: the uploaded file is not a PDF (missing %PDF header).");
   }
-  const sessionId = input.academicSessionId?.trim() || null;
-  const semesterId = input.semesterId?.trim() || null;
-  if (sessionId) {
-    const s = await db.query(
-      `select id from academic_sessions where id = $1 limit 1`,
-      [sessionId],
-    );
-    if (!s[0]) throw new Error("NOT_FOUND: academic session not found.");
-  }
-  if (semesterId) {
-    const s = await db.query(`select id from semesters where id = $1 limit 1`, [
-      semesterId,
-    ]);
-    if (!s[0]) throw new Error("NOT_FOUND: semester not found.");
-  }
+  // No session/semester input (owner ruling 2026-12-11): both are
+  // derived from inside the PDF during extraction (find-or-create),
+  // so the upload starts with neither.
   const id = randomUUID();
   const storageKey = `result-uploads/${id}/${filename}`;
   const storage = await resolveStorage(deps);
   await storage.put(storageKey, new Uint8Array(body), "application/pdf");
   await db.query(
     `insert into result_uploads (id, uploaded_by, original_filename, storage_key, academic_session_id, semester_id, status)
-     values ($1, $2, $3, $4, $5, $6, 'uploaded')`,
-    [id, adminUserId, filename, storageKey, sessionId, semesterId],
+     values ($1, $2, $3, $4, null, null, 'uploaded')`,
+    [id, adminUserId, filename, storageKey],
   );
   return { uploadId: id };
 }
@@ -359,9 +350,6 @@ export async function runResultExtraction(
 ): Promise<{ status: string; totalRecords: number }> {
   const db = await resolveDb(deps);
   const upload = await loadUpload(db, uploadId);
-  const sessionId = (upload.academic_session_id as string | null) ?? null;
-  const semesterId = (upload.semester_id as string | null) ?? null;
-  const targetSemesterName = await loadSemesterName(db, semesterId);
   const storageKey = String(upload.storage_key);
   const resultDb = deps.resultDb ?? createSqlResultDb();
   const extract = deps.extractResult ?? extractResultPdf;
@@ -387,6 +375,26 @@ export async function runResultExtraction(
       await db.query(`delete from result_page_pairs where upload_id = $1`, [uploadId]);
       const first = await extract(pdfPath, { pages: [1] });
       const totalPages = first.header.pageCount ?? 1;
+      // The academic session + semester come from inside the PDF
+      // (owner ruling 2026-12-11) — never a manual selector. A
+      // header without an unambiguous session/semester fails the
+      // extraction here (the catch marks the upload `failed` with
+      // the reason); nothing is matched or stored for it. Both rows
+      // are find-or-created from the parsed header, and the upload
+      // is linked to them, so publishing uses the derived session
+      // and semester. The target semester IS the header's semester
+      // by construction, so the wrong-semester check cannot
+      // false-fire on a derived upload.
+      const derived = deriveSessionFromResultHeader(first.header);
+      const foundSession = await findOrCreateAcademicSession(db, derived.session);
+      const foundSemester = await findOrCreateSemester(db, foundSession.id, derived.semester);
+      const sessionId = foundSession.id;
+      const semesterId = foundSemester.id;
+      const targetSemesterName = derived.semester.name;
+      await db.query(
+        `update result_uploads set academic_session_id = $2, semester_id = $3, updated_at = now() where id = $1`,
+        [uploadId, sessionId, semesterId],
+      );
       let header = first.header;
       let courses = first.courses;
       let recordsSoFar = 0;
@@ -1059,7 +1067,7 @@ export async function publishResultsImpl(
     const preview = await getResultUploadImpl(adminUserId, uploadId, { db: txDb });
     const { upload, records, validation } = preview;
     if (!upload.academicSessionId || !upload.semesterId) {
-      throw new Error("PUBLISH_BLOCKED: an academic session and a semester are required before publishing results.");
+      throw new Error("PUBLISH_BLOCKED: no academic session and semester were derived from this result PDF — the extraction must determine them from the PDF header before publishing results.");
     }
     if (!validation.publishable) {
       throw new Error(

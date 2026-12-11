@@ -21,7 +21,6 @@ import {
   type ResultPreview,
   type ResultUploadRow,
 } from "@/lib/results/results-client";
-import { fetchAcademicRecords } from "@/lib/admin/control-center";
 import {
   fetchExtractionJobStatus,
   resumeExtractionJob,
@@ -58,10 +57,6 @@ export function AdminResultsPage() {
   const [uploads, setUploads] = useState<ResultUploadRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [sessions, setSessions] = useState<{ id: string; name: string }[]>([]);
-  const [semesters, setSemesters] = useState<{ id: string; name: string }[]>([]);
-  const [sessionId, setSessionId] = useState("");
-  const [semesterId, setSemesterId] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -103,12 +98,6 @@ export function AdminResultsPage() {
 
   useEffect(() => {
     void loadUploads();
-    fetchAcademicRecords("session")
-      .then((res) => setSessions(res.items.map((s) => ({ id: String(s.id), name: String(s.name) }))))
-      .catch(() => undefined);
-    fetchAcademicRecords("semester")
-      .then((res) => setSemesters(res.items.map((s) => ({ id: String(s.id), name: String(s.name) }))))
-      .catch(() => undefined);
   }, [loadUploads]);
 
   const loadJob = useCallback(async (id: string) => {
@@ -187,8 +176,8 @@ export function AdminResultsPage() {
     setUploading(true);
     try {
       const base64 = await fileToBase64(file);
-      const { uploadId } = await uploadResultPdf(file.name, base64, sessionId || null, semesterId || null);
-      toast.success("Result PDF uploaded — OCR extraction started in the background.");
+      const { uploadId } = await uploadResultPdf(file.name, base64);
+      toast.success("Result PDF uploaded — reading has started.");
       setFile(null);
       await loadUploads();
       setSelectedId(uploadId);
@@ -329,34 +318,18 @@ export function AdminResultsPage() {
       <PageHeader
         kicker="Admin · Results"
         title="Result Administration"
-        lede="Upload the official semester Result PDF, review the OCR-extracted records, correct uncertain ones, publish, and finalise CGPA. Ambiguous records are never published silently."
+        lede="Upload the official semester Result PDF, review the records, correct uncertain ones, publish, and finalise CGPA. Uncertain records are never published."
       />
 
       {/* Upload */}
       <section className="rounded-xl border border-line bg-surface p-5">
         <h2 className="type-sm font-medium text-fg">Upload a Result PDF</h2>
         <p className="mt-1 type-xs text-muted">
-          The PDF is a scanned image, so extraction uses OCR (about 30
-          seconds per page with the in-process tesseract.js engine — no
-          server binary is needed). It runs as a background job — this
-          page polls its progress. If extraction fails, the job reports
-          the reason and nothing is extracted.
+          The results are read from the PDF, which takes about 30 seconds
+          per page. This page shows the progress. If reading fails, the
+          reason is shown here and nothing is saved.
         </p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
-          <label className="block flex-1">
-            <span className="type-label">Academic session</span>
-            <select value={sessionId} onChange={(e) => setSessionId(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none">
-              <option value="">No session</option>
-              {sessions.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </label>
-          <label className="block flex-1">
-            <span className="type-label">Semester</span>
-            <select value={semesterId} onChange={(e) => setSemesterId(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none">
-              <option value="">No semester</option>
-              {semesters.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </label>
           <label className="block flex-1">
             <span className="type-label">Result PDF</span>
             <input type="file" accept="application/pdf" onChange={(e) => setFile(e.target.files?.[0] ?? null)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" />
@@ -429,13 +402,13 @@ export function AdminResultsPage() {
                       <div className="h-full bg-accent transition-all" style={{ width: `${progress ?? 5}%` }} />
                     </div>
                     <p className="mt-1 type-xs text-muted">
-                      OCR in progress{pagesProcessed !== null && totalPages !== null ? ` — page ${pagesProcessed} of ${totalPages}` : ""}. This page updates automatically; the full sheet takes several minutes.
+                      Reading in progress{pagesProcessed !== null && totalPages !== null ? ` — page ${pagesProcessed} of ${totalPages}` : ""}. This page updates automatically; the full sheet takes several minutes.
                     </p>
                   </div>
                 ) : null}
                 {isStalled ? (
                   <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
-                    Extraction stalled — the server stopped during the run. No records were published. Resume to re-run the extraction from page 1.
+                    Reading stalled — it stopped part-way through. No records were published. Resume to start again from page 1.
                   </p>
                 ) : null}
                 {extractError ? <p className="mt-3 type-sm text-danger">{extractError}</p> : null}
@@ -590,7 +563,7 @@ export function AdminResultsPage() {
                     <th className="px-3 py-2.5">Letter grade</th>
                     <th className="px-3 py-2.5">Grade point</th>
                     <th className="px-3 py-2.5">Status</th>
-                    <th className="px-3 py-2.5">OCR conf.</th>
+                    <th className="px-3 py-2.5">Confidence</th>
                     <th className="px-3 py-2.5 text-center">Match</th>
                     <th className="px-3 py-2.5 text-right">Actions</th>
                   </tr>
@@ -726,7 +699,7 @@ export function AdminResultsPage() {
       >
         <div className="space-y-4">
           <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
-            <input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. OCR ghost row, no such student on the sheet" />
+            <input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. misread row, no such student on the sheet" />
           </label>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setVoiding(null)}>Cancel</Button>

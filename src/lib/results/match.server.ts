@@ -12,6 +12,7 @@
  */
 import type { ExtractedResultRecord } from "./extract.server.ts";
 import { getSql } from "../db.ts";
+import { normalizeStudentId } from "../registration/normalize-student-id.ts";
 import { validateGradePair } from "./result-schema.ts";
 
 export type ResultMatchStatus =
@@ -49,9 +50,16 @@ export function createSqlResultDb(
   };
   return {
     async findStudentByStudentId(studentId) {
+      // Dash normalisation (2026-12-11): registration stores the ID
+      // normalised (232999101), but result PDFs print it dashed
+      // (232-999-101). Both sides are stripped of dashes/spaces, so
+      // the dashed PDF form matches the stored form. The SQL-side
+      // replace chain mirrors normalizeStudentId; the unique index
+      // on upper(btrim(student_id)) is NOT dash-aware, so it cannot
+      // be used for this lookup.
       const rows = await query<{ user_id: string }>(
-        `select user_id from student_profiles where upper(btrim(student_id)) = $1 limit 1`,
-        [studentId.trim().toUpperCase()],
+        `select user_id from student_profiles where replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 limit 1`,
+        [normalizeStudentId(studentId)],
       );
       return rows[0] ? { userId: rows[0].user_id } : null;
     },
@@ -173,7 +181,7 @@ export async function matchResultRecords(
 
     let student: { userId: string } | null = null;
     if (status === "matched" || status === "ambiguous") {
-      const key = r.studentIdRaw.trim().toUpperCase();
+      const key = normalizeStudentId(r.studentIdRaw);
       student = studentCache.get(key) ?? null;
       if (!studentCache.has(key)) {
         student = await db.findStudentByStudentId(r.studentIdRaw);

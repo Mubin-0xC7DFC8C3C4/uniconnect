@@ -246,10 +246,28 @@ export function extractFromWords(allWords: BboxWord[]): RoutineExtraction {
   }
 
   // Header (page 0): university / term / session year.
+  // The academic session is derived from the PDF itself (owner
+  // ruling 2026-12-11: no manual session selector). The header must
+  // state EXACTLY ONE term and EXACTLY ONE year: zero of either means
+  // the session is missing, and more than one distinct value means
+  // it is ambiguous — either way the term/year stay null and the
+  // admin server fails the extraction with a clear reason.
   const firstPage = pages.get(0) ?? [];
   const flat = firstPage.map((w) => w.text).join(" ");
-  const termMatch = /(Autumn|Spring|Summer)/.exec(flat);
-  const yearMatch = /Routine\s+(\d{4})/.exec(flat);
+  const distinctTerms = [...new Set([...flat.matchAll(/(Autumn|Spring|Summer)/g)].map((m) => m[1]))];
+  const distinctYears = [...new Set([...flat.matchAll(/Routine\s+(\d{4})/g)].map((m) => m[1]))];
+  if (distinctTerms.length === 0) {
+    warnings.push("routine header states no term (Autumn, Spring or Summer) — the academic session cannot be determined");
+  } else if (distinctTerms.length > 1) {
+    warnings.push(`routine header names more than one term (${distinctTerms.join(", ")}) — the academic session is ambiguous`);
+  }
+  if (distinctYears.length === 0) {
+    warnings.push("routine header states no year — the academic session cannot be determined");
+  } else if (distinctYears.length > 1) {
+    warnings.push(`routine header names more than one year (${distinctYears.join(", ")}) — the academic session is ambiguous`);
+  }
+  const termMatch = distinctTerms.length === 1 ? distinctTerms[0] : null;
+  const yearMatch = distinctYears.length === 1 ? distinctYears[0] : null;
   const university = /Metropolitan/.test(flat) ? "Metropolitan University" : null;
 
   const entries: RoutineEntry[] = [];
@@ -441,10 +459,10 @@ export function extractFromWords(allWords: BboxWord[]): RoutineExtraction {
 
   return {
     university,
-    term: termMatch ? termMatch[1] : null,
-    sessionYear: yearMatch ? yearMatch[1] : null,
+    term: termMatch,
+    sessionYear: yearMatch,
     sessionName:
-      termMatch && yearMatch ? `${termMatch[1]} ${yearMatch[1]}` : null,
+      termMatch && yearMatch ? `${termMatch} ${yearMatch}` : null,
     slots,
     days,
     entries,

@@ -120,7 +120,7 @@ describe("result admin against the real PDF (page 1 only)", () => {
     const pdf = readFileSync(RESULT_PDF);
     const { uploadId } = await createResultUploadImpl(
       ADMIN,
-      { filename: "result.pdf", base64: pdf.toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { filename: "result.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeStorage(pdf) },
     );
     // Page 1 only: run the real extractor directly for a bounded test.
@@ -149,6 +149,11 @@ describe("result admin against the real PDF (page 1 only)", () => {
       extractResult: async () => ({ ...first, header: { ...first.header, pageCount: 1 } }),
     });
     const preview = await getResultUploadImpl(ADMIN, uploadId, { db });
+    // The session + semester are derived from inside the PDF (owner
+    // ruling 2026-12-11): the real Spring 2026 result sheet links
+    // the seeded as1 / sem1.
+    assert.equal(preview.upload.academicSessionId, "as1");
+    assert.equal(preview.upload.semesterId, "sem1");
     assert.equal(preview.records.length, first.records.length);
     // None of the page-1 roll numbers exist as student profiles in this
     // empty test DB, so matching (by Student ID only) flags all graded
@@ -173,9 +178,12 @@ describe("result correction, publish, retake and CGPA", () => {
   async function syntheticUpload(): Promise<string> {
     const { uploadId } = await createResultUploadImpl(
       ADMIN,
-      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
       { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
     );
+    // The upload's session + semester are set by extraction;
+    // these tests bypass extraction, so they link them directly.
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
     await t.pg.exec(`
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
         values ('rr-1','${uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
@@ -222,9 +230,12 @@ describe("result correction, publish, retake and CGPA", () => {
     const mkUpload = async (suffix: string, student: string, course: string, code: string, title: string): Promise<string> => {
       const { uploadId } = await createResultUploadImpl(
         ADMIN,
-        { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+        { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
         { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
       );
+      // The upload's session + semester are set by extraction;
+      // these tests bypass extraction, so they link them directly.
+      await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
       await t.pg.exec(`
         insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
           values ('rr-${suffix}','${uploadId}','${student}','232-115-00${suffix === "a" ? "1" : "2"}','${course}','${code}','${title}',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched');
@@ -314,9 +325,12 @@ describe("student results access", () => {
   it("serves only the student's own published records; another student gets none", async () => {
     const { uploadId } = await createResultUploadImpl(
       ADMIN,
-      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
       { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
     );
+    // The upload's session + semester are set by extraction;
+    // these tests bypass extraction, so they link them directly.
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
     await t.pg.exec(`
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status, is_published)
         values ('rr-1','${uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,'matched',true),

@@ -95,7 +95,7 @@ describe("routine admin against the real PDF", () => {
     const pdf = readFileSync(ROUTINE_PDF);
     const { uploadId } = await createRoutineUploadImpl(
       ADMIN,
-      { filename: "routine.pdf", base64: pdf.toString("base64"), academicSessionId: "as1" },
+      { filename: "routine.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeStorage(pdf) },
     );
     const started = await startRoutineExtractionImpl(ADMIN, uploadId, {
@@ -111,6 +111,9 @@ describe("routine admin against the real PDF", () => {
       preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     }
     assert.equal(preview.upload.status, "extracted");
+    // The session is derived from inside the PDF (owner ruling
+    // 2026-12-11): the Autumn 2026 routine links the seeded as1.
+    assert.equal(preview.upload.academicSessionId, "as1");
     assert.equal(preview.entries.length, 600);
     // The 8 genuine conflicts in the SOURCE routine surface here (7
     // room + 1 faculty). The total error count is higher in this test
@@ -140,7 +143,7 @@ describe("routine admin against the real PDF", () => {
       const pdf = readFileSync(ROUTINE_PDF);
       const { uploadId } = await createRoutineUploadImpl(
         ADMIN,
-        { filename: "routine.pdf", base64: pdf.toString("base64"), academicSessionId: "as1" },
+        { filename: "routine.pdf", base64: pdf.toString("base64") },
         { db, storage },
       );
       assert.equal(await storage.exists(`routine-uploads/${uploadId}/routine.pdf`), true);
@@ -156,6 +159,9 @@ describe("routine admin against the real PDF", () => {
         preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
       }
       assert.equal(preview.upload.status, "extracted");
+      // The session is derived from inside the PDF (owner ruling
+      // 2026-12-11): the Autumn 2026 routine links the seeded as1.
+      assert.equal(preview.upload.academicSessionId, "as1");
       assert.equal(preview.entries.length, 600);
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -170,9 +176,12 @@ describe("routine correction, conflict resolution and publishing", () => {
   it("correcting an entry re-matches it; resolving a conflict unblocks validation", async () => {
     const { uploadId } = await createRoutineUploadImpl(
       ADMIN,
-      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
       { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
     );
+    // The upload's session is set by extraction (Autumn 2026 -> as1);
+    // these tests bypass extraction, so they link it directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
     // Two entries double-booked in room 503 on Sunday slot 1, plus one unknown course.
     await t.pg.exec(`
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
@@ -210,9 +219,12 @@ describe("routine correction, conflict resolution and publishing", () => {
   it("refuses to resolve a conflict on a published upload — a published routine is immutable", async () => {
     const { uploadId } = await createRoutineUploadImpl(
       ADMIN,
-      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
       { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
     );
+    // The upload's session is set by extraction (Autumn 2026 -> as1);
+    // these tests bypass extraction, so they link it directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
     await t.pg.exec(`
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-1','${uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched');
@@ -240,9 +252,12 @@ describe("routine correction, conflict resolution and publishing", () => {
     const mkUpload = async (suffix: string): Promise<string> => {
       const { uploadId } = await createRoutineUploadImpl(
         ADMIN,
-        { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+        { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
         { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
       );
+      // The upload's session is set by extraction (Autumn 2026 -> as1);
+      // these tests bypass extraction, so they link it directly.
+      await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
       await t.pg.exec(`
         insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
           values ('re-${suffix}','${uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched');
@@ -328,9 +343,12 @@ describe("student routine access", () => {
   it("serves only the student's own batch/section routine; another student gets nothing", async () => {
     const { uploadId } = await createRoutineUploadImpl(
       ADMIN,
-      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
       { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
     );
+    // The upload's session is set by extraction (Autumn 2026 -> as1);
+    // these tests bypass extraction, so they link it directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
     await t.pg.exec(`
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-a','${uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched'),

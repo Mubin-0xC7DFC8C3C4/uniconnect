@@ -37,6 +37,8 @@ import {
   matchRoutineEntries,
   type RoutineDb,
 } from "./match.server.ts";
+import { deriveSession } from "../academic/session-from-pdf.ts";
+import { findOrCreateAcademicSession } from "../academic/session.server.ts";
 import { validateRoutineEntries } from "./validate.server.ts";
 import {
   notifyRoutinePublished,
@@ -157,7 +159,7 @@ async function loadUpload(
 
 export async function createRoutineUploadImpl(
   adminUserId: string,
-  input: { filename: string; base64: string; academicSessionId?: string | null },
+  input: { filename: string; base64: string },
   deps: RoutineAdminDeps = {},
 ): Promise<{ uploadId: string }> {
   const db = await resolveDb(deps);
@@ -180,22 +182,17 @@ export async function createRoutineUploadImpl(
   if (body[0] !== 0x25 || body[1] !== 0x50 || body[2] !== 0x44 || body[3] !== 0x46) {
     throw new Error("INVALID_FILE: the uploaded file is not a PDF (missing %PDF header).");
   }
-  const sessionId = input.academicSessionId?.trim() || null;
-  if (sessionId) {
-    const s = await db.query(
-      `select id from academic_sessions where id = $1 limit 1`,
-      [sessionId],
-    );
-    if (!s[0]) throw new Error("NOT_FOUND: academic session not found.");
-  }
+  // No session input (owner ruling 2026-12-11): the academic session
+  // is derived from inside the PDF during extraction
+  // (find-or-create), so the upload starts with no session.
   const id = randomUUID();
   const storageKey = `routine-uploads/${id}/${filename}`;
   const storage = await resolveStorage(deps);
   await storage.put(storageKey, new Uint8Array(body), "application/pdf");
   await db.query(
     `insert into routine_uploads (id, uploaded_by, original_filename, storage_key, academic_session_id, status)
-     values ($1, $2, $3, $4, $5, 'uploaded')`,
-    [id, adminUserId, filename, storageKey, sessionId],
+     values ($1, $2, $3, $4, null, 'uploaded')`,
+    [id, adminUserId, filename, storageKey],
   );
   return { uploadId: id };
 }
@@ -226,8 +223,8 @@ export async function runRoutineExtraction(
 ): Promise<{ status: string; total: number }> {
   const db = await resolveDb(deps);
   const upload = await loadUpload(db, uploadId);
-  const sessionId = (upload.academic_session_id as string | null) ?? null;
   const storageKey = String(upload.storage_key);
+  let extraction: RoutineExtraction | null = null;
   await db.query(
     `update routine_uploads set status = 'processing',
        extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
@@ -241,7 +238,21 @@ export async function runRoutineExtraction(
     try {
       await writeFile(pdfPath, body);
       const extract = deps.extractRoutine ?? extractRoutinePdf;
-      const extraction = await extract(pdfPath);
+      extraction = await extract(pdfPath);
+      // The academic session comes from inside the PDF (owner ruling
+      // 2026-12-11) — never a manual selector. A PDF without an
+      // unambiguous session fails the extraction here (the catch
+      // marks the upload `failed` with the reason); nothing is
+      // matched or stored for it. The session row is find-or-created
+      // from the parsed term + year, and the upload is linked to it,
+      // so publishing uses the derived session.
+      const session = deriveSession(extraction.term, extraction.sessionYear);
+      const found = await findOrCreateAcademicSession(db, session);
+      const sessionId = found.id;
+      await db.query(
+        `update routine_uploads set academic_session_id = $2, updated_at = now() where id = $1`,
+        [uploadId, sessionId],
+      );
       const routineDb = deps.routineDb ?? createSqlRoutineDb();
       const { entries, summary } = await matchRoutineEntries(
         extraction.entries,
@@ -317,7 +328,16 @@ export async function runRoutineExtraction(
            extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
         [
           uploadId,
-          JSON.stringify({ progress: 0, stage: "failed", error: message }),
+          JSON.stringify({
+            progress: 0,
+            stage: "failed",
+            error: message,
+            // The extractor's warnings carry the detail (e.g. which
+            // terms/years the header named when the session was
+            // ambiguous); keep them on the failed summary so the
+            // admin can see why without re-reading the PDF.
+            warnings: extraction?.warnings ?? [],
+          }),
         ],
       )
       .catch(() => undefined);
@@ -665,7 +685,7 @@ export async function publishRoutineImpl(
     const preview = await getRoutineUploadImpl(adminUserId, uploadId, { db: txDb });
     const { upload, entries, validation } = preview;
     if (!upload.academicSessionId) {
-      throw new Error("PUBLISH_BLOCKED: no academic session is set for this upload — set one before publishing.");
+      throw new Error("PUBLISH_BLOCKED: no academic session was derived from this routine PDF — the extraction must determine the session from the PDF header before publishing.");
     }
     if (entries.length === 0) {
       throw new Error("PUBLISH_BLOCKED: this upload has no entries to publish.");

@@ -52,7 +52,6 @@ export const createRoutineUpload = createServerFn({ method: "POST" })
     return {
       filename,
       base64,
-      academicSessionId: asString(d.academicSessionId).trim() || null,
     };
   })
   .handler(async ({ data, context }) => {

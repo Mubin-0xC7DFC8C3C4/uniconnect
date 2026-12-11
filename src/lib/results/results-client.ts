@@ -32,15 +32,11 @@ export function fetchResultUploads(): Promise<{ uploads: ResultUploadRow[] }> {
 export function uploadResultPdf(
   filename: string,
   base64: string,
-  academicSessionId?: string | null,
-  semesterId?: string | null,
 ): Promise<{ uploadId: string }> {
   return createResultUploadFn({
     data: {
       filename,
       base64,
-      academicSessionId: academicSessionId ?? null,
-      semesterId: semesterId ?? null,
     },
   });
 }

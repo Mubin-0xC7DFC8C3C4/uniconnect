@@ -158,9 +158,12 @@ async function seedCore() {
 async function seedUploadWith(entries: ReplicaEntry[]): Promise<string> {
   const { uploadId } = await createRoutineUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session is set by extraction (Autumn 2026 -> as1);
+  // these tests bypass extraction, so they link it directly.
+  await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
   for (const e of entries) {
     await t.pg.exec(
       `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status)
@@ -230,9 +233,12 @@ describe("routine matching: unknown faculty stays flagged and blocks publish unt
   it("an unknown short form is never guessed; correcting it to a real faculty record unblocks publish", async () => {
     const { uploadId } = await createRoutineUploadImpl(
       ADMIN,
-      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
       { db, storage: fakeStorage() },
     );
+    // The upload's session is set by extraction (Autumn 2026 -> as1);
+    // these tests bypass extraction, so they link it directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
     await t.pg.exec(
       `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, match_notes)
        values ('u-1','${uploadId}','o-AI-60A',0,'09:00','10:30','503','b60','s60A',NULL,'AI','ZZZ','unknown_faculty','unknown faculty short form "ZZZ"'),

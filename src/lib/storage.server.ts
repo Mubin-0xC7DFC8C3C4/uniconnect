@@ -535,6 +535,24 @@ export interface SupabaseConfig {
  * and a Bearer token carrying a non-JWT key would fail JWT verification.
  * Legacy JWT (`eyJ...`) service_role keys are rejected at construction.
  */
+/**
+ * Read a Supabase error response body for diagnostics, truncated to a
+ * short prefix. The body is a Supabase error JSON
+ * ({statusCode, error, message, code}) — never a secret. Including it
+ * is what makes a 400 diagnosable: without it the routine PDF upload
+ * failed as a bare "Supabase upload failed (HTTP 400)" while the real
+ * reason ("mime type application/pdf is not supported") was discarded.
+ * Returns "" when the body cannot be read.
+ */
+async function supabaseErrorDetail(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).trim();
+    return text ? `: ${text.slice(0, 300)}` : "";
+  } catch {
+    return "";
+  }
+}
+
 export class SupabaseStorageAdapter implements StorageAdapter {
   private readonly config: SupabaseConfig;
   private readonly baseUrl: string;
@@ -619,7 +637,9 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       body: body as BodyInit,
     });
     if (!res.ok) {
-      throw new Error(`Supabase upload failed (HTTP ${res.status})`);
+      throw new Error(
+        `Supabase upload failed (HTTP ${res.status})${await supabaseErrorDetail(res)}`,
+      );
     }
     return { key, byteSize: body.byteLength, sha256Hex: hash };
   }
@@ -632,7 +652,9 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       throw new Error(`Supabase object not found: ${key}`);
     }
     if (!res.ok) {
-      throw new Error(`Supabase download failed (HTTP ${res.status})`);
+      throw new Error(
+        `Supabase download failed (HTTP ${res.status})${await supabaseErrorDetail(res)}`,
+      );
     }
     const body = new Uint8Array(await res.arrayBuffer());
     const headerType = res.headers.get("content-type")?.split(";")[0]?.trim();
@@ -656,7 +678,9 @@ export class SupabaseStorageAdapter implements StorageAdapter {
       body: JSON.stringify({ expiresIn: expiresInSeconds }),
     });
     if (!res.ok) {
-      throw new Error(`Supabase signed URL failed (HTTP ${res.status})`);
+      throw new Error(
+        `Supabase signed URL failed (HTTP ${res.status})${await supabaseErrorDetail(res)}`,
+      );
     }
     const data = (await res.json()) as { signedURL?: unknown };
     if (typeof data.signedURL !== "string" || !data.signedURL) {

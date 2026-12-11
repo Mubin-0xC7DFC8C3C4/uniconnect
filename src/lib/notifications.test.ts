@@ -148,9 +148,11 @@ async function countOutbox(purpose?: string, recipient?: string): Promise<number
 async function makePublishableRoutineUpload(): Promise<string> {
   const { uploadId } = await createRoutineUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session is set by extraction; this test bypasses it, so it links as1 directly.
+  await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${uploadId}'`);
   await t.pg.exec(`
     insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
       values ('re-${uploadId.slice(0, 8)}','${uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','SRC','matched');
@@ -161,9 +163,11 @@ async function makePublishableRoutineUpload(): Promise<string> {
 async function makePublishableResultUpload(): Promise<string> {
   const { uploadId } = await createResultUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session + semester are set by extraction; this test bypasses it, so it links as1/sem1 directly.
+  await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
   await t.pg.exec(`
     insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
       values ('rr-1','${uploadId}','stu-a','232-115-001','c-ai','CSE-401','Artificial Intelligence',3,'A','4','regular','sem1','as1',1,92,'matched');

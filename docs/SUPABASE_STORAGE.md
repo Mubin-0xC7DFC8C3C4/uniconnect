@@ -26,8 +26,11 @@
   and request limits are **confirm in the Supabase dashboard** wherever
   a quota would matter. Do not rely on any number not read in the
   dashboard.
-- Bucket: `student-id-images` — **private** (`public = false`), 5 MB
-  maximum object size, JPEG/PNG/WebP only. The bucket already exists
+- Bucket: `student-id-images` — **private** (`public = false`), 30 MB
+  maximum object size, JPEG/PNG/WebP + PDF (`application/pdf`). The
+  bucket is shared by ID images and by routine/result PDFs (the PDF
+  allowance was added 2026-12-11 — without it, routine/result uploads
+  fail with HTTP 400 `invalid_mime_type`). The bucket already exists
   (owner-confirmed); nothing in this pass creates it.
 - No Supabase Postgres use: **Neon stays the only application
   database.** Supabase is used for private file storage only, via the
@@ -117,9 +120,12 @@ Implementation: `SupabaseStorageAdapter` in `src/lib/storage.server.ts`
 - Storage key format: `id-documents/<userId>/<requestId>/<side>`,
   where `<side>` is `front` or `back`. (Same format for registration
   and document recovery.)
-- Validation before storage: JPEG/PNG/WebP only, magic-byte checked
-  against the declared content type, 1 byte to 5 MiB
-  (`MAX_ID_IMAGE_BYTES = 5 * 1024 * 1024`).
+- Validation before storage: ID images are JPEG/PNG/WebP only,
+  magic-byte checked against the declared content type, 1 byte to
+  5 MiB (`MAX_ID_IMAGE_BYTES = 5 * 1024 * 1024`). Routine/result PDFs
+  are validated separately (`%PDF` magic, up to 30 MiB,
+  `MAX_PDF_BYTES`) — the bucket's 30 MB limit is the ceiling for
+  both.
 - Only the storage key, byte size and SHA-256 hex are persisted in the
   database (`id_documents` table). Image bytes, base64 and signed URLs
   are never logged or stored in the DB.
@@ -201,8 +207,8 @@ assumed:
   `ID_IMAGE_URL_TTL_SECONDS = 900`, `MAX_ID_IMAGE_BYTES`),
   `src/lib/registration/register.server.ts` (key format),
   `src/lib/admin/review.server.ts` (admin image view + audit).
-- Owner-confirmed facts: bucket `student-id-images` (private, 5 MB,
-  JPEG/PNG/WebP), project URL, free project already exists.
+- Owner-confirmed facts: bucket `student-id-images` (private, 30 MB,
+  JPEG/PNG/WebP + PDF), project URL, free project already exists.
 - Companion docs: `docs/CLOUD_MIGRATION_STATUS.md` (row 4),
   `docs/CLOUD_DEPLOYMENT_RUNBOOK.md` (§5),
   `docs/FREE_TIER_AND_DEPLOYMENT.md` (Supabase free-tier section),

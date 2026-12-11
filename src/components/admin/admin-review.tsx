@@ -14,6 +14,10 @@ import {
   type ReviewStatus,
 } from "@/lib/admin-review";
 import { AdminReviewDetail } from "@/components/admin/admin-review-detail";
+import {
+  applyDecisionToQueue,
+  type QueueDecision,
+} from "@/lib/admin/review-queue-update";
 
 type StatusFilter = ReviewStatus | "all";
 
@@ -134,7 +138,22 @@ export function AdminReview({ onPendingCountChange }: { onPendingCountChange?: (
       .finally(() => setDetailLoading(false));
   }
 
-  function handleDecided() {
+  /**
+   * After a decision the list used to stay stale ("Pending Review")
+   * until the async refetch returned (2026-12-11). Patch the decided
+   * item + counts in local state immediately from the server-returned
+   * status, then refetch to confirm the server state (the refetch also
+   * re-applies the status filter, which the patch deliberately does
+   * not — the row briefly shows its new status in place).
+   */
+  function handleDecided(decision?: QueueDecision) {
+    if (decision && result) {
+      const next = applyDecisionToQueue(result, decision.id, decision.from, decision.to);
+      if (next !== result) {
+        setResult(next);
+        onPendingCountChange?.(next.counts.pending);
+      }
+    }
     void loadQueue(page, statusFilter, query);
   }
 
@@ -301,8 +320,7 @@ export function AdminReview({ onPendingCountChange }: { onPendingCountChange?: (
                   <td colSpan={6} className="px-4 py-12 text-center">
                     <p className="text-danger type-sm">{error}</p>
                     <p className="mt-1 type-xs text-muted">
-                      The verification tables may not be provisioned yet — see the
-                      backend stream&apos;s migration work.
+                      Please try again.
                     </p>
                     <Button
                       variant="secondary"

@@ -94,9 +94,14 @@ function fakeStorage(): ResultStorage {
 async function makeUpload(): Promise<string> {
   const { uploadId } = await createResultUploadImpl(
     ADMIN,
-    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+    { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
     { db, storage: fakeStorage() },
   );
+  // The upload's session + semester are set by extraction; most tests
+  // here bypass extraction (they insert records directly), so they
+  // link them directly. The extraction test re-derives the same
+  // as1/sem1 from its stub header and overwrites them.
+  await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${uploadId}'`);
   return uploadId;
 }
 

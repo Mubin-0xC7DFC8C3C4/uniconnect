@@ -910,9 +910,11 @@ describe("SB-03 routine version history (real publish flow)", () => {
     const pdf = Buffer.from("%PDF-1.4 fake");
     const v1 = await createRoutineUploadImpl(
       "admin-1",
-      { filename: "r1.pdf", base64: pdf.toString("base64"), academicSessionId: "as1" },
+      { filename: "r1.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeRoutineStorage(pdf) },
     );
+    // The upload's session is set by extraction; this test bypasses it, so it links as1 directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${v1.uploadId}'`);
     await t.pg.exec(`
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-1','${v1.uploadId}','o-ai-a',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched');
@@ -926,9 +928,11 @@ describe("SB-03 routine version history (real publish flow)", () => {
     // Second publication supersedes the first — history is kept, not overwritten.
     const v2 = await createRoutineUploadImpl(
       "admin-1",
-      { filename: "r2.pdf", base64: pdf.toString("base64"), academicSessionId: "as1" },
+      { filename: "r2.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeRoutineStorage(pdf) },
     );
+    // The upload's session is set by extraction; this test bypasses it, so it links as1 directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${v2.uploadId}'`);
     await t.pg.exec(`
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-2','${v2.uploadId}','o-ai-a',0,'09:00','10:30','504','b60','s60a','AI','BAH','matched');
@@ -1029,9 +1033,11 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
     // grading scale + pass mark + retake policy are configured.
     const up1 = await createResultUploadImpl(
       "admin-1",
-      { filename: "r1.pdf", base64: pdf.toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { filename: "r1.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeResultStorage(pdf) },
     );
+    // The upload's session + semester are set by extraction; this test bypasses it, so it links as1/sem1 directly.
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${up1.uploadId}'`);
     await t.pg.exec(`
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
         values ('rr-1','${up1.uploadId}','stu-a','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,92,'matched'),
@@ -1054,9 +1060,11 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
     // Semester 2: B (3 cr). Publishing it must not touch semester 1.
     const up2 = await createResultUploadImpl(
       "admin-1",
-      { filename: "r2.pdf", base64: pdf.toString("base64"), academicSessionId: "as1", semesterId: "sem2" },
+      { filename: "r2.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeResultStorage(pdf) },
     );
+    // The upload's session + semester are set by extraction; this test bypasses it, so it links as1/sem2 directly.
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem2' where id = '${up2.uploadId}'`);
     await t.pg.exec(`
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, ocr_confidence, match_status)
         values ('rr-4','${up2.uploadId}','stu-a','232-115-001','c-301','CSE-301','Operating Systems',3,'B','3','regular','sem2','as1',1,93,'matched');
@@ -1192,9 +1200,11 @@ describe("SB-05 admin Control Center (every tab implementation, real backend)", 
     const pdf = Buffer.from("%PDF-1.4 fake");
     const ru = await createRoutineUploadImpl(
       "admin-1",
-      { filename: "r.pdf", base64: pdf.toString("base64"), academicSessionId: "as1" },
+      { filename: "r.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeRoutineStorage(pdf) },
     );
+    // The upload's session is set by extraction; this test bypasses it, so it links as1 directly.
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1' where id = '${ru.uploadId}'`);
     await t.pg.exec(`
       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
         values ('re-1','${ru.uploadId}','o-134',0,'09:00','10:30','503','b60','s60a','DSP','SAS','matched');
@@ -1202,9 +1212,11 @@ describe("SB-05 admin Control Center (every tab implementation, real backend)", 
     assert.equal((await publishRoutineImpl("admin-1", ru.uploadId, { db, tx })).versionNo, 1);
     const res = await createResultUploadImpl(
       "admin-1",
-      { filename: "r.pdf", base64: pdf.toString("base64"), academicSessionId: "as1", semesterId: "sem1" },
+      { filename: "r.pdf", base64: pdf.toString("base64") },
       { db, storage: fakeResultStorage(pdf) },
     );
+    // The upload's session + semester are set by extraction; this test bypasses it, so it links as1/sem1 directly.
+    await t.pg.exec(`update result_uploads set academic_session_id = 'as1', semester_id = 'sem1' where id = '${res.uploadId}'`);
     await t.pg.exec(`
       insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, course_code_raw, course_title_raw, credit, letter_grade, grade_point, status, semester_id, academic_session_id, attempt_no, match_status)
         values ('rr-1','${res.uploadId}','student-1','232-115-001','c-134','CSE-134','Data Structure Lab',1.5,'A-','3.5','regular','sem1','as1',1,'matched');

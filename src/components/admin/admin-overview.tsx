@@ -55,7 +55,7 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
     return (
       <EmptyState
         title="Overview could not be loaded."
-        body={error ?? "The overview data is unavailable. The database tables may not be provisioned yet — try again, and if the error persists, check the deployment."}
+        body={error ?? "The overview data is unavailable. Please try again."}
       />
     );
   }
@@ -83,9 +83,8 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
           Administrative Control Dashboard
         </h2>
         <p className="mt-1 type-sm text-muted">
-          Live figures from the university database. Nothing on this page is
-          sample data — a zero means the table is empty, not that the figure
-          is a placeholder.
+          Live figures. Nothing on this page is sample data — a zero means
+          there is nothing there yet, not a placeholder.
         </p>
       </div>
 
@@ -139,7 +138,7 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
 
         {/* Background jobs + failed notifications */}
         <section className="border border-line bg-surface p-6 r-lg">
-          <p className="type-label">Background jobs &amp; notifications</p>
+          <p className="type-label">Processing &amp; notifications</p>
           <h3 className="mt-1 type-lg font-medium text-fg">Processing status</h3>
           <dl className="mt-4 space-y-2 type-sm">
             <div className="flex justify-between gap-2"><dt className="text-muted">Email outbox — queued</dt><dd className="font-medium tabular-nums text-fg">{data.jobStatus.outboxQueued}</dd></div>
