@@ -22,18 +22,21 @@ import type { RegisterFnResult } from "./registration.functions.ts";
  * ORDER (2026-11-29, registration-workflow redesign; student activation
  * removed 2026-11-30, restored 2026-11-30 by owner brief §3 — see
  * migrations/0020; re-registration OTP-GATED 2026-12-02 by owner
- * decision H1 — see migrations/0021): the ID images are validated
- * BEFORE the account is created, and the account + images are created
- * atomically from the applicant's point of view — there is NO OTP at
- * fresh registration (on admin approval the student follows the
- * activation link + OTP path), NO Gemini attempt (Gemini is permanently
- * out of scope; content verification is manual university review), and
- * NO status token. A RE-registration (same email as a rejected
- * application) must present the single-use token from the OTP step in
- * `fields.reregistrationToken` — `registerStudent` consumes it
- * atomically and refuses the submit without a valid one; that gate
- * lives in `register.server.ts`, so this module passes `fields`
- * through unchanged.
+ * decision H1 — see migrations/0021; plain-form re-registration
+ * allowed 2026-12-11 ~15:42 by owner decision, superseding the OTP
+ * gate for the SUBMIT step): the ID images are validated BEFORE the
+ * account is created, and the account + images are created atomically
+ * from the applicant's point of view — there is NO OTP at fresh
+ * registration (on admin approval the student follows the activation
+ * link + OTP path), NO Gemini attempt (Gemini is permanently out of
+ * scope; content verification is manual university review), and NO
+ * status token. A RE-registration (same email as a rejected
+ * application) re-opens the application on the same user row — with
+ * the single-use token from the OTP step when one is presented
+ * (`fields.reregistrationToken` — `registerStudent` consumes it
+ * atomically), or WITHOUT one from the plain form (owner decision
+ * 2026-12-11); that gate lives in `register.server.ts`, so this module
+ * passes `fields` through unchanged.
  * failure (wrong type, too large, empty, front == back) therefore creates
  * NO account. A storage failure after the account was created is COMPENSATED
  * by deleting the just-created user row (FK cascades remove the profile,

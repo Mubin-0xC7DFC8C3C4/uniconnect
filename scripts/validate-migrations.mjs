@@ -145,8 +145,26 @@
  *   0037 — database-enforced single Platform Admin (Admin Platform
  *     Spec §1, final completion 2026-12-11): partial unique index
  *     admitting at most one `role = 'platform_admin'` row in
- *     `admin_roles`. The next free number after 0037 is 0038; assign
- *     before implementation, not during.
+ *     `admin_roles`.
+ *   0038 — Draft status for academic sessions (D5, Owner Decision
+ *     Resolution 2026-12-11): admit 'draft' in the
+ *     `academic_sessions.status` CHECK and reclassify sessions with
+ *     no routine version and no result publication to 'draft'.
+ *   0039 — attempt type joins the result identity key (D1, Owner
+ *     Decision Resolution 2026-12-11): replace the `result_records`
+ *     unique index with one including `status`
+ *     (regular/retake/supplementary), still NULLS NOT DISTINCT.
+ *   0040 — dash/space-insensitive student-ID uniqueness (D2, Owner
+ *     Decision Resolution 2026-12-11): unique expression index on
+ *     `student_profiles` mirroring `normalizeStudentId`.
+ *   0041 — result replacement requests (D7, Owner Decision
+ *     Resolution 2026-12-11): new `result_replacements` table with
+ *     at most one PENDING request per record and per replacement.
+ *   0042 — drop the unique constraint on `faculty_profiles`
+ *     `.short_form` (D8, Owner Decision Resolution 2026-12-11):
+ *     two faculty may share one short form; the matcher marks the
+ *     entry ambiguous instead of picking one. The next free number
+ *     after 0042 is 0043; assign before implementation, not during.
  *   RESERVED ORDER (Q-014): 0029 -> 0031 -> 0032 landed first, in
  *     that order, and only then 0035+. The Q-014 narrow exception for
  *     0033/0034 self-expired the moment 0029 landed; it does NOT
@@ -1027,6 +1045,7 @@ async function main() {
       "result_records",
       "result_publications",
       "result_corrections",
+      "result_replacements",
       "cgpa_records",
       // Notification Gap Fix (0018).
       "notifications",
@@ -1224,11 +1243,14 @@ async function main() {
     check("faculty_assignments maxima are required (no defaults)", maximaRejected);
 
     // result_records unique (student, course, semester, session,
-    // attempt_no) — with NULLS NOT DISTINCT semantics: semester_id and
-    // academic_session_id are NULL here, and the duplicate must STILL
-    // collide (the 0017 constraint form is
+    // attempt type, attempt_no) — with NULLS NOT DISTINCT semantics:
+    // semester_id and academic_session_id are NULL here, and the
+    // duplicate must STILL collide (the constraint form is
     // `unique nulls not distinct (...)` after the column list — the
     // only form PostgreSQL 18.7 / PGLite accepts; do not rewrite it).
+    // 0039 added the attempt type (`status`) to the key; the
+    // duplicate test below still collides because both rows default
+    // to 'regular'.
     await pg.exec(
       `insert into result_uploads(id,uploaded_by,original_filename,storage_key)
          values('ru1','u-1','result.pdf','k1');
@@ -1257,6 +1279,126 @@ async function main() {
       retakeOk = false;
     }
     check("result_records allows a retake as a new attempt (attempt_no 2)", retakeOk);
+
+    // --- D1–D8 (0038–0041, Owner Decision Resolution 2026-12-11) ---
+    // 0039: the identity key now includes attempt type (`status`):
+    // the same (student, course, semester, session, attempt_no) with
+    // a different status is a different identity and is allowed,
+    // while the same identity with the same status still collides.
+    let retakeTypeOk = false;
+    try {
+      await pg.exec(
+        `insert into result_records(id,result_upload_id,student_user_id,course_id,student_id_raw,attempt_no,status)
+           values('rr4','ru1','u-1','c1','222-115-068',1,'retake')`,
+      );
+      retakeTypeOk = true;
+    } catch {
+      retakeTypeOk = false;
+    }
+    check("result_records allows the same attempt number under a different attempt type (retake attempt 1)", retakeTypeOk);
+    let sameTypeRejected = false;
+    try {
+      await pg.exec(
+        `insert into result_records(id,result_upload_id,student_user_id,course_id,student_id_raw,attempt_no,status)
+           values('rr5','ru1','u-1','c1','222-115-068',1,'regular')`,
+      );
+    } catch {
+      sameTypeRejected = true;
+    }
+    check("result_records still rejects the same identity under the same attempt type", sameTypeRejected);
+
+    // 0038: 'draft' is admitted in the academic_sessions status
+    // CHECK; an unknown status is still rejected.
+    let draftOk = false;
+    try {
+      await pg.exec(
+        `insert into academic_sessions(id,name,term,year,status)
+           values('as-draft','Autumn 2027','Autumn',2027,'draft')`,
+      );
+      draftOk = true;
+    } catch {
+      draftOk = false;
+    }
+    check("academic_sessions admits status 'draft' (0038)", draftOk);
+    let badSessionStatusRejected = false;
+    try {
+      await pg.exec(
+        `insert into academic_sessions(id,name,term,year,status)
+           values('as-bad','Autumn 2028','Autumn',2028,'bogus')`,
+      );
+    } catch {
+      badSessionStatusRejected = true;
+    }
+    check("academic_sessions still rejects an unknown status", badSessionStatusRejected);
+
+    // 0040: the dash/space-insensitive student-ID index rejects
+    // '232-115-310' after '232115310' (the old case-insensitive
+    // index alone would admit both).
+    await pg.exec(
+      `insert into "user"(id,name,email,"emailVerified") values('u-n1','N1','n1@e2e-test.example',true),('u-n2','N2','n2@e2e-test.example',true);
+       insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
+         values('u-n1','N One','01000000001','n1@e2e-test.example','232115310')`,
+    );
+    let dashedRejected = false;
+    try {
+      await pg.exec(
+        `insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
+           values('u-n2','N Two','01000000002','n2@e2e-test.example','232-115-310')`,
+      );
+    } catch {
+      dashedRejected = true;
+    }
+    check("student_profiles normalised student-ID index rejects a dashed variant of an existing ID (0040)", dashedRejected);
+
+    // 0041: result_replacements — one PENDING request per published
+    // record; a request cannot name its own record as its source.
+    let replacementOk = false;
+    try {
+      await pg.exec(
+        `insert into result_replacements(id,result_record_id,source_record_id,proposed_letter_grade,proposed_grade_point,requested_by)
+           values('rpl-1','rr1','rr3','A','3.75','u-1')`,
+      );
+      replacementOk = true;
+    } catch {
+      replacementOk = false;
+    }
+    check("result_replacements accepts a pending request (0041)", replacementOk);
+    let rplSecondPendingRejected = false;
+    try {
+      await pg.exec(
+        `insert into result_replacements(id,result_record_id,source_record_id,proposed_letter_grade,requested_by)
+           values('rpl-2','rr1','rr4','A','u-1')`,
+      );
+    } catch {
+      rplSecondPendingRejected = true;
+    }
+    check("result_replacements rejects a second PENDING request for the same published record", rplSecondPendingRejected);
+    let rplSelfSourceRejected = false;
+    try {
+      await pg.exec(
+        `insert into result_replacements(id,result_record_id,source_record_id,proposed_letter_grade,requested_by)
+           values('rpl-4','rr3','rr3','A','u-1')`,
+      );
+    } catch {
+      rplSelfSourceRejected = true;
+    }
+    check("result_replacements rejects a request whose source is its own record", rplSelfSourceRejected);
+
+    // 0042: two faculty profiles may share one short form (D8) —
+    // the 0014 unique constraint on faculty_profiles.short_form is
+    // gone, so both inserts succeed.
+    let sharedShortFormOk = false;
+    try {
+      await pg.exec(
+        `insert into "user"(id,name,email,"emailVerified") values('u-f1','F One','f1@e2e-test.example',true),('u-f2','F Two','f2@e2e-test.example',true);
+         insert into faculty_profiles(id,user_id,short_form,approval_status)
+           values('fp-d8a','u-f1','D8X','APPROVED'),('fp-d8b','u-f2','D8X','APPROVED')`,
+      );
+      sharedShortFormOk = true;
+    } catch {
+      sharedShortFormOk = false;
+    }
+    check("faculty_profiles admits two profiles sharing one short form (0042)", sharedShortFormOk);
 
     // --- Notification Gap Fix (0018) constraint checks ---
     // The (type, entity, user) unique index is the duplicate

@@ -33,6 +33,7 @@ import {
   type RoutineExtraction,
 } from "./extract.server.ts";
 import {
+  createRoutineDbFromPort,
   createSqlRoutineDb,
   liveRoutineMatchCounts,
   matchRoutineEntries,
@@ -40,7 +41,7 @@ import {
   type RoutineMatchSummary,
 } from "./match.server.ts";
 import { deriveSession } from "../academic/session-from-pdf.ts";
-import { findOrCreateAcademicSession } from "../academic/session.server.ts";
+import { findOrCreateAcademicSession, maybeActivateSession } from "../academic/session.server.ts";
 import {
   summarizeIssueTypes,
   validateRoutineEntries,
@@ -692,7 +693,7 @@ export async function publishRoutineImpl(
   adminUserId: string,
   uploadId: string,
   deps: RoutineAdminDeps = {},
-): Promise<{ versionNo: number; entries: number }> {
+): Promise<{ versionNo: number; entries: number; sessionActivated: boolean }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const runTx = deps.tx ?? withTransaction;
@@ -779,6 +780,13 @@ export async function publishRoutineImpl(
       `update routine_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
       [uploadId, adminUserId],
     );
+    // D5: this publication may be the second milestone (a Result
+    // already published for the session) — activate the session in
+    // the SAME transaction, so the session never flips without the
+    // publication that earned it. If another session is already
+    // active, the session stays `upcoming` and activation is an
+    // explicit Super Admin act; a replacement never touches status.
+    const activation = await maybeActivateSession(txDb, upload.academicSessionId);
     await txDb.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
        values ($1, 'routine.published', null, 'routine_upload', $2, $3::jsonb, now())`,
@@ -788,7 +796,7 @@ export async function publishRoutineImpl(
         JSON.stringify({ versionNo, entries: entries.length, sessionId: upload.academicSessionId }),
       ],
     );
-    return { versionNo, entries: entries.length, sessionId: upload.academicSessionId };
+    return { versionNo, entries: entries.length, sessionId: upload.academicSessionId, sessionActivated: activation.activated };
   });
   // Notification AFTER the publish committed (version + upload +
   // audit rows above). Best effort only: a dispatcher failure is
@@ -811,5 +819,183 @@ export async function publishRoutineImpl(
       detail: `routine_published version ${result.versionNo}`,
     },
   );
-  return { versionNo: result.versionNo, entries: result.entries };
+  return { versionNo: result.versionNo, entries: result.entries, sessionActivated: result.sessionActivated };
+}
+
+// ---------------------------------------------------------------------------
+// D6: restore an archived (non-current) Routine version (Owner Decision
+// Resolution 2026-12-11). Super Admin only. The version's entries are
+// REVALIDATED against the CURRENT academic data first — a course,
+// faculty member, batch/section or offering that no longer resolves
+// blocks the restore, so a restore can never resurrect a routine the
+// academic DB no longer supports. A successful restore creates a NEW
+// version (new publication event, audited as `routine.restored`);
+// history is never rewritten — the superseded versions keep their
+// rows, their numbers and their published_at — and exactly one
+// version is current afterwards (same one-statement flip as publish).
+// The stored entries are NOT rewritten: revalidation is a check, not
+// a correction. The session status is untouched (a restore is not a
+// first publication — the Routine milestone was already met when the
+// version first published — so D5 activation never applies here).
+// ---------------------------------------------------------------------------
+
+export async function restoreRoutineVersionImpl(
+  adminUserId: string,
+  versionId: string,
+  deps: RoutineAdminDeps = {},
+): Promise<{ versionNo: number; sourceVersionNo: number; entries: number }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const runTx = deps.tx ?? withTransaction;
+  const result = await runTx(async (txDb) => {
+    const locked = await txDb.query(
+      `select id, academic_session_id, routine_upload_id, version_no, is_current
+       from routine_versions where id = $1 for update`,
+      [versionId],
+    );
+    const version = locked[0];
+    if (!version) throw new Error("NOT_FOUND: routine version not found.");
+    if (version.is_current === true) {
+      throw new Error("INVALID_STATUS: this version is already the current routine — there is nothing to restore.");
+    }
+    const sessionId = String(version.academic_session_id);
+    const uploadId = String(version.routine_upload_id);
+    const sourceVersionNo = toNum(version.version_no) ?? 0;
+    // The version's entries, read back exactly as the preview reads
+    // them (raw short forms + batch/section joins), then re-matched
+    // against the CURRENT academic data.
+    const rows = await txDb.query(
+      `select re.*, b.batch_no, s.name as section_name
+       from routine_entries re
+       left join batches b on b.id = re.batch_id
+       left join sections s on s.id = re.section_id
+       where re.routine_upload_id = $1
+       order by re.day_of_week, re.start_time, b.batch_no, s.name`,
+      [uploadId],
+    );
+    if (rows.length === 0) {
+      throw new Error("RESTORE_BLOCKED: this version has no entries to restore.");
+    }
+    // Slot index is derived from the distinct start times, as the
+    // preview does — the table stores times, not indexes.
+    const slotOrder = [...new Set(rows.map((r) => String(r.start_time)))].sort();
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"] as const;
+    const candidates: RoutineEntry[] = rows.map((r) => {
+      const dayOfWeek = toNum(r.day_of_week) ?? 0;
+      return {
+        batchNo: r.batch_no == null ? "" : String(r.batch_no),
+        batchLabel: r.batch_no == null ? "" : `${r.batch_no} ${String(r.section_name ?? "")}`.trim(),
+        section: (r.section_name as string | null) ?? "",
+        studentCount: null,
+        dayOfWeek,
+        dayName: dayNames[dayOfWeek] ?? "Sunday",
+        slotIndex: slotOrder.indexOf(String(r.start_time)),
+        startTime: String(r.start_time),
+        endTime: String(r.end_time),
+        courseShortForm: (r.course_short_form_raw as string | null) ?? "",
+        room: (r.room as string | null) ?? null,
+        facultyShortForm: (r.faculty_short_form_raw as string | null) ?? null,
+        rawCourse: (r.course_short_form_raw as string | null) ?? "",
+        rawRoom: (r.room_raw as string | null) ?? null,
+        rawFaculty: (r.faculty_short_form_raw as string | null) ?? null,
+        page: 1,
+      };
+    });
+    // The matcher reads through the TRANSACTION's connection
+    // (createRoutineDbFromPort): reading through the shared pool
+    // from inside the transaction deadlocks PGlite (and would see
+    // pre-transaction state on Postgres).
+    const routineDb = createRoutineDbFromPort(txDb);
+    const { entries: matched, summary } = await matchRoutineEntries(candidates, routineDb, sessionId);
+    const unresolved = matched.filter((e) => e.matchStatus !== "matched");
+    if (unresolved.length > 0) {
+      const first = unresolved
+        .slice(0, 5)
+        .map((e) => e.matchNotes ?? e.matchStatus)
+        .join("; ");
+      throw new Error(
+        `RESTORE_BLOCKED: ${unresolved.length} entr${unresolved.length === 1 ? "y no longer resolves" : "ies no longer resolve"} against the current academic data — ${first}. Correct the academic data or the entries first.`,
+      );
+    }
+    const noOffering = matched.filter((e) => !e.courseOfferingId);
+    if (noOffering.length > 0) {
+      throw new Error(
+        `RESTORE_BLOCKED: ${noOffering.length} entr${noOffering.length === 1 ? "y has" : "ies have"} no course offering for this session — create the offering in Academic management first.`,
+      );
+    }
+    // Conflict revalidation on the re-matched set (same validator the
+    // publish guard uses): a restored routine that now double-books
+    // a room or a teacher is refused, not silently published.
+    const validation = validateRoutineEntries(matched);
+    if (!validation.publishable) {
+      const first = validation.issues
+        .filter((i) => i.severity === "error")
+        .slice(0, 5)
+        .map((i) => i.message)
+        .join("; ");
+      throw new Error(
+        `RESTORE_BLOCKED: ${validation.errors} error(s) remain on revalidation — ${first}.`,
+      );
+    }
+    const maxRows = await txDb.query(
+      `select coalesce(max(version_no), 0)::int as max_no from routine_versions where academic_session_id = $1`,
+      [sessionId],
+    );
+    const versionNo = (toNum(maxRows[0]?.max_no) ?? 0) + 1;
+    const inserted = await txDb.query(
+      `insert into routine_versions (academic_session_id, routine_upload_id, version_no, published_by, is_current)
+       values ($1, $2, $3, $4, false) returning id`,
+      [sessionId, uploadId, versionNo, adminUserId],
+    );
+    const newVersionId = String(inserted[0].id);
+    await txDb.query(
+      `update routine_versions set is_current = (id = $2) where academic_session_id = $1`,
+      [sessionId, newVersionId],
+    );
+    await txDb.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+       values ($1, 'routine.restored', null, 'routine_version', $2, $3::jsonb, now())`,
+      [
+        adminUserId,
+        newVersionId,
+        JSON.stringify({
+          sourceVersionId: versionId,
+          sourceVersionNo,
+          versionNo,
+          entries: matched.length,
+          sessionId,
+          uploadId,
+          unknownCourse: summary.unknownCourse,
+          unknownFaculty: summary.unknownFaculty,
+          ambiguous: summary.ambiguous,
+        }),
+      ],
+    );
+    return { versionNo, sourceVersionNo, entries: matched.length, sessionId, uploadId, newVersionId };
+  });
+  // Notify AFTER the restore committed — the students' current
+  // routine changed, so this is a new publication event for them
+  // too. The entity carries the restore marker so the dispatcher
+  // dedup does not swallow it behind the original publish notice
+  // for the same upload (same pattern as the D7 corrected-result
+  // notice). Best effort only — it can never fail the restore.
+  const notify = deps.notifyPublished ?? notifyRoutinePublished;
+  await runNotificationBestEffort(
+    db,
+    () =>
+      notify(db, {
+        uploadId: result.uploadId,
+        versionNo: result.versionNo,
+        entries: result.entries,
+        sessionId: result.sessionId,
+        entityId: `${result.uploadId}#restore:${result.newVersionId}`,
+      }),
+    {
+      actorUserId: adminUserId,
+      targetType: "routine_version",
+      targetId: result.newVersionId,
+      detail: `routine.restored version ${result.versionNo} (from v${result.sourceVersionNo})`,
+    },
+  );
+  return { versionNo: result.versionNo, sourceVersionNo: result.sourceVersionNo, entries: result.entries };
 }

@@ -1,26 +1,27 @@
 /**
  * Re-registration after rejection (0020, owner brief 2026-11-30 §3;
- * OTP-GATED by 0021, owner decision H1, 2026-12-02).
+ * OTP-GATED by 0021, owner decision H1, 2026-12-02 — the token gate
+ * for the SUBMIT step SUPERSEDED 2026-12-11 ~15:42 by owner decision:
+ * the plain registration form re-opens a rejected application WITHOUT
+ * a token. The `?reregister=1` link flow is kept: a token presented
+ * with the submit is still consumed atomically when valid).
  *
  * A rejected applicant may re-register with the same email and student
- * ID — but ONLY after proving inbox ownership: a 6-digit OTP is sent to
- * the rejected account's email, and verifying it issues a single-use
- * 30-minute token that the re-registration submit must present. The
- * application re-opens on the SAME "user" row (profile updated in
+ * ID — from the plain form or, with a valid token, from the link flow.
+ * The application re-opens on the SAME "user" row (profile updated in
  * place, new verification_requests row, credential password replaced,
  * sessions revoked, old activation tokens/sessions + live activation
  * OTPs consumed, audit row `registration.reregistered`). The rejected
  * request, its reviews, its audit rows and its ID documents are all
  * preserved — history is never deleted.
  *
- * Without a valid token the submit is refused with the exact generic
- * `DUPLICATE_REGISTRATION` (SEC-29 — the response must not confirm the
- * email is rejected): no password change, no new request row.
- *
- * Every other taken email still 409s with the exact generic
- * `DUPLICATE_REGISTRATION` (SEC-29): pending, approved-awaiting-
- * activation, active, suspended, and a profile-rejected row whose
- * latest request is NOT rejected.
+ * A rejected email is the ONLY email that re-opens: every other taken
+ * email still 409s with the exact generic `DUPLICATE_REGISTRATION`
+ * (SEC-29): pending, approved-awaiting-activation, active, suspended,
+ * and a profile-rejected row whose latest request is NOT rejected.
+ * The 3-attempt ledger cap still applies; a plain-form submit that
+ * hits it gets the generic duplicate (SEC-29), while a token-backed
+ * submit gets the specific `RE_REGISTRATION_LIMIT_REACHED`.
  *
  * Real PGLite (all migrations applied, including 0020 + 0021) via an
  * injected transaction runner — the same transaction semantics
@@ -35,6 +36,7 @@ import { createTestPglite, type TestPglite } from "../test-pglite.ts";
 import {
   DUPLICATE_REGISTRATION,
   DUPLICATE_REGISTRATION_MESSAGE,
+  hashReregistrationToken,
   registerStudent,
   type DbPort,
   type RegisterStudentResult,
@@ -44,6 +46,12 @@ import {
   requestReregistrationOtp,
   verifyReregistrationOtp,
 } from "./reregistration-otp.server.ts";
+import {
+  ACTIVATION_LINK_INVALID,
+  hashActivationToken,
+  openActivationLink,
+} from "./activation.server.ts";
+import { RE_REGISTRATION_LIMIT_REACHED } from "./reregistration-ledger.server.ts";
 import type { EmailMessage } from "../email.server.ts";
 
 let t: TestPglite;
@@ -378,6 +386,170 @@ describe("re-registration after rejection (0020 + OTP gate 0021)", () => {
       [REJECTED_REQUEST],
     );
     assert.deepEqual(old?.academic_selection, {});
+    await t.pg.close();
+  });
+
+  it("plain-form re-registration WITHOUT a token re-opens the rejected application (owner decision 2026-12-11)", async () => {
+    // This is the live bug: the plain form 409'd for a rejected email
+    // because the OTP-gated token was mandatory. The submit now
+    // succeeds with no token at all — same user row, new pending
+    // request, password replaced, sessions revoked, old activation
+    // artefacts consumed, audit row written.
+    const result = await runRegister(baseInput());
+    assert.equal(result.status, "pending_review");
+    assert.equal(result.userId, REJECTED_USER);
+    assert.equal(result.reRegistered, true);
+    assert.notEqual(result.verificationRequestId, REJECTED_REQUEST);
+
+    const profile = await row(
+      `select status, rejection_reason from student_profiles where user_id = $1`,
+      [REJECTED_USER],
+    );
+    assert.equal(profile?.status, "pending_review");
+    assert.equal(profile?.rejection_reason, null);
+    const requests = await t.sql.query(
+      `select id, status from verification_requests where user_id = $1 order by submitted_at asc`,
+      [REJECTED_USER],
+    );
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].id, REJECTED_REQUEST);
+    assert.equal(requests[0].status, "rejected");
+    assert.equal(requests[1].id, result.verificationRequestId);
+    assert.equal(requests[1].status, "pending_review");
+    const user = await row(
+      `select "emailVerified" from "user" where id = $1`,
+      [REJECTED_USER],
+    );
+    assert.equal(user?.emailVerified, false, "re-registration never verifies the email by itself");
+    const account = await row(
+      `select password from "account" where "userId" = $1 and "providerId" = 'credential'`,
+      [REJECTED_USER],
+    );
+    assert.equal(
+      await verifyPassword({ password: "NewPassword123", hash: String(account?.password) }),
+      true,
+    );
+    assert.equal(
+      (await t.sql.query(`select count(*)::int as n from "session" where "userId" = $1`, [REJECTED_USER]))[0].n,
+      0,
+    );
+    const token = await row(`select consumed_at from activation_tokens where token_hash = 'tok-old'`);
+    assert.notEqual(token?.consumed_at, null);
+    const otp = await row(`select consumed_at from otp_codes where id = 'otp-old'`);
+    assert.notEqual(otp?.consumed_at, null);
+    const audit = await row(
+      `select action, metadata from audit_logs where target_user_id = $1 and action = 'registration.reregistered'`,
+      [REJECTED_USER],
+    );
+    assert.ok(audit, "registration.reregistered audit row must exist");
+    assert.equal((audit?.metadata as Record<string, unknown>).previousRequestId, REJECTED_REQUEST);
+    // No re-registration token was presented, so none was consumed.
+    assert.equal(
+      (await t.sql.query(`select count(*)::int as n from reregistration_tokens where user_id = $1`, [REJECTED_USER]))[0].n,
+      0,
+    );
+    await t.pg.close();
+  });
+
+  it("a garbage / expired token no longer blocks the plain-form re-registration", async () => {
+    // Expired token, seeded directly (expired 1 minute ago).
+    await t.sql.query(
+      `insert into reregistration_tokens (token_hash, user_id, identifier, expires_at)
+       values ($1, $2, $3, now() - interval '1 minute')`,
+      [hashReregistrationToken("expired-token-plaintext"), REJECTED_USER, REJECTED_EMAIL],
+    );
+    for (const badToken of [
+      "not-a-real-token",
+      "expired-token-plaintext",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ]) {
+      // Each attempt re-registers... only the FIRST can succeed (the
+      // second finds a pending application and 409s), so seed a fresh
+      // rejected state per attempt by resetting the profile/request.
+      const result = await runRegister(baseInput({ reregistrationToken: badToken }));
+      assert.equal(result.status, "pending_review");
+      assert.equal(result.reRegistered, true);
+      await t.sql.query(
+        `update student_profiles set status = 'rejected', rejection_reason = 'a network errror' where user_id = $1`,
+        [REJECTED_USER],
+      );
+      await t.sql.query(
+        `update verification_requests set status = 'rejected' where id = $1`,
+        [result.verificationRequestId],
+      );
+    }
+    await t.pg.close();
+  });
+
+  it("an old activation link cannot open after re-registration (scenario 9)", async () => {
+    // A live activation link minted for the OLD application: the seed
+    // already holds one live token row for the old request ('tok-old'
+    // — a placeholder hash); re-hash it to a token whose plaintext
+    // this test knows, so the link can actually be opened. The
+    // one-live-token-per-request index forbids inserting a second
+    // live row for the same request, and the seeded session row
+    // references the token hash by FK — so the seeded session row is
+    // removed first (synthetic seed data, this test's DB only).
+    const oldLinkToken = "old-link-plaintext-token-0123456789abcdef";
+    await t.sql.query(`delete from activation_sessions where session_token_hash = 'ses-old'`);
+    await t.sql.query(
+      `update activation_tokens set token_hash = $1 where token_hash = 'tok-old'`,
+      [hashActivationToken(oldLinkToken)],
+    );
+    const result = await runRegister(baseInput());
+    assert.equal(result.reRegistered, true);
+    const tokenRow = await row(
+      `select consumed_at from activation_tokens where token_hash = $1`,
+      [hashActivationToken(oldLinkToken)],
+    );
+    assert.notEqual(tokenRow?.consumed_at, null, "the old link must be consumed by re-registration");
+    await assert.rejects(
+      () => openActivationLink(oldLinkToken, { db: plainDb(), tx }),
+      (err: unknown) => {
+        assert.equal((err as { code: string }).code, ACTIVATION_LINK_INVALID);
+        return true;
+      },
+    );
+    await t.pg.close();
+  });
+
+  it("cap reached: plain-form submit gets the generic duplicate; token-backed submit gets RE_REGISTRATION_LIMIT_REACHED", async () => {
+    // Three ledger attempts already consumed (the owner cap: 3 new
+    // attempts after the original registration).
+    await t.sql.query(
+      `insert into re_registration_attempts (user_id, applicant_kind, attempt_no, verification_request_id)
+       values ($1, 'student', 1, $2), ($1, 'student', 2, $2), ($1, 'student', 3, $2)`,
+      [REJECTED_USER, REJECTED_REQUEST],
+    );
+    // Plain form: the cap refusal must NOT name re-registration
+    // (SEC-29 — an anonymous caller must not learn the email is a
+    // rejected applicant who exhausted their attempts).
+    await assert.rejects(() => runRegister(baseInput()), (err: unknown) => {
+      assert.equal((err as { code: string }).code, DUPLICATE_REGISTRATION);
+      assert.equal((err as { status: number }).status, 409);
+      assert.equal((err as Error).message, DUPLICATE_REGISTRATION_MESSAGE);
+      return true;
+    });
+    // Token-backed (inbox proven): the specific cap error is returned.
+    const token = await obtainReregistrationToken(REJECTED_EMAIL);
+    await assert.rejects(
+      () => runRegister(baseInput({ reregistrationToken: token })),
+      (err: unknown) => {
+        assert.equal((err as { code: string }).code, RE_REGISTRATION_LIMIT_REACHED);
+        assert.equal((err as { status: number }).status, 409);
+        return true;
+      },
+    );
+    // Nothing changed: still one rejected request, profile rejected.
+    assert.equal(
+      (await t.sql.query(`select count(*)::int as n from verification_requests where user_id = $1`, [REJECTED_USER]))[0].n,
+      1,
+    );
+    const profile = await row(
+      `select status from student_profiles where user_id = $1`,
+      [REJECTED_USER],
+    );
+    assert.equal(profile?.status, "rejected");
     await t.pg.close();
   });
 

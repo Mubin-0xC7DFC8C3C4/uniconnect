@@ -236,6 +236,26 @@ describe("routine matching (synthetic PGLite)", () => {
     assert.match(entries[0].matchNotes ?? "", /not found in the academic DB/);
   });
 
+  it("D8: two faculty sharing one short form make the entry ambiguous — never auto-linked, never a new account", async () => {
+    // Short forms carry NO unique constraint: a second profile may
+    // legitimately share 'BAH'. The matcher must see both and wait
+    // for an Admin decision instead of silently picking one.
+    await pg.exec(
+      `insert into "user"(id,name,email,"emailVerified") values('fac-2','Dr C','c@e2e-test.example',true);
+       insert into faculty_profiles(id,user_id,designation,short_form,approval_status)
+         values('fp2','fac-2','Lecturer','BAH','APPROVED')`,
+    );
+    const db = createSqlRoutineDb(() => Promise.resolve(sql));
+    const { entries, summary } = await matchRoutineEntries([entry()], db, "as1");
+    assert.equal(entries[0].matchStatus, "ambiguous");
+    assert.equal(entries[0].facultyProfileId, null);
+    assert.match(entries[0].matchNotes ?? "", /multiple faculty profiles share short form "BAH"/);
+    assert.equal(summary.total, 1);
+    assert.equal(summary.matched, 0);
+    assert.equal(summary.ambiguous, 1);
+    assert.equal(summary.unknownFaculty, 0, "ambiguous is not unknown — the short form resolved to several profiles");
+  });
+
   it("live header counts counted from stored rows equal the matcher summary", async () => {
     // The preview header must not trust the stored extraction
     // summary (written once at extraction time, never updated by
@@ -327,6 +347,20 @@ describe("live routine match counts (from stored rows)", () => {
     ]);
     assert.equal(counts.unknownFaculty, 0);
     assert.equal(counts.missingBatchSection, 1);
+  });
+
+  it("D8: an ambiguous entry counts as ambiguous only — never as unknown faculty", () => {
+    const counts = liveRoutineMatchCounts([
+      { matchStatus: "ambiguous", facultyShortForm: "BAH", facultyProfileId: null, batchNo: 60, section: "A" },
+    ]);
+    assert.deepEqual(counts, {
+      total: 1,
+      matched: 0,
+      unknownCourse: 0,
+      unknownFaculty: 0,
+      missingBatchSection: 0,
+      ambiguous: 1,
+    });
   });
 });
 

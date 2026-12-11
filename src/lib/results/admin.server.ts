@@ -59,6 +59,7 @@ import {
 import {
   REFERENCE_COURSE_CODES,
   isReferenceExamination,
+  validateGradePair,
 } from "./result-schema.ts";
 import {
   notifyResultsCorrected,
@@ -68,6 +69,7 @@ import {
   type ResultsCorrectedInput,
   type ResultsPublishedInput,
 } from "../notifications.server.ts";
+import { maybeActivateSession } from "../academic/session.server.ts";
 
 export type { DbPort };
 
@@ -296,12 +298,17 @@ async function storeMatchedRecords(
     if (r.studentUserId === null || r.courseId === null) {
       attemptNo = nullKeySeq;
     } else if (matchStatus === "duplicate") {
+      // D1: the parking scope includes the attempt TYPE — a duplicate
+      // Regular attempt parks after the highest REGULAR attempt, and
+      // a duplicate Retake after the highest RETAKE attempt. A
+      // Regular attempt 1 never blocks a Retake attempt 1.
       const maxRows = await db.query(
         `select coalesce(max(attempt_no), 0)::int as max_no from result_records
           where student_user_id = $1 and course_id = $2
             and semester_id is not distinct from $3
-            and academic_session_id is not distinct from $4`,
-        [r.studentUserId, r.courseId, semesterId, sessionId],
+            and academic_session_id is not distinct from $4
+            and status = $5`,
+        [r.studentUserId, r.courseId, semesterId, sessionId, r.status],
       );
       const maxNo = Number(maxRows[0]?.max_no ?? 0);
       attemptNo = maxNo + 1;
@@ -765,6 +772,13 @@ export async function correctResultRecordImpl(
     gradePoint?: string | null;
     confirmRetake?: boolean;
     reason?: string;
+    /**
+     * D1: the Admin selects the attempt type when the PDF did not
+     * determine it (or determined it wrong). Changing the type
+     * re-keys the record's identity — it is tracked in
+     * `result_corrections` like any other field change.
+     */
+    attemptType?: "regular" | "retake" | "supplementary";
   },
   deps: ResultAdminDeps = {},
 ): Promise<{ recordId: string; matchStatus: string; attemptNo: number }> {
@@ -801,13 +815,18 @@ export async function correctResultRecordImpl(
   const sessionId = (row.academic_session_id as string | null) ?? null;
   const targetSemesterName = await loadSemesterName(db, semesterId);
   const resultDb = deps.resultDb ?? createSqlResultDb();
+  const attemptType =
+    input.attemptType ?? (String(row.status) as "regular" | "retake" | "supplementary");
+  if (!["regular", "retake", "supplementary"].includes(attemptType)) {
+    throw new Error("INVALID_INPUT: attempt type must be regular, retake or supplementary.");
+  }
   const candidate: ExtractedResultRecord = {
     studentIdRaw,
     courseCodeRaw,
     courseTitleRaw: (row.course_title_raw as string | null) ?? "",
     letterGrade,
     gradePoint: gradePoint === null ? null : String(gradePoint),
-    status: String(row.status) as "regular" | "retake" | "supplementary",
+    status: attemptType,
     ocrConfidence: toNum(row.ocr_confidence),
     ambiguous: false,
     page: 1,
@@ -839,18 +858,20 @@ export async function correctResultRecordImpl(
     // parking number (>= 1000) it was stored under while unmatched.
     attemptNo = 1;
   } else if (matched.matchStatus === "duplicate" && matched.studentUserId && matched.courseId) {
-    // The corrected record collides with an existing attempt 1 (that is
+    // The corrected record collides with an existing attempt (that is
     // why it is a duplicate) — the DB unique index forbids storing it
-    // at attempt 1. Park it at the next free attempt number and keep
-    // status `duplicate` until Admin confirms the retake; confirming
-    // flips it to `matched` at that same attempt number.
+    // at that attempt number. Park it at the next free attempt number
+    // FOR ITS ATTEMPT TYPE (D1) and keep status `duplicate` until
+    // Admin confirms the retake; confirming flips it to `matched` at
+    // that same attempt number.
     const maxRows = await db.query(
       `select coalesce(max(attempt_no), 0)::int as max_no from result_records
         where student_user_id = $1 and course_id = $2
           and semester_id is not distinct from $3
           and academic_session_id is not distinct from $4
-          and id <> $5`,
-      [matched.studentUserId, matched.courseId, semesterId, sessionId, input.recordId],
+          and status = $5
+          and id <> $6`,
+      [matched.studentUserId, matched.courseId, semesterId, sessionId, matched.status, input.recordId],
     );
     attemptNo = (toNum(maxRows[0]?.max_no) ?? 0) + 1;
     matched = {
@@ -873,6 +894,7 @@ export async function correctResultRecordImpl(
   track("course_code_raw", row.course_code_raw, courseCodeRaw);
   track("letter_grade", row.letter_grade, letterGrade);
   track("grade_point", row.grade_point, gradePoint);
+  track("status", row.status, matched.status);
   if (attemptNo !== (toNum(row.attempt_no) ?? 1)) {
     track("attempt_no", row.attempt_no, attemptNo);
   }
@@ -881,7 +903,8 @@ export async function correctResultRecordImpl(
         set student_user_id = $2, student_id_raw = $3, course_id = $4,
             course_code_raw = $5, credit = $6, letter_grade = $7, grade_point = $8,
             attempt_no = $9, match_status = $10, match_notes = $11,
-            corrected_by = $12, corrected_at = now(), updated_at = now()
+            corrected_by = $12, corrected_at = now(), updated_at = now(),
+            status = $13
       where id = $1`,
     [
       input.recordId,
@@ -896,6 +919,7 @@ export async function correctResultRecordImpl(
       matched.matchStatus,
       matched.matchNotes,
       adminUserId,
+      matched.status,
     ],
   );
   for (const c of changes) {
@@ -1007,37 +1031,33 @@ export async function voidResultRecordImpl(
  * are flagged `is_published`; a new `result_publications` row becomes
  * current for the session+semester. Previous semesters are untouched.
  *
- * SUPERSESSION (owner decision 2026-12-10, §3.1 — same-(student,
- * course)-pair only): republishing a corrected (student, course) pair
- * demotes ONLY the previously published records for exactly those
- * pairs in this session+semester. Records for other students, other
- * courses, or other terms are untouched. A demoted record keeps its
- * original `published_at` (history is preserved — the timestamp is
- * never cleared or overwritten); only `is_published` flips to false.
- * The new record gets its own `published_at`. This fixes the old
- * contradiction where `result_publications.is_current` was demoted
- * but `result_records.is_published` never was, so students saw both
- * the old and the corrected row and `finalizeCgpaImpl` read both.
+ * NO SUPERSESSION ON PUBLISH (D1 + D7, Owner Decision Resolution
+ * 2026-12-11): publishing a new attempt never demotes an older
+ * attempt — Regular, Retake and Improvement attempts coexist and the
+ * Student Profile shows ALL attempts separately. A record whose
+ * identity matches an already-published record is refused by the D7
+ * guard (it can only be replaced through the replacement-approval
+ * flow, `approveReplacementImpl`). The old pair-based supersession
+ * was removed with D1/D7: it demoted a Regular attempt 1 when a
+ * Retake attempt 2 was published, hiding the first attempt.
+ *
+ * D5: publishing may be the session's second milestone — if a
+ * Routine has also been published for the session, it becomes
+ * `active` in this same transaction (`maybeActivateSession`).
  *
  * TRANSACTIONALITY (owner decision 2026-12-10, §3.2): the whole write
- * set — publication insert, current flip, same-pair demotion, new
- * records' publish flags, upload status, CGPA staleness marking, audit
- * rows — runs in ONE transaction (same shape as `publishRoutineImpl`:
- * upload row `FOR UPDATE` + in-transaction status re-check +
- * validation reads on the transaction). A failure anywhere rolls
- * every write back: no partial publication, and a concurrent second
- * publish blocks on the lock, then reports `ALREADY_PUBLISHED`.
- * Notifications still run AFTER the transaction commits, best-effort.
+ * set — publication insert, current flip, new records' publish flags,
+ * upload status, session activation, audit rows — runs in ONE
+ * transaction (same shape as `publishRoutineImpl`: upload row
+ * `FOR UPDATE` + in-transaction status re-check + validation reads
+ * on the transaction). A failure anywhere rolls every write back: no
+ * partial publication, and a concurrent second publish blocks on the
+ * lock, then reports `ALREADY_PUBLISHED`. Notifications still run
+ * AFTER the transaction commits, best-effort.
  *
- * CGPA (owner decision 2026-12-10, §3.2): a corrected publication
- * may land after CGPA finalization, but the old finalized CGPA must
- * not silently remain authoritative. Every finalized `cgpa_records`
- * row for a student with a superseded pair in this session+semester
- * is marked `is_finalized = false` in the same transaction (the
- * numbers stay visible with `finalized: false` until an admin
- * explicitly re-finalizes). No grading/retake/replacement/F-credit
- * rule is invented here — finalization itself stays blocked where
- * policy is unknown, exactly as before.
+ * CGPA staleness on replacement lives in `approveReplacementImpl`
+ * (D7): a replacement approval marks the affected student's
+ * finalized CGPA stale in the same transaction.
  */
 export async function publishResultsImpl(
   adminUserId: string,
@@ -1077,6 +1097,33 @@ export async function publishResultsImpl(
           `wrong semester ${validation.wrongSemester}, inconsistent ${validation.inconsistent}) — correct them before publishing.`,
       );
     }
+    // D7 guard: a record in this upload must never silently replace
+    // an already-published record with the SAME identity (student,
+    // course, semester, session, attempt type, attempt number). The
+    // matcher normally flags such records `duplicate`, but a
+    // correction or a race can still present one as `matched` — so
+    // the guard re-checks in this transaction and refuses, pointing
+    // the Admin at the replacement-approval flow. The old published
+    // result stays live until a replacement is approved.
+    const collisions = await txDb.query(
+      `select nw.id as id from result_records nw
+        join result_records old
+          on old.student_user_id = nw.student_user_id
+         and old.course_id = nw.course_id
+         and old.semester_id is not distinct from nw.semester_id
+         and old.academic_session_id is not distinct from nw.academic_session_id
+         and old.status = nw.status
+         and old.attempt_no = nw.attempt_no
+       where nw.result_upload_id = $1 and not nw.is_voided
+         and old.is_published and old.result_upload_id <> $1
+       limit 1`,
+      [uploadId],
+    );
+    if (collisions.length > 0) {
+      throw new Error(
+        "PUBLISH_BLOCKED: this upload contains a record for an attempt that is already published — a published result can only be replaced through the replacement-approval flow (request a replacement for the published record and wait for Super Admin approval).",
+      );
+    }
     // CB-2 / 0031 pair gate (in-transaction, after the
     // all-`matched` gate): duplicates / unknowns / a roll split
     // across two pairs / a truncated pair without an override all
@@ -1091,31 +1138,16 @@ export async function publishResultsImpl(
     if (blockers.length > 0) {
       return { blocked: true as const, blockers };
     }
-    // Same-pair supersession: which previously published records do
-    // this upload's (student, course) pairs replace? Only pairs in
-    // THIS upload, only this session+semester, only other uploads.
-    // Computed BEFORE the demotion, on the transaction, so the
-    // notification step after commit knows exactly what changed.
-    const supersededRows = await txDb.query(
-      `select old.id as id, old.student_user_id as student_user_id, old.course_id as course_id
-       from result_records old
-       where old.is_published
-         and old.result_upload_id <> $1
-         and old.academic_session_id = $2
-         and old.semester_id is not distinct from $3
-         and exists (
-           select 1 from result_records nw
-           where nw.result_upload_id = $1
-             and nw.student_user_id = old.student_user_id
-             and nw.course_id = old.course_id
-         )`,
-      [uploadId, upload.academicSessionId, upload.semesterId],
-    );
-    const supersededPairs = supersededRows.map((r) => ({
-      studentUserId: String(r.student_user_id),
-      courseId: String(r.course_id),
-    }));
-    const supersededStudentIds = [...new Set(supersededPairs.map((p) => p.studentUserId))];
+    // D1 + D7: publishing NEVER supersedes another record. A new
+    // attempt (different type or number) coexists with the old
+    // attempts — the Student Profile shows ALL attempts separately —
+    // and a same-identity record is refused by the D7 guard above,
+    // so the only way an old published result is replaced is the
+    // replacement-approval flow (`approveReplacementImpl`), which
+    // supersedes it in its own transaction with an audit row. The
+    // old pair-based supersession was removed with the D1/D7
+    // approval (2026-12-11): it demoted a Regular attempt 1 when a
+    // Retake attempt 2 was published, hiding the first attempt.
     // Insert the new publication as NOT current first, then flip
     // current in ONE statement (same reason as publishRoutineImpl:
     // the old clear-then-insert left a window with no current
@@ -1132,29 +1164,6 @@ export async function publishResultsImpl(
         where academic_session_id = $1 and semester_id is not distinct from $2`,
       [upload.academicSessionId, upload.semesterId, newPublicationId],
     );
-    // Demote ONLY the superseded pairs. `published_at` is deliberately
-    // NOT touched: the superseded record keeps its original publish
-    // timestamp as history. Anything not matching a pair in this
-    // upload stays published.
-    let demoted = 0;
-    if (supersededPairs.length > 0) {
-      const demotedRows = await txDb.query(
-        `update result_records old set is_published = false, updated_at = now()
-          where old.is_published
-            and old.result_upload_id <> $1
-            and old.academic_session_id = $2
-            and old.semester_id is not distinct from $3
-            and exists (
-              select 1 from result_records nw
-              where nw.result_upload_id = $1
-                and nw.student_user_id = old.student_user_id
-                and nw.course_id = old.course_id
-            )
-          returning old.id`,
-        [uploadId, upload.academicSessionId, upload.semesterId],
-      );
-      demoted = demotedRows.length;
-    }
     // 0032: voided records are never published, even if they were
     // matched before voiding.
     await txDb.query(
@@ -1166,6 +1175,12 @@ export async function publishResultsImpl(
       `update result_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
       [uploadId, adminUserId],
     );
+    // D5: this publication may be the second milestone for the
+    // session — if a Routine has also been published for it, the
+    // session becomes `active` in this same transaction. A
+    // replacement never changes session status, and a publication
+    // never deactivates anything.
+    const activation = await maybeActivateSession(txDb, upload.academicSessionId);
     // 0032: the published count is live records only — voided
     // records are kept for audit but never published.
     const liveCount = records.filter((r) => !r.isVoided).length;
@@ -1179,18 +1194,27 @@ export async function publishResultsImpl(
           records: liveCount,
           sessionId: upload.academicSessionId,
           semesterId: upload.semesterId,
-          supersededRecords: demoted,
-          supersededPairs: supersededPairs.length,
+          sessionActivated: activation.activated,
         }),
       ],
     );
-    // CGPA staleness: a corrected publication after finalization
-    // must not leave the old finalized CGPA authoritative. Mark the
-    // finalized rows of exactly the superseded students stale in
-    // this same transaction; re-finalization is an explicit admin
-    // act afterwards (finalizeCgpaImpl, unchanged).
+    // CGPA staleness (2026-12-10 §3.2, kept under D1/D7): this
+    // publication adds published records for students whose CGPA
+    // was already finalized in this session+semester — the old
+    // finalized numbers must not silently remain authoritative.
+    // Mark those rows stale in this same transaction;
+    // re-finalization is an explicit admin act afterwards. A new
+    // attempt does not demote the old one (D1), but it does change
+    // the numbers the CGPA is computed from.
+    const publishedStudentIds = [
+      ...new Set(
+        records
+          .filter((r) => !r.isVoided && r.studentUserId)
+          .map((r) => r.studentUserId as string),
+      ),
+    ];
     let staleCgpa = 0;
-    if (supersededStudentIds.length > 0) {
+    if (publishedStudentIds.length > 0) {
       const staleRows = await txDb.query(
         `update cgpa_records set is_finalized = false, updated_at = now()
           where is_finalized
@@ -1198,7 +1222,7 @@ export async function publishResultsImpl(
             and semester_id is not distinct from $2
             and student_user_id = any($3)
           returning student_user_id`,
-        [upload.academicSessionId, upload.semesterId, supersededStudentIds],
+        [upload.academicSessionId, upload.semesterId, publishedStudentIds],
       );
       staleCgpa = staleRows.length;
       if (staleCgpa > 0) {
@@ -1212,7 +1236,6 @@ export async function publishResultsImpl(
               semesterId: upload.semesterId,
               uploadId,
               students: staleRows.map((r) => String(r.student_user_id)),
-              supersededRecords: demoted,
             }),
           ],
         );
@@ -1220,11 +1243,12 @@ export async function publishResultsImpl(
     }
     return {
       published: liveCount,
-      supersededPairs,
-      supersededCount: demoted,
+      supersededPairs: [] as { studentUserId: string; courseId: string }[],
+      supersededCount: 0,
       staleCgpaCount: staleCgpa,
       sessionId: upload.academicSessionId,
       semesterId: upload.semesterId,
+      sessionActivated: activation.activated,
     };
   });
   // CB-2 refusal (see the NOTE at the pair gate): the gate returned
@@ -1249,33 +1273,12 @@ export async function publishResultsImpl(
   // Notifications AFTER the publish committed (publication + records
   // + audit rows above). Best effort only: a dispatcher failure is
   // audited as `notification.failed` and swallowed — it can never
-  // roll back or report this publish as failed. Two distinct
-  // notifications, partitioned by recipient (Q-004):
-  // - the corrected-result notification goes to the superseded
-  //   students, their linked faculty, and every platform_admin;
-  // - the initial-publication notification goes to everyone else on
-  //   the upload (a corrected student is never told twice about the
-  //   same upload).
-  const correctedUserIds = [...new Set(result.supersededPairs.map((p) => p.studentUserId))];
-  if (result.supersededCount > 0) {
-    const notifyCorrected = deps.notifyCorrected ?? notifyResultsCorrected;
-    await runNotificationBestEffort(
-      db,
-      () =>
-        notifyCorrected(db, {
-          uploadId,
-          supersededPairs: result.supersededPairs,
-          sessionId: result.sessionId,
-          semesterId: result.semesterId,
-        }),
-      {
-        actorUserId: adminUserId,
-        targetType: "result_upload",
-        targetId: uploadId,
-        detail: `result_corrected ${result.supersededCount} records superseded`,
-      },
-    );
-  }
+  // roll back or report this publish as failed. Publish sends the
+  // initial-publication notification (Q-004) to everyone on the
+  // upload. The corrected-result notification now fires from the
+  // replacement-approval flow (`approveReplacementImpl`, D7) — a
+  // publish never supersedes anything, so there is no corrected
+  // set to notify here.
   const notify = deps.notifyPublished ?? notifyResultsPublished;
   await runNotificationBestEffort(
     db,
@@ -1285,7 +1288,7 @@ export async function publishResultsImpl(
         published: result.published,
         sessionId: result.sessionId,
         semesterId: result.semesterId,
-        excludeUserIds: correctedUserIds,
+        excludeUserIds: [],
       }),
     {
       actorUserId: adminUserId,
@@ -1385,4 +1388,587 @@ export async function finalizeCgpaImpl(
     ],
   );
   return { students: byStudent.size, finalized };
+}
+
+// ---------------------------------------------------------------------------
+// D7: same-attempt replacement approval (Owner Decision Resolution
+// 2026-12-11). A published result can only be replaced through this
+// flow: the Admin requests a replacement (proposed new values), a
+// Super Admin approves or rejects it, and the published result stays
+// live and unchanged until approval. Publishing never supersedes
+// anything (see publishResultsImpl).
+// ---------------------------------------------------------------------------
+
+export interface ReplacementRequestRow {
+  id: string;
+  resultRecordId: string;
+  sourceRecordId: string | null;
+  proposedLetterGrade: string | null;
+  proposedGradePoint: number | null;
+  requestedBy: string;
+  requestReason: string | null;
+  status: string;
+  decisionReason: string | null;
+  decidedBy: string | null;
+  requestedAt: string | null;
+  decidedAt: string | null;
+  /** The published record being replaced (for the Admin list). */
+  studentIdRaw: string | null;
+  courseCodeRaw: string | null;
+  currentLetterGrade: string | null;
+  currentGradePoint: number | null;
+  attemptNo: number | null;
+  attemptType: string | null;
+}
+
+export async function listReplacementRequestsImpl(
+  adminUserId: string,
+  deps: ResultAdminDeps = {},
+): Promise<{ requests: ReplacementRequestRow[] }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select rpl.id, rpl.result_record_id, rpl.source_record_id,
+            rpl.proposed_letter_grade, rpl.proposed_grade_point,
+            rpl.requested_by, rpl.request_reason, rpl.status,
+            rpl.decision_reason, rpl.decided_by, rpl.requested_at, rpl.decided_at,
+            rr.student_id_raw, rr.course_code_raw, rr.letter_grade, rr.grade_point,
+            rr.attempt_no, rr.status as attempt_type
+       from result_replacements rpl
+       join result_records rr on rr.id = rpl.result_record_id
+      order by (rpl.status = 'pending') desc, rpl.requested_at desc
+      limit 100`,
+    [],
+  );
+  return {
+    requests: rows.map((r) => ({
+      id: String(r.id),
+      resultRecordId: String(r.result_record_id),
+      sourceRecordId: (r.source_record_id as string | null) ?? null,
+      proposedLetterGrade: (r.proposed_letter_grade as string | null) ?? null,
+      proposedGradePoint: toNum(r.proposed_grade_point),
+      requestedBy: String(r.requested_by),
+      requestReason: (r.request_reason as string | null) ?? null,
+      status: String(r.status),
+      decisionReason: (r.decision_reason as string | null) ?? null,
+      decidedBy: (r.decided_by as string | null) ?? null,
+      requestedAt: toIso(r.requested_at),
+      decidedAt: toIso(r.decided_at),
+      studentIdRaw: (r.student_id_raw as string | null) ?? null,
+      courseCodeRaw: (r.course_code_raw as string | null) ?? null,
+      currentLetterGrade: (r.letter_grade as string | null) ?? null,
+      currentGradePoint: toNum(r.grade_point),
+      attemptNo: toNum(r.attempt_no),
+      attemptType: (r.attempt_type as string | null) ?? null,
+    })),
+  };
+}
+
+/**
+ * Request a replacement for a published result.
+ *
+ * Two entry points: (a) from a parked `duplicate` record — the
+ * published record it collides with is found by identity (same
+ * student, course, semester, session, attempt type, attempt 1; the
+ * matcher only ever collides with attempt 1) and the proposed
+ * values default to the duplicate's grades; (b) with an explicit
+ * published `resultRecordId` and explicit proposed values (a Direct
+ * Edit of a published record, gated by approval). The proposed
+ * values must differ from the published ones. The request reason
+ * is required. At most one PENDING request per published record
+ * (partial unique index) — a second request is a clean conflict.
+ */
+export async function requestReplacementImpl(
+  adminUserId: string,
+  input: {
+    resultRecordId?: string;
+    sourceRecordId?: string;
+    proposedLetterGrade?: string | null;
+    proposedGradePoint?: number | null;
+    reason: string;
+  },
+  deps: ResultAdminDeps = {},
+): Promise<{ requestId: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const reason = (input.reason ?? "").trim();
+  if (!reason) {
+    throw new Error("REASON_REQUIRED: a reason is required to request a replacement.");
+  }
+  let published: Record<string, unknown> | null = null;
+  let source: Record<string, unknown> | null = null;
+  let proposedLetterGrade = input.proposedLetterGrade?.trim() || null;
+  let proposedGradePoint =
+    input.proposedGradePoint === null || input.proposedGradePoint === undefined
+      ? null
+      : Number(input.proposedGradePoint);
+  if (input.sourceRecordId) {
+    const sRows = await db.query(
+      `select * from result_records where id = $1 limit 1`,
+      [input.sourceRecordId],
+    );
+    source = sRows[0] ?? null;
+    if (!source) throw new Error("NOT_FOUND: source record not found.");
+    if (source.is_published === true) {
+      throw new Error("INVALID_STATUS: the source record is already published — it is not a replacement candidate.");
+    }
+    if (source.is_voided === true) {
+      throw new Error("INVALID_STATUS: the source record is voided.");
+    }
+    const pRows = await db.query(
+      `select * from result_records
+        where student_user_id = $1 and course_id = $2
+          and semester_id is not distinct from $3
+          and academic_session_id is not distinct from $4
+          and status = $5 and attempt_no = 1 and is_published
+        limit 1`,
+      [
+        source.student_user_id,
+        source.course_id,
+        source.semester_id,
+        source.academic_session_id,
+        source.status,
+      ],
+    );
+    published = pRows[0] ?? null;
+    if (!published) {
+      throw new Error(
+        "NOT_FOUND: no published record exists for this attempt — there is nothing to replace (confirm it as a retake instead).",
+      );
+    }
+    if (proposedLetterGrade === null && proposedGradePoint === null) {
+      proposedLetterGrade = (source.letter_grade as string | null) ?? null;
+      proposedGradePoint = toNum(source.grade_point);
+    }
+  } else if (input.resultRecordId) {
+    const pRows = await db.query(
+      `select * from result_records where id = $1 limit 1`,
+      [input.resultRecordId],
+    );
+    published = pRows[0] ?? null;
+    if (!published) throw new Error("NOT_FOUND: result record not found.");
+    if (published.is_published !== true) {
+      throw new Error("INVALID_STATUS: only a published record can be replaced — this record is not published.");
+    }
+  } else {
+    throw new Error("INVALID_INPUT: a source record or a published record is required.");
+  }
+  if (proposedLetterGrade === null && proposedGradePoint === null) {
+    throw new Error("INVALID_INPUT: a proposed letter grade or grade point is required.");
+  }
+  const oldGrade = (published.letter_grade as string | null) ?? null;
+  const oldPoint = toNum(published.grade_point);
+  const newGrade = proposedLetterGrade ?? oldGrade;
+  const newPoint = proposedGradePoint ?? oldPoint;
+  if (newGrade === oldGrade && newPoint === oldPoint) {
+    throw new Error("INVALID_INPUT: the proposed values are identical to the published result — nothing to replace.");
+  }
+  if (newGrade !== null && newPoint !== null) {
+    const pair = validateGradePair(newGrade, newPoint);
+    if (!pair.ok) {
+      throw new Error(`INVALID_INPUT: ${pair.reason ?? "letter grade and grade point do not agree"}.`);
+    }
+  }
+  const id = randomUUID();
+  try {
+    await db.query(
+      `insert into result_replacements
+         (id, result_record_id, source_record_id, proposed_letter_grade, proposed_grade_point, requested_by, request_reason)
+       values ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        id,
+        String(published.id),
+        source ? String(source.id) : null,
+        newGrade,
+        newPoint,
+        adminUserId,
+        reason,
+      ],
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    if (/result_replacements_one_pending_per_record/.test(message)) {
+      throw new Error("CONFLICT: a replacement is already pending for this published record — decide it first.");
+    }
+    throw err;
+  }
+  await db.query(
+    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+     values ($1, 'results.replacement_requested', null, 'result_record', $2, $3::jsonb, now())`,
+    [
+      adminUserId,
+      String(published.id),
+      JSON.stringify({
+        requestId: id,
+        reason,
+        proposedLetterGrade: newGrade,
+        proposedGradePoint: newPoint,
+      }),
+    ],
+  );
+  return { requestId: id };
+}
+
+/**
+ * Approve a replacement request (Super Admin only — publishing is
+ * Super Admin-only, and replacement approval is a publishing act).
+ *
+ * In ONE transaction: the published record's grades are updated in
+ * place (old values kept in `result_corrections` + `audit_logs`;
+ * the identity never changes and `published_at` is preserved), the
+ * parked duplicate that supplied the values is voided (kept for
+ * audit) so it no longer blocks its upload, the request is marked
+ * approved, and the student's finalized CGPA (if any) is marked
+ * stale. The corrected-result notification runs AFTER the commit,
+ * best-effort. A second approval, or approval of a decided request,
+ * is refused.
+ */
+export async function approveReplacementImpl(
+  adminUserId: string,
+  input: { requestId: string; reason: string },
+  deps: ResultAdminDeps = {},
+): Promise<{ requestId: string; recordId: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const reason = (input.reason ?? "").trim();
+  if (!reason) {
+    throw new Error("REASON_REQUIRED: a reason is required to approve a replacement.");
+  }
+  const runTx = deps.tx ?? withTransaction;
+  const result = await runTx(async (txDb) => {
+    const reqRows = await txDb.query(
+      `select * from result_replacements where id = $1 for update`,
+      [input.requestId],
+    );
+    const req = reqRows[0];
+    if (!req) throw new Error("NOT_FOUND: replacement request not found.");
+    if (String(req.status) !== "pending") {
+      throw new Error(`INVALID_STATUS: this replacement request is already ${String(req.status)}.`);
+    }
+    const recRows = await txDb.query(
+      `select * from result_records where id = $1 for update`,
+      [req.result_record_id],
+    );
+    const rec = recRows[0];
+    if (!rec) throw new Error("NOT_FOUND: the published record no longer exists.");
+    if (rec.is_published !== true) {
+      throw new Error("INVALID_STATUS: the record is no longer published — it cannot be replaced.");
+    }
+    const oldGrade = (rec.letter_grade as string | null) ?? null;
+    const oldPoint = toNum(rec.grade_point);
+    const newGrade = (req.proposed_letter_grade as string | null) ?? oldGrade;
+    const newPoint = toNum(req.proposed_grade_point) ?? oldPoint;
+    const changes: { field: string; oldValue: string | null; newValue: string | null }[] = [];
+    if (String(oldGrade ?? "") !== String(newGrade ?? "")) {
+      changes.push({ field: "letter_grade", oldValue: oldGrade, newValue: newGrade });
+    }
+    if (String(oldPoint ?? "") !== String(newPoint ?? "")) {
+      changes.push({
+        field: "grade_point",
+        oldValue: oldPoint === null ? null : String(oldPoint),
+        newValue: newPoint === null ? null : String(newPoint),
+      });
+    }
+    for (const c of changes) {
+      await txDb.query(
+        `insert into result_corrections (result_record_id, corrected_by, field, old_value, new_value, reason)
+         values ($1, $2, $3, $4, $5, $6)`,
+        [rec.id, adminUserId, c.field, c.oldValue, c.newValue, reason],
+      );
+    }
+    await txDb.query(
+      `update result_records set letter_grade = $2, grade_point = $3, corrected_by = $4, corrected_at = now(), updated_at = now()
+        where id = $1`,
+      [rec.id, newGrade, newPoint, adminUserId],
+    );
+    if (req.source_record_id) {
+      const srcRows = await txDb.query(
+        `select id, is_published, is_voided, page_pair_id from result_records where id = $1 for update`,
+        [req.source_record_id],
+      );
+      const src = srcRows[0];
+      if (src && src.is_published !== true && src.is_voided !== true) {
+        await txDb.query(
+          `update result_records set is_voided = true, corrected_by = $2, corrected_at = now(), updated_at = now()
+            where id = $1`,
+          [src.id, adminUserId],
+        );
+        await txDb.query(
+          `insert into result_corrections (result_record_id, corrected_by, field, old_value, new_value, reason)
+           values ($1, $2, 'is_voided', 'false', 'true', $3)`,
+          [src.id, adminUserId, `consumed by approved replacement ${String(req.id)}`],
+        );
+        const pairId = (src as Record<string, unknown>).page_pair_id;
+        if (typeof pairId === "string" && pairId) {
+          await recomputePairForUpload(txDb, pairId);
+        }
+      }
+    }
+    await txDb.query(
+      `update result_replacements set status = 'approved', decided_by = $2, decided_at = now(), decision_reason = $3, updated_at = now()
+        where id = $1`,
+      [req.id, adminUserId, reason],
+    );
+    await txDb.query(
+      `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+       values ($1, 'results.replacement_approved', null, 'result_record', $2, $3::jsonb, now())`,
+      [
+        adminUserId,
+        String(rec.id),
+        JSON.stringify({
+          requestId: String(req.id),
+          oldLetterGrade: oldGrade,
+          newLetterGrade: newGrade,
+          oldGradePoint: oldPoint,
+          newGradePoint: newPoint,
+          reason,
+        }),
+      ],
+    );
+    // CGPA staleness: the student's finalized CGPA (if any) was
+    // computed on the old grade — it must not silently remain
+    // authoritative. Mark it stale in this same transaction;
+    // re-finalization is an explicit admin act afterwards.
+    const staleRows = await txDb.query(
+      `update cgpa_records set is_finalized = false, updated_at = now()
+        where is_finalized
+          and academic_session_id = $1
+          and semester_id is not distinct from $2
+          and student_user_id = $3
+        returning student_user_id`,
+      [rec.academic_session_id, rec.semester_id, rec.student_user_id],
+    );
+    if (staleRows.length > 0) {
+      await txDb.query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'cgpa.stale_after_correction', null, 'academic_session', $2, $3::jsonb, now())`,
+        [
+          adminUserId,
+          String(rec.academic_session_id),
+          JSON.stringify({
+            semesterId: rec.semester_id,
+            requestId: String(req.id),
+            students: staleRows.map((r) => String(r.student_user_id)),
+          }),
+        ],
+      );
+    }
+    return {
+      requestId: String(req.id),
+      recordId: String(rec.id),
+      studentUserId: String(rec.student_user_id),
+      courseId: String(rec.course_id),
+      sessionId: String(rec.academic_session_id),
+      semesterId: (rec.semester_id as string | null) ?? null,
+      uploadId: String(rec.result_upload_id),
+    };
+  });
+  // Corrected-result notification AFTER the approval committed
+  // (Q-004). Best effort only — a failure is audited and never
+  // rolls the approval back. The entity is per-approval
+  // (`<uploadId>#replacement:<requestId>`): the corrected records
+  // belong to the ORIGINAL upload, whose initial publication
+  // notification already occupies the (type, entity, user) dedup
+  // key — reusing the upload id would silently swallow this notice
+  // as a replay (see `ResultsCorrectedInput.entityId`).
+  const notifyCorrected = deps.notifyCorrected ?? notifyResultsCorrected;
+  await runNotificationBestEffort(
+    db,
+    () =>
+      notifyCorrected(db, {
+        uploadId: result.uploadId,
+        supersededPairs: [{ studentUserId: result.studentUserId, courseId: result.courseId }],
+        sessionId: result.sessionId,
+        semesterId: result.semesterId,
+        entityId: `${result.uploadId}#replacement:${result.requestId}`,
+      }),
+    {
+      actorUserId: adminUserId,
+      targetType: "result_record",
+      targetId: result.recordId,
+      detail: `result_replacement_approved ${result.recordId}`,
+    },
+  );
+  return { requestId: result.requestId, recordId: result.recordId };
+}
+
+/**
+ * Reject a replacement request (Super Admin only). The published
+ * result is untouched, and the source record is untouched — the
+ * Admin may correct the proposal and request again. The rejection
+ * is recorded with its reason and retained for audit.
+ */
+export async function rejectReplacementImpl(
+  adminUserId: string,
+  input: { requestId: string; reason: string },
+  deps: ResultAdminDeps = {},
+): Promise<{ requestId: string }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const reason = (input.reason ?? "").trim();
+  if (!reason) {
+    throw new Error("REASON_REQUIRED: a reason is required to reject a replacement.");
+  }
+  const rows = await db.query(
+    `select * from result_replacements where id = $1 for update`,
+    [input.requestId],
+  );
+  const req = rows[0];
+  if (!req) throw new Error("NOT_FOUND: replacement request not found.");
+  if (String(req.status) !== "pending") {
+    throw new Error(`INVALID_STATUS: this replacement request is already ${String(req.status)}.`);
+  }
+  await db.query(
+    `update result_replacements set status = 'rejected', decided_by = $2, decided_at = now(), decision_reason = $3, updated_at = now()
+      where id = $1`,
+    [req.id, adminUserId, reason],
+  );
+  await db.query(
+    `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+     values ($1, 'results.replacement_rejected', null, 'result_record', $2, $3::jsonb, now())`,
+    [
+      adminUserId,
+      String(req.result_record_id),
+      JSON.stringify({ requestId: String(req.id), reason }),
+    ],
+  );
+  return { requestId: String(req.id) };
+}
+
+// ---------------------------------------------------------------------------
+// D4: skipped-record recovery (Owner Decision Resolution 2026-12-11).
+// Unknown-course records are retained in `result_records` with
+// match_status 'invalid_course' — never discarded. Once the course
+// is created or linked, re-matching updates the same row in place.
+// ---------------------------------------------------------------------------
+
+export interface SkippedResultRecordRow {
+  id: string;
+  uploadId: string;
+  uploadFilename: string;
+  studentIdRaw: string;
+  courseCodeRaw: string | null;
+  courseTitleRaw: string | null;
+  letterGrade: string | null;
+  gradePoint: number | null;
+  matchNotes: string | null;
+  page: number | null;
+}
+
+/**
+ * The Skipped Records list: every retained `invalid_course` record,
+ * with its original extracted data, the skip reason, and the source
+ * PDF reference. Admin-only. Filter by upload, or across all
+ * uploads when no upload is given.
+ */
+export async function listSkippedResultRecordsImpl(
+  adminUserId: string,
+  input: { uploadId?: string | null } = {},
+  deps: ResultAdminDeps = {},
+): Promise<{ records: SkippedResultRecordRow[] }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select rr.id, rr.result_upload_id, ru.original_filename,
+            rr.student_id_raw, rr.course_code_raw, rr.course_title_raw,
+            rr.letter_grade, rr.grade_point, rr.match_notes, rr.source_page
+       from result_records rr
+       join result_uploads ru on ru.id = rr.result_upload_id
+      where rr.match_status = 'invalid_course'
+        and not rr.is_voided
+        and ($1::text is null or rr.result_upload_id = $1)
+      order by ru.created_at desc, rr.student_id_raw, rr.course_code_raw`,
+    [input.uploadId ?? null],
+  );
+  return {
+    records: rows.map((r) => ({
+      id: String(r.id),
+      uploadId: String(r.result_upload_id),
+      uploadFilename: String(r.original_filename),
+      studentIdRaw: String(r.student_id_raw),
+      courseCodeRaw: (r.course_code_raw as string | null) ?? null,
+      courseTitleRaw: (r.course_title_raw as string | null) ?? null,
+      letterGrade: (r.letter_grade as string | null) ?? null,
+      gradePoint: toNum(r.grade_point),
+      matchNotes: (r.match_notes as string | null) ?? null,
+      page: r.source_page === null || r.source_page === undefined ? null : Number(r.source_page),
+    })),
+  };
+}
+
+/**
+ * Re-match one stored record (recovery after the missing course or
+ * student was created or linked). Reuses the correction flow, so
+ * the row is updated in place — never a duplicate row — and the
+ * pair is recomputed when the match changes. Refuses published or
+ * voided records (a published record goes through the
+ * replacement-approval flow).
+ */
+export async function rematchResultRecordImpl(
+  adminUserId: string,
+  input: { recordId: string; reason?: string },
+  deps: ResultAdminDeps = {},
+): Promise<{ recordId: string; matchStatus: string; attemptNo: number }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select * from result_records where id = $1 limit 1`,
+    [input.recordId],
+  );
+  const row = rows[0];
+  if (!row) throw new Error("NOT_FOUND: result record not found.");
+  if (row.is_published === true) {
+    throw new Error("INVALID_STATUS: a published record cannot be re-matched — use the replacement-approval flow.");
+  }
+  if (row.is_voided === true) {
+    throw new Error("INVALID_STATUS: a voided record cannot be re-matched.");
+  }
+  return correctResultRecordImpl(
+    adminUserId,
+    {
+      recordId: input.recordId,
+      studentIdRaw: String(row.student_id_raw),
+      courseCodeRaw: String(row.course_code_raw ?? ""),
+      reason: input.reason ?? "re-match after the missing course or student was created or linked",
+    },
+    deps,
+  );
+}
+
+/**
+ * Re-match every skipped (`invalid_course`) record of one upload in
+ * place. Records whose course still does not exist stay skipped —
+ * they are counted, not failed — so a partial recovery never aborts
+ * the batch. Reprocessing cannot duplicate a publication: each row
+ * is updated in place and the unique identity key is the backstop.
+ */
+export async function rematchSkippedRecordsImpl(
+  adminUserId: string,
+  input: { uploadId: string },
+  deps: ResultAdminDeps = {},
+): Promise<{ rematched: number; matched: number; stillSkipped: number }> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const rows = await db.query(
+    `select id from result_records
+      where result_upload_id = $1 and match_status = 'invalid_course'
+        and not is_voided and not is_published`,
+    [input.uploadId],
+  );
+  let matched = 0;
+  let stillSkipped = 0;
+  for (const row of rows) {
+    try {
+      const res = await rematchResultRecordImpl(
+        adminUserId,
+        { recordId: String(row.id) },
+        deps,
+      );
+      if (res.matchStatus === "matched") matched += 1;
+      else stillSkipped += 1;
+    } catch {
+      stillSkipped += 1;
+    }
+  }
+  return { rematched: rows.length, matched, stillSkipped };
 }

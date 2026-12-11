@@ -267,14 +267,59 @@ describe("academic sessions: at most one active (P-1, 0030)", () => {
       `select count(*)::int as count from academic_sessions where status = 'active'`,
     );
     assert.equal(between[0].count, 0);
-    const next = await saveAcademicImpl(
+    // D5: a session cannot be created `active` without both
+    // milestones — it starts draft, and activation needs a Routine
+    // and a Result published for it.
+    const draft = await saveAcademicImpl(
       ADMIN,
-      { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "active" } },
+      { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "draft" } },
       { db },
     );
-    assert.ok(next.id);
+    await assert.rejects(
+      saveAcademicImpl(
+        ADMIN,
+        { kind: "session", id: draft.id, fields: { status: "active" } },
+        { db },
+      ),
+      /ACTIVATION_BLOCKED/,
+    );
+    await t.pg.exec(
+      `insert into routine_uploads(id,uploaded_by,original_filename,storage_key) values('ru-1','${ADMIN}','r.pdf','k1');
+       insert into routine_versions(id,academic_session_id,routine_upload_id,version_no,is_current)
+         values('rv-1','${draft.id}','ru-1',1,true);
+       insert into result_uploads(id,uploaded_by,original_filename,storage_key) values('res-1','${ADMIN}','r.pdf','k2');
+       insert into semesters(id,academic_session_id,name) values('sem-1','${draft.id}','3rd year 1st term');
+       insert into result_publications(id,academic_session_id,semester_id,result_upload_id,is_current)
+         values('rp-1','${draft.id}','sem-1','res-1',true)`,
+    );
+    const next = await saveAcademicImpl(
+      ADMIN,
+      { kind: "session", id: draft.id, fields: { status: "active" } },
+      { db },
+    );
+    assert.equal(next.id, draft.id);
     const active = await db.query(`select id from academic_sessions where status = 'active'`);
-    assert.deepEqual(active.map((r) => String(r.id)), [next.id]);
+    assert.deepEqual(active.map((r) => String(r.id)), [draft.id]);
+    await t.pg.close();
+  });
+
+  it("refuses to create a session as active when no session is active and it has no publications (D5)", async () => {
+    await saveAcademicImpl(ADMIN, { kind: "session", id: "as1", fields: { status: "closed" } }, { db });
+    await assert.rejects(
+      saveAcademicImpl(
+        ADMIN,
+        { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "active" } },
+        { db },
+      ),
+      /ACTIVATION_BLOCKED/,
+    );
+    // ...but creating it as draft is fine.
+    const draft = await saveAcademicImpl(
+      ADMIN,
+      { kind: "session", fields: { name: "Spring 2027", term: "Spring", year: 2027, status: "draft" } },
+      { db },
+    );
+    assert.ok(draft.id);
     await t.pg.close();
   });
 });

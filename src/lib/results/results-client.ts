@@ -1,24 +1,33 @@
 /** Thin typed client for Result Admin + student results endpoints. */
 import {
+  approveReplacement as approveReplacementFn,
   correctResultRecord as correctResultRecordFn,
   createPairOverride as createPairOverrideFn,
   createResultUpload as createResultUploadFn,
   finalizeCgpa as finalizeCgpaFn,
   getMyResults as getMyResultsFn,
   getResultUpload as getResultUploadFn,
+  listReplacementRequests as listReplacementRequestsFn,
   listResultPairs as listResultPairsFn,
   listResultUploads as listResultUploadsFn,
+  listSkippedResultRecords as listSkippedResultRecordsFn,
   publishResults as publishResultsFn,
+  rejectReplacement as rejectReplacementFn,
+  rematchResultRecord as rematchResultRecordFn,
+  rematchSkippedRecords as rematchSkippedRecordsFn,
+  requestReplacement as requestReplacementFn,
   startResultExtraction as startResultExtractionFn,
   voidResultRecord as voidResultRecordFn,
   type MyResults,
+  type ReplacementRequestRow,
   type ResultPreview,
   type ResultUploadRow,
+  type SkippedResultRecordRow,
 } from "@/lib/results/results.functions";
 import { fileToBase64 } from "@/lib/routine/routine-client";
 import type { ResultPairRow } from "@/lib/results/pairing-rows.server";
 
-export type { MyResults, ResultPreview, ResultUploadRow, ResultPairRow };
+export type { MyResults, ReplacementRequestRow, ResultPreview, ResultUploadRow, ResultPairRow, SkippedResultRecordRow };
 export { fileToBase64 };
 
 export function fetchMyResults(): Promise<MyResults> {
@@ -58,9 +67,53 @@ export function correctResultRecord(
     gradePoint?: string | null;
     confirmRetake?: boolean;
     reason?: string;
+    attemptType?: "regular" | "retake" | "supplementary";
   },
 ): Promise<{ recordId: string; matchStatus: string; attemptNo: number }> {
   return correctResultRecordFn({ data: { recordId, ...input } });
+}
+
+/** D4: the Skipped Records list (all uploads, or one upload). */
+export function fetchSkippedResultRecords(uploadId?: string): Promise<{ records: SkippedResultRecordRow[] }> {
+  return listSkippedResultRecordsFn({ data: { uploadId } });
+}
+
+/** D4: re-match one skipped record in place. */
+export function rematchResultRecord(recordId: string, reason?: string): Promise<{ recordId: string; matchStatus: string; attemptNo: number }> {
+  return rematchResultRecordFn({ data: { recordId, reason: reason ?? "" } });
+}
+
+/** D4: bulk re-match of one upload's skipped records. */
+export function rematchSkippedRecords(uploadId: string): Promise<{ rematched: number; matched: number; stillSkipped: number }> {
+  return rematchSkippedRecordsFn({ data: { uploadId } });
+}
+
+/** D7: list replacement requests. */
+export function fetchReplacementRequests(): Promise<{ requests: ReplacementRequestRow[] }> {
+  return listReplacementRequestsFn();
+}
+
+/** D7: request a replacement from a duplicate record (proposed values default to the duplicate's grades). */
+export function requestReplacement(
+  input: {
+    sourceRecordId?: string;
+    resultRecordId?: string;
+    proposedLetterGrade?: string;
+    proposedGradePoint?: number | null;
+    reason: string;
+  },
+): Promise<{ requestId: string }> {
+  return requestReplacementFn({ data: input });
+}
+
+/** D7: approve a replacement request (reason required). */
+export function approveReplacement(requestId: string, reason: string): Promise<{ requestId: string; recordId: string }> {
+  return approveReplacementFn({ data: { requestId, reason } });
+}
+
+/** D7: reject a replacement request (reason required). */
+export function rejectReplacement(requestId: string, reason: string): Promise<{ requestId: string }> {
+  return rejectReplacementFn({ data: { requestId, reason } });
 }
 
 export function publishResults(uploadId: string): Promise<{ published: number }> {

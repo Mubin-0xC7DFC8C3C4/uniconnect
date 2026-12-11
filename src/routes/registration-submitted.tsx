@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { RegistrationSubmittedPage } from "@/pages/registration-submitted-page";
 
 export const Route = createFileRoute("/registration-submitted")({
-  head: () => ({ meta: [{ title: "Registration Submitted · UniConnect" }] }),
+  head: () => ({ meta: [{ title: "Registration Pending · UniConnect" }] }),
   component: RegistrationSubmittedRoute,
 });
 

@@ -18,7 +18,7 @@ import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createTestPglite } from "../test-pglite.ts";
 import type { PGlite } from "@electric-sql/pglite";
-import { createSqlResultDb, matchResultRecords } from "./match.server.ts";
+import { createSqlResultDb, matchResultRecords, type ResultDb } from "./match.server.ts";
 import type { ExtractedResultRecord } from "./extract.server.ts";
 
 function record(over: Partial<ExtractedResultRecord> = {}): ExtractedResultRecord {
@@ -176,5 +176,50 @@ describe("result matching gaps (Phase 2D)", () => {
     assert.equal(records[0].studentUserId, "stu-norm");
     assert.equal(records[1].studentUserId, "stu-norm");
     assert.equal(records[2].studentUserId, "stu-60");
+  });
+
+  it("flags a student ID matching two profiles as ambiguous — never auto-links (D2)", async () => {
+    // Two profiles normalising to the same ID cannot be created under
+    // the 0040 unique index, so a legacy collision is injected
+    // through the Db port (the matcher must still refuse to guess).
+    const db: ResultDb = {
+      findStudentsByStudentId: async () => [
+        { userId: "stu-60" },
+        { userId: "stu-61" },
+      ],
+      findCourseByCode: async () => ({ id: "c134", credit: "1.5" }),
+      existingAttempt: async () => false,
+    };
+    const { records, summary } = await matchResultRecords(
+      [record()],
+      db,
+      { semesterId: "sem1", academicSessionId: "as1" },
+    );
+    assert.equal(summary.ambiguous, 1);
+    assert.equal(records[0].matchStatus, "ambiguous");
+    assert.equal(records[0].studentUserId, null);
+    assert.ok(records[0].matchNotes?.includes("matches 2 student profiles"));
+  });
+
+  it("a Retake attempt 1 matches when a Regular attempt 1 exists; a second Regular is a duplicate (D1)", async () => {
+    await pg.exec(
+      `insert into result_uploads(id,uploaded_by,original_filename,storage_key) values('ru-1','stu-60','r.pdf','k1');
+       insert into result_records(id,result_upload_id,student_user_id,student_id_raw,course_id,course_code_raw,letter_grade,grade_point,status,semester_id,academic_session_id,attempt_no,match_status)
+         values('rr-old','ru-1','stu-60','232-115-001','c134','CSE-134','A-','3.5','regular','sem1','as1',1,'matched')`,
+    );
+    const db = createSqlResultDb(() => Promise.resolve(sql));
+    const { records, summary } = await matchResultRecords(
+      [
+        record({ status: "retake", letterGrade: "B", gradePoint: "3" }),
+        record({ status: "regular", letterGrade: "A", gradePoint: "3.75" }),
+      ],
+      db,
+      { semesterId: "sem1", academicSessionId: "as1" },
+    );
+    assert.equal(records[0].matchStatus, "matched");
+    assert.equal(records[0].status, "retake");
+    assert.equal(records[1].matchStatus, "duplicate");
+    assert.equal(summary.matched, 1);
+    assert.equal(summary.duplicate, 1);
   });
 });

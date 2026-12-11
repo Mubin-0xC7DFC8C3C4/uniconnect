@@ -1,0 +1,21 @@
+-- 0042: drop the unique constraint on faculty_profiles.short_form (D8, Owner Decision Resolution 2026-12-11).
+--
+-- D8 requires short-form-first EXACT matching with NO unique
+-- constraint on short forms: two faculty may legitimately share one
+-- short form (e.g. two lecturers with the same initials), and the
+-- matcher must then mark the entry AMBIGUOUS and wait for a named
+-- Admin decision — never silently pick one, never create a faculty
+-- account from the PDF. Migration 0014 declared `short_form text
+-- unique` on the host faculty_profiles table, which made the
+-- ambiguous case unreachable (the second profile could not even be
+-- created). This migration drops only that constraint; the plain
+-- lookup index `faculty_profiles_short_form_idx` stays, and
+-- `user_id` uniqueness is untouched.
+--
+-- Preflight (production, read-only, 2026-12-11): the constraint is
+-- named `faculty_profiles_short_form_key` in production, and zero
+-- short forms are shared today — dropping the constraint needs no
+-- data reconciliation. Re-applying is safe (drop-if-exists).
+--
+-- NUMBERING: 0042 lands after 0041, in sequence.
+alter table faculty_profiles drop constraint if exists faculty_profiles_short_form_key;

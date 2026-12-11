@@ -3,7 +3,7 @@ import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 /**
- * Registration Submitted Successfully.
+ * Registration Pending.
  *
  * A static confirmation page reached only after a successful
  * registration submit (see `src/pages/register-page.tsx`). The
@@ -11,6 +11,11 @@ import { Button } from "@/components/ui/button";
  * there is no OTP at registration and nothing more for the student to
  * do here. They will receive an email once the application has been
  * reviewed (an activation link, if approved).
+ *
+ * The heading is "Registration Pending" by owner decision
+ * (2026-12-11): at this stage the registration is NOT successful
+ * yet — "Registration Successful" is shown only after the
+ * post-approval activation OTP (see `verification-success-page.tsx`).
  *
  * RESTORED 2026-11-30 (owner brief): the activation-link copy above was
  * restored, superseding the 2026-11-30 12:11 owner correction that
@@ -36,12 +41,12 @@ export function RegistrationSubmittedPage() {
             </span>
             <div>
               <h1 className="type-lg font-semibold text-fg">
-                Registration Submitted Successfully
+                Registration Pending
               </h1>
               <p className="mt-2 type-sm leading-relaxed text-muted">
-                Your registration has been submitted and is awaiting Admin
-                approval. You will receive an email once your application
-                has been reviewed.
+                Your registration is pending review. The Admin will
+                review your application and you will receive an email
+                once it has been reviewed.
               </p>
             </div>
           </div>

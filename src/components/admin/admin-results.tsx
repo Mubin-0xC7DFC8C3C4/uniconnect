@@ -6,20 +6,28 @@ import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { formatDateLabel } from "@/lib/format";
 import {
+  approveReplacement,
   correctResultRecord,
   createPairOverride,
+  fetchReplacementRequests,
   fetchResultPairs,
   fetchResultUpload,
   fetchResultUploads,
+  fetchSkippedResultRecords,
   fileToBase64,
   finalizeCgpa,
   publishResults,
+  rejectReplacement,
+  rematchResultRecord,
+  requestReplacement,
   startResultExtraction,
   uploadResultPdf,
   voidResultRecord,
+  type ReplacementRequestRow,
   type ResultPairRow,
   type ResultPreview,
   type ResultUploadRow,
+  type SkippedResultRecordRow,
 } from "@/lib/results/results-client";
 import {
   fetchExtractionJobStatus,
@@ -73,7 +81,19 @@ export function AdminResultsPage() {
   const [recordsPage, setRecordsPage] = useState(0);
   const RECORDS_PER_PAGE = 50;
   const [correcting, setCorrecting] = useState<string | null>(null);
-  const [correctForm, setCorrectForm] = useState({ studentId: "", courseCode: "", letterGrade: "", gradePoint: "", reason: "", confirmRetake: false });
+  const [correctForm, setCorrectForm] = useState({ studentId: "", courseCode: "", letterGrade: "", gradePoint: "", reason: "", confirmRetake: false, attemptType: "" as "" | "regular" | "retake" | "supplementary" });
+  // D4/D7: skipped records (invalid course, retained for re-match)
+  // and replacement requests (published results changed only on
+  // Super Admin approval).
+  const [skipped, setSkipped] = useState<SkippedResultRecordRow[]>([]);
+  const [skippedLoading, setSkippedLoading] = useState(false);
+  const [replacements, setReplacements] = useState<ReplacementRequestRow[]>([]);
+  const [replacementsLoading, setReplacementsLoading] = useState(false);
+  const [rematchingId, setRematchingId] = useState<string | null>(null);
+  const [requestingReplacement, setRequestingReplacement] = useState<string | null>(null);
+  const [replacementForm, setReplacementForm] = useState({ letterGrade: "", gradePoint: "", reason: "" });
+  const [decidingId, setDecidingId] = useState<string | null>(null);
+  const [decisionReasons, setDecisionReasons] = useState<Record<string, string>>({});
   const [publishing, setPublishing] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   // CB-2 / 0032: page pairs (with override state) and voiding.
@@ -100,6 +120,38 @@ export function AdminResultsPage() {
   useEffect(() => {
     void loadUploads();
   }, [loadUploads]);
+
+  // D4/D7: the Skipped Records list and the replacement-request queue
+  // are page-level, not per-upload — a skipped record or a pending
+  // request must be visible without opening its upload first.
+  const loadSkipped = useCallback(async () => {
+    setSkippedLoading(true);
+    try {
+      const res = await fetchSkippedResultRecords();
+      setSkipped(res.records);
+    } catch {
+      setSkipped([]);
+    } finally {
+      setSkippedLoading(false);
+    }
+  }, []);
+
+  const loadReplacements = useCallback(async () => {
+    setReplacementsLoading(true);
+    try {
+      const res = await fetchReplacementRequests();
+      setReplacements(res.requests);
+    } catch {
+      setReplacements([]);
+    } finally {
+      setReplacementsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSkipped();
+    void loadReplacements();
+  }, [loadSkipped, loadReplacements]);
 
   const loadJob = useCallback(async (id: string) => {
     try {
@@ -213,12 +265,77 @@ export function AdminResultsPage() {
         gradePoint: correctForm.gradePoint === "" ? undefined : correctForm.gradePoint || null,
         confirmRetake: correctForm.confirmRetake,
         reason: correctForm.reason,
+        // D1: the Admin selects the attempt type when the PDF did not
+        // determine it (or determined it wrong).
+        attemptType: correctForm.attemptType || undefined,
       });
       toast.success(`Record corrected — now ${res.matchStatus} (attempt ${res.attemptNo}).`);
       setCorrecting(null);
       if (selectedId) void loadPreview(selectedId);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Correction failed.");
+    }
+  }
+
+  async function handleRematch(recordId: string) {
+    setRematchingId(recordId);
+    try {
+      const res = await rematchResultRecord(recordId);
+      toast.success(`Record re-matched — now ${res.matchStatus} (attempt ${res.attemptNo}).`);
+      void loadSkipped();
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Re-match failed.");
+    } finally {
+      setRematchingId(null);
+    }
+  }
+
+  async function handleRequestReplacement(sourceRecordId: string) {
+    if (!replacementForm.reason.trim()) {
+      toast.error("A reason is required to request a replacement — it is recorded in the audit log.");
+      return;
+    }
+    try {
+      await requestReplacement({
+        sourceRecordId,
+        proposedLetterGrade: replacementForm.letterGrade.trim() || undefined,
+        proposedGradePoint: replacementForm.gradePoint.trim() === "" ? null : Number(replacementForm.gradePoint),
+        reason: replacementForm.reason.trim(),
+      });
+      toast.success("Replacement requested — the published result stays live until a Super Admin approves it.");
+      setRequestingReplacement(null);
+      setReplacementForm({ letterGrade: "", gradePoint: "", reason: "" });
+      void loadReplacements();
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Replacement request failed.");
+    }
+  }
+
+  async function handleDecide(requestId: string, approve: boolean) {
+    const reason = (decisionReasons[requestId] ?? "").trim();
+    if (!reason) {
+      toast.error(approve ? "A reason is required to approve a replacement." : "A reason is required to reject a replacement.");
+      return;
+    }
+    setDecidingId(requestId);
+    try {
+      if (approve) {
+        await approveReplacement(requestId, reason);
+        toast.success("Replacement approved — the published result is updated and the student is notified.");
+      } else {
+        await rejectReplacement(requestId, reason);
+        toast.success("Replacement rejected — the published result is unchanged.");
+      }
+      setDecisionReasons((prev) => ({ ...prev, [requestId]: "" }));
+      void loadReplacements();
+      void loadUploads();
+      if (selectedId) void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Decision failed.");
+    } finally {
+      setDecidingId(null);
     }
   }
 
@@ -593,11 +710,26 @@ export function AdminResultsPage() {
                               disabled={r.isPublished}
                               onClick={() => {
                                 setCorrecting(r.id);
-                                setCorrectForm({ studentId: r.studentIdRaw, courseCode: r.courseCodeRaw ?? "", letterGrade: r.letterGrade ?? "", gradePoint: r.gradePoint === null ? "" : String(r.gradePoint), reason: "", confirmRetake: false });
+                                setCorrectForm({ studentId: r.studentIdRaw, courseCode: r.courseCodeRaw ?? "", letterGrade: r.letterGrade ?? "", gradePoint: r.gradePoint === null ? "" : String(r.gradePoint), reason: "", confirmRetake: false, attemptType: r.status === "retake" || r.status === "supplementary" ? r.status : "regular" });
                               }}
                             >
                               Correct
                             </Button>{" "}
+                            {r.matchStatus === "duplicate" ? (
+                              <>
+                                <Button
+                                  variant="secondary"
+                                  className="h-8 px-3 text-xs"
+                                  title="Ask a Super Admin to replace the published result with this record's grades — the published result stays live until approval"
+                                  onClick={() => {
+                                    setRequestingReplacement(r.id);
+                                    setReplacementForm({ letterGrade: r.letterGrade ?? "", gradePoint: r.gradePoint === null ? "" : String(r.gradePoint), reason: "" });
+                                  }}
+                                >
+                                  Request replacement
+                                </Button>{" "}
+                              </>
+                            ) : null}
                             <Button
                               variant="secondary"
                               className="h-8 px-3 text-xs"
@@ -653,6 +785,131 @@ export function AdminResultsPage() {
         </section>
       ) : null}
 
+      {/* D4: Skipped Records — unknown-course records are retained,
+          never discarded. Once the course is created or linked, Re-match
+          updates the same row in place. */}
+      <section className="rounded-xl border border-line bg-surface p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="type-sm font-medium text-fg">Skipped records</h2>
+          <Button variant="secondary" className="h-8 px-3 text-xs" disabled={skippedLoading} onClick={() => void loadSkipped()}>
+            {skippedLoading ? "Loading…" : "Refresh"}
+          </Button>
+        </div>
+        <p className="mt-1 type-xs text-muted">
+          Records the PDF could not match to a course. They are kept with
+          their original data and the reason they were skipped — create or
+          link the course in Academic management, then re-match. Nothing
+          here is published, and re-matching never creates a duplicate.
+        </p>
+        {skipped.length === 0 ? (
+          <p className="mt-3 type-sm text-muted">No skipped records.</p>
+        ) : (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left type-sm border-collapse">
+              <thead>
+                <tr className="border-b border-line text-xs font-semibold uppercase tracking-wider text-muted">
+                  <th className="px-3 py-2.5 whitespace-nowrap">Student ID</th>
+                  <th className="px-3 py-2.5">Course</th>
+                  <th className="px-3 py-2.5">Grade</th>
+                  <th className="px-3 py-2.5">Skip reason</th>
+                  <th className="px-3 py-2.5">PDF</th>
+                  <th className="px-3 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {skipped.map((r) => (
+                  <tr key={r.id} className="transition-ui hover:bg-sunken/40">
+                    <td className="px-3 py-2.5 whitespace-nowrap tabular-nums">{r.studentIdRaw}</td>
+                    <td className="px-3 py-2.5">{r.courseCodeRaw ?? "—"}{r.courseTitleRaw ? <span className="block type-xs text-muted">{r.courseTitleRaw}</span> : null}</td>
+                    <td className="px-3 py-2.5">{r.letterGrade ?? "—"}{r.gradePoint !== null ? ` (${r.gradePoint})` : ""}</td>
+                    <td className="px-3 py-2.5 type-xs text-muted">{r.matchNotes ?? "Unknown course"}</td>
+                    <td className="px-3 py-2.5 type-xs text-muted">{r.uploadFilename}</td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <Button
+                        variant="secondary"
+                        className="h-8 px-3 text-xs"
+                        disabled={rematchingId === r.id}
+                        onClick={() => void handleRematch(r.id)}
+                      >
+                        {rematchingId === r.id ? "Re-matching…" : "Re-match"}
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* D7: replacement requests — a published result changes only
+          when a Super Admin approves. Until then it stays live and
+          unchanged; a rejection leaves it untouched and is recorded. */}
+      <section className="rounded-xl border border-line bg-surface p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="type-sm font-medium text-fg">Replacement requests</h2>
+          <Button variant="secondary" className="h-8 px-3 text-xs" disabled={replacementsLoading} onClick={() => void loadReplacements()}>
+            {replacementsLoading ? "Loading…" : "Refresh"}
+          </Button>
+        </div>
+        <p className="mt-1 type-xs text-muted">
+          A re-upload of the same attempt never replaces the published
+          result on its own. Each request below waits for a Super Admin
+          decision; approval updates the published result and notifies
+          the student, rejection leaves it exactly as published.
+        </p>
+        {replacements.filter((r) => r.status === "pending").length === 0 && replacements.length === 0 ? (
+          <p className="mt-3 type-sm text-muted">No replacement requests.</p>
+        ) : (
+          <div className="mt-4 space-y-4">
+            {replacements.map((r) => (
+              <div key={r.id} className="rounded-lg border border-line bg-sunken/40 p-4">
+                <p className="type-sm text-fg">
+                  {r.studentIdRaw ?? "—"} · {r.courseCodeRaw ?? "—"}
+                  {r.attemptType ? ` · ${r.attemptType}` : ""}{r.attemptNo ? ` · attempt ${r.attemptNo}` : ""} —{" "}
+                  {r.currentLetterGrade ?? "—"}{r.currentGradePoint !== null ? ` (${r.currentGradePoint})` : ""} →{" "}
+                  {r.proposedLetterGrade ?? "—"}{r.proposedGradePoint !== null ? ` (${r.proposedGradePoint})` : ""}
+                </p>
+                <p className="mt-1 type-xs text-muted">
+                  Status: <span className="capitalize">{r.status}</span>
+                  {r.requestReason ? ` · Request: ${r.requestReason}` : ""}
+                  {r.decisionReason ? ` · Decision: ${r.decisionReason}` : ""}
+                  {r.requestedAt ? ` · Requested ${formatDateLabel(r.requestedAt)}` : ""}
+                </p>
+                {r.status === "pending" ? (
+                  <div className="mt-3 flex flex-wrap items-end gap-2">
+                    <label className="block min-w-64 flex-1">
+                      <span className="type-label">Decision reason (recorded in the audit log)</span>
+                      <input
+                        value={decisionReasons[r.id] ?? ""}
+                        onChange={(e) => setDecisionReasons((prev) => ({ ...prev, [r.id]: e.target.value }))}
+                        placeholder="Why approve or reject this replacement?"
+                        className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none"
+                      />
+                    </label>
+                    <Button
+                      className="h-9 px-3.5 text-xs"
+                      disabled={decidingId === r.id || !(decisionReasons[r.id] ?? "").trim()}
+                      onClick={() => void handleDecide(r.id, true)}
+                    >
+                      {decidingId === r.id ? "Deciding…" : "Approve"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      className="h-9 px-3.5 text-xs"
+                      disabled={decidingId === r.id || !(decisionReasons[r.id] ?? "").trim()}
+                      onClick={() => void handleDecide(r.id, false)}
+                    >
+                      Reject
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Correction modal */}
       <Modal
         open={correcting !== null}
@@ -675,6 +932,21 @@ export function AdminResultsPage() {
               <input value={correctForm.gradePoint} onChange={(e) => setCorrectForm((f) => ({ ...f, gradePoint: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. 3.5" />
             </label>
           </div>
+          {/* D1: the attempt type is part of the result identity —
+              Regular 1, Retake 1 and Supplementary 1 are different
+              results. The Admin selects it when the PDF did not
+              determine it (or determined it wrong). */}
+          <label className="block"><span className="type-label">Attempt type</span>
+            <select
+              value={correctForm.attemptType}
+              onChange={(e) => setCorrectForm((f) => ({ ...f, attemptType: e.target.value as "" | "regular" | "retake" | "supplementary" }))}
+              className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none"
+            >
+              <option value="regular">Regular</option>
+              <option value="retake">Retake</option>
+              <option value="supplementary">Supplementary</option>
+            </select>
+          </label>
           <label className="flex items-center gap-2 type-sm text-fg">
             <input type="checkbox" checked={correctForm.confirmRetake} onChange={(e) => setCorrectForm((f) => ({ ...f, confirmRetake: e.target.checked }))} />
             Confirm as a retake (new attempt — never overwrites attempt 1)
@@ -705,6 +977,35 @@ export function AdminResultsPage() {
           <div className="flex justify-end gap-2">
             <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setVoiding(null)}>Cancel</Button>
             <Button className="h-9 px-3.5 text-xs" disabled={!voiding || !voidReason.trim()} onClick={() => voiding && void handleVoid(voiding)}>Void record</Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* D7: request a replacement from a duplicate record. The
+          published result stays live and unchanged until a Super
+          Admin approves — this only files the request. The proposed
+          values start as the duplicate record's own grades. */}
+      <Modal
+        open={requestingReplacement !== null}
+        onOpenChange={(open) => { if (!open) setRequestingReplacement(null); }}
+        title="Request a replacement"
+        description="The published result stays live until a Super Admin approves this request. A rejection leaves it exactly as published."
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block"><span className="type-label">Proposed letter grade</span>
+              <input value={replacementForm.letterGrade} onChange={(e) => setReplacementForm((f) => ({ ...f, letterGrade: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. A" />
+            </label>
+            <label className="block"><span className="type-label">Proposed grade point</span>
+              <input value={replacementForm.gradePoint} onChange={(e) => setReplacementForm((f) => ({ ...f, gradePoint: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. 3.75" />
+            </label>
+          </div>
+          <label className="block"><span className="type-label">Reason (recorded in the audit log)</span>
+            <input value={replacementForm.reason} onChange={(e) => setReplacementForm((f) => ({ ...f, reason: e.target.value }))} className="mt-2 w-full rounded-lg border border-line bg-bg px-3 py-2 type-sm text-fg focus:outline-none" placeholder="e.g. transcript correction from the department" />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => setRequestingReplacement(null)}>Cancel</Button>
+            <Button className="h-9 px-3.5 text-xs" disabled={!requestingReplacement || !replacementForm.reason.trim()} onClick={() => requestingReplacement && void handleRequestReplacement(requestingReplacement)}>Request replacement</Button>
           </div>
         </div>
       </Modal>

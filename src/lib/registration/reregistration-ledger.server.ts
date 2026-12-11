@@ -17,12 +17,17 @@
  *   has consumed its attempt.
  * - Cap enforcement: submit is refused with 409
  *   `RE_REGISTRATION_LIMIT_REACHED` when `attempt_no` would exceed
- *   3 + granted extra attempts. The refusal is raised AFTER the
- *   caller has validated the re-registration token, so the message
- *   ("contact the admin") leaks nothing new: a valid token already
- *   proves the caller owns a rejected application's inbox. A failed
- *   (cap-refused) submit rolls the transaction back, so the token
- *   stays usable for a retry after an admin grant.
+ *   3 + granted extra attempts. Since the owner decision 2026-12-11
+ *   ~15:42 (plain-form re-registration) the caller in
+ *   `register.server.ts` maps that refusal to the generic
+ *   `DUPLICATE_REGISTRATION` when no valid re-registration token was
+ *   consumed — the cap message ("contact the admin") would otherwise
+ *   confirm to an anonymous caller that the email belongs to a
+ *   rejected applicant who exhausted their attempts (SEC-29). With a
+ *   valid token the specific cap error is returned as before: a valid
+ *   token already proves the caller owns a rejected application's
+ *   inbox. A failed (cap-refused) submit rolls the transaction back,
+ *   so the token stays usable for a retry after an admin grant.
  * - Admin grant of one additional attempt: an audited admin action
  *   (`re_registration.grant_extra_attempt`) inserts a grant row
  *   (`attempt_no` NULL, `granted_by` set) that raises that user's cap

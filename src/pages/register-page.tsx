@@ -43,7 +43,7 @@ import { FacultySignupTab } from "./faculty-signup-tab";
  * request stays `rejected` forever and is never re-decided.
  *
  * OTP-GATED RE-REGISTRATION (0021, owner decision H1, 2026-12-02): a
- * rejected applicant must first prove inbox ownership. With
+ * rejected applicant may first prove inbox ownership. With
  * `?reregister=1` (the link in the rejection email) this page shows an
  * email-verification step FIRST: the applicant enters their email, we
  * send a 6-digit code (the server's reply is always the same generic
@@ -51,9 +51,13 @@ import { FacultySignupTab } from "./faculty-signup-tab";
  * application), and on a correct code the server issues a single-use
  * 30-minute token. Only then is the full form shown, with the email
  * locked to the verified address, and the token is submitted with the
- * form. Without a valid token the backend refuses the re-registration
- * with the generic duplicate response. The token lives only in this
- * page's state — it is never stored in localStorage and never logged.
+ * form. The token lives only in this page's state — it is never stored
+ * in localStorage and never logged. PLAIN-FORM RE-REGISTRATION (owner
+ * decision 2026-12-11 ~15:42): the same rejected applicant may also
+ * simply re-submit this form with no token at all — the backend
+ * re-opens the rejected application on the same user row either way.
+ * The token flow is kept as the inbox-verified path; the plain form
+ * is the path the owner reported broken live (it 409'd).
  */
 
 const MAX_ID_IMAGE_BYTES_LABEL = "5 MB";
@@ -286,10 +290,15 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
         // never says which field collided — no field-level error here.
         if (err.code === "DUPLICATE_REGISTRATION") {
           if (reregister) {
-            // The token may have expired (30 min) or already been used:
-            // the applicant re-verifies and the form data stays put.
+            // The re-registration could not be re-opened: the student
+            // ID may belong to another account, or the application
+            // may already be pending review. (A missing/expired token
+            // no longer blocks this path — the plain form re-opens a
+            // rejected application without one, owner decision
+            // 2026-12-11 — so an expired verification is not the
+            // cause here.)
             setErrors({
-              form: "This application could not be re-opened. Your verification may have expired — request a new code below and try again.",
+              form: "This application could not be re-opened. It may already be pending review, or the student ID may belong to another account.",
             });
             setReregistrationToken(null);
             setOtpStep("request");

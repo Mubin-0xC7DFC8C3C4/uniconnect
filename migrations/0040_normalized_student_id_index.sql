@@ -1,0 +1,24 @@
+-- 0040: dash/space-insensitive student-ID uniqueness (D2, owner decision 2026-12-11).
+--
+-- `student_profiles.student_id` already has a UNIQUE constraint plus
+-- a case/whitespace-insensitive unique index, but that index is NOT
+-- dash-aware: two profiles stored as '232-115-310' and '232115310'
+-- would both pass it, while the result matcher (which normalises
+-- dashes) would see one ID resolving to two accounts — an ambiguity
+-- that must never auto-link. This expression index makes the
+-- collision impossible at write time instead of only at match time.
+-- It mirrors `normalizeStudentId` exactly (uppercase, trim, strip
+-- dashes and spaces), and the matcher already queries with the same
+-- expression, so the index also serves the lookup.
+--
+-- Preflight (production, read-only, 2026-12-11): zero normalised
+-- collisions among the 5 student_profiles, so the index creates
+-- cleanly. If it ever fails on an existing database, two profiles
+-- already normalise to the same ID: that is an Admin resolution
+-- first (pick the surviving profile, merge or void the other
+-- through the Admin workflow), never an automatic delete.
+--
+-- NUMBERING: 0040 lands after 0039, in sequence. Additive only
+-- (an index); re-applying is safe.
+create unique index if not exists student_profiles_student_id_normalized_idx
+  on student_profiles (replace(replace(upper(btrim(student_id)), '-', ''), ' ', ''));

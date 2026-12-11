@@ -22,6 +22,7 @@ import {
   getRoutineUploadImpl,
   publishRoutineImpl,
   resolveRoutineConflictImpl,
+  restoreRoutineVersionImpl,
   runRoutineExtraction,
   startRoutineExtractionImpl,
   type RoutineStorage,
@@ -438,6 +439,177 @@ describe("student routine access", () => {
     const other = await getMyRoutineImpl("stu-b", { db });
     assert.equal(other.entries.length, 0);
     assert.equal(other.enrolled, false);
+    await t.pg.close();
+  });
+});
+
+describe("D5 routine milestone + D6 version restore", () => {
+  beforeEach(seed);
+
+  /** One matched entry for the given session + offering, then publish. */
+  async function mkPublishableUpload(sessionId: string, suffix: string, offeringId: string): Promise<string> {
+    const { uploadId } = await createRoutineUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    await t.pg.exec(`update routine_uploads set academic_session_id = '${sessionId}' where id = '${uploadId}'`);
+    await t.pg.exec(`
+      insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, course_short_form_raw, faculty_short_form_raw, match_status)
+        values ('re-${suffix}','${uploadId}','${offeringId}',0,'09:00','10:30','503','b60','s60a','AI','BAH','matched');
+    `);
+    return uploadId;
+  }
+
+  async function sessionStatus(id: string): Promise<string> {
+    const rows = await t.sql.query<{ status: string }>(
+      `select status from academic_sessions where id = $1`,
+      [id],
+    );
+    return String(rows[0]?.status);
+  }
+
+  it("D5: a routine publish alone leaves a draft session draft; the second milestone (a result publication) activates it", async () => {
+    await t.pg.exec(`
+      insert into academic_sessions(id,name,term,year,status) values('as2','Spring 2027','Spring',2027,'draft');
+      insert into course_offerings(id,course_id,academic_session_id,batch_id,section_id)
+        values('o-ai-as2','c-ai','as2','b60','s60a');
+      -- No session may be active for this test: the seed's as1 is
+      -- 'active', and the one-active rule would (correctly) block
+      -- as2 — that case is the next test.
+      update academic_sessions set status = 'closed' where id = 'as1';
+    `);
+    const up1 = await mkPublishableUpload("as2", "d5a", "o-ai-as2");
+    const p1 = await publishRoutineImpl(ADMIN, up1, { db, tx });
+    assert.equal(p1.sessionActivated, false);
+    assert.equal(await sessionStatus("as2"), "draft");
+    // The Result milestone lands (seeded publication for as2).
+    await t.pg.exec(`
+      insert into result_uploads(id,uploaded_by,original_filename,storage_key,academic_session_id,status)
+        values('ru-d5','${ADMIN}','r.pdf','k','as2','published');
+      insert into result_publications(id,academic_session_id,result_upload_id,published_by,is_current)
+        values('rp-d5','as2','ru-d5','${ADMIN}',true);
+    `);
+    const up2 = await mkPublishableUpload("as2", "d5b", "o-ai-as2");
+    const p2 = await publishRoutineImpl(ADMIN, up2, { db, tx });
+    assert.equal(p2.sessionActivated, true);
+    assert.equal(await sessionStatus("as2"), "active");
+    await t.pg.close();
+  });
+
+  it("D5: when another session is already active, the newly qualified session stays upcoming — never an automatic deactivation", async () => {
+    // as1 is 'active' in the seed. as2 is draft but already has its
+    // Result publication, so the routine publish completes both
+    // milestones — and still must not deactivate as1.
+    await t.pg.exec(`
+      insert into academic_sessions(id,name,term,year,status) values('as2','Spring 2027','Spring',2027,'draft');
+      insert into course_offerings(id,course_id,academic_session_id,batch_id,section_id)
+        values('o-ai-as2','c-ai','as2','b60','s60a');
+      insert into result_uploads(id,uploaded_by,original_filename,storage_key,academic_session_id,status)
+        values('ru-d5','${ADMIN}','r.pdf','k','as2','published');
+      insert into result_publications(id,academic_session_id,result_upload_id,published_by,is_current)
+        values('rp-d5','as2','ru-d5','${ADMIN}',true);
+    `);
+    const up = await mkPublishableUpload("as2", "d5c", "o-ai-as2");
+    const p = await publishRoutineImpl(ADMIN, up, { db, tx });
+    assert.equal(p.sessionActivated, false);
+    assert.equal(await sessionStatus("as2"), "upcoming");
+    assert.equal(await sessionStatus("as1"), "active", "the current session is never deactivated by another session qualifying");
+    await t.pg.close();
+  });
+
+  it("D6: restoring a superseded version creates a new current version; history is untouched and the restore is audited", async () => {
+    const a = await mkPublishableUpload("as1", "r1", "o-ai-a");
+    await publishRoutineImpl(ADMIN, a, { db, tx });
+    const b = await mkPublishableUpload("as1", "r2", "o-ai-a");
+    await publishRoutineImpl(ADMIN, b, { db, tx });
+    const v1 = await t.sql.query<{ id: string }>(
+      `select id from routine_versions where routine_upload_id = $1`,
+      [a],
+    );
+    const restored = await restoreRoutineVersionImpl(ADMIN, String(v1[0].id), { db, tx });
+    assert.equal(restored.sourceVersionNo, 1);
+    assert.equal(restored.versionNo, 3);
+    assert.equal(restored.entries, 1);
+    // Exactly one current version: v3, pointing at the ORIGINAL upload.
+    const current = await t.sql.query<{ version_no: number; routine_upload_id: string }>(
+      `select version_no, routine_upload_id from routine_versions where academic_session_id = 'as1' and is_current`,
+    );
+    assert.equal(current.length, 1);
+    assert.equal(current[0].version_no, 3);
+    assert.equal(current[0].routine_upload_id, a);
+    // History never rewritten: v1 and v2 keep their numbers and
+    // published_at; only their is_current flipped to false.
+    const history = await t.sql.query<{ version_no: number; is_current: boolean; routine_upload_id: string }>(
+      `select version_no, is_current, routine_upload_id from routine_versions where academic_session_id = 'as1' order by version_no`,
+    );
+    assert.deepEqual(
+      history.map((r) => [r.version_no, r.is_current]),
+      [[1, false], [2, false], [3, true]],
+    );
+    assert.equal(history[0].routine_upload_id, a);
+    assert.equal(history[1].routine_upload_id, b);
+    // The restore is audited as its own event.
+    const audit = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from audit_logs where action = 'routine.restored'`,
+    );
+    assert.equal(Number(audit[0]?.n), 1);
+    // The student now reads the restored routine (v3).
+    const mine = await getMyRoutineImpl("stu-a", { db });
+    assert.equal(mine.versionNo, 3);
+    assert.equal(mine.entries.length, 1);
+    await t.pg.close();
+  });
+
+  it("D6: a restore is blocked when the entries no longer resolve — an ambiguous faculty short form stops it", async () => {
+    const a = await mkPublishableUpload("as1", "r1", "o-ai-a");
+    await publishRoutineImpl(ADMIN, a, { db, tx });
+    const b = await mkPublishableUpload("as1", "r2", "o-ai-a");
+    await publishRoutineImpl(ADMIN, b, { db, tx });
+    // After both publishes, a second faculty takes the same short
+    // form 'BAH' — v1's entry is now ambiguous (D8), so the restore
+    // must refuse rather than resurrect a routine that no longer
+    // resolves cleanly.
+    await t.pg.exec(`
+      insert into "user"(id,name,email,"emailVerified") values('fac-2','Dr C','c@e2e-test.example',true);
+      insert into faculty_profiles(id,user_id,short_form,approval_status)
+        values('fp-2','fac-2','BAH','APPROVED');
+    `);
+    const v1 = await t.sql.query<{ id: string }>(
+      `select id from routine_versions where routine_upload_id = $1`,
+      [a],
+    );
+    await assert.rejects(
+      restoreRoutineVersionImpl(ADMIN, String(v1[0].id), { db, tx }),
+      /RESTORE_BLOCKED/,
+    );
+    // Nothing changed: v2 is still current, no v3 exists.
+    const current = await t.sql.query<{ version_no: number }>(
+      `select version_no from routine_versions where academic_session_id = 'as1' and is_current`,
+    );
+    assert.equal(current[0].version_no, 2);
+    const count = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from routine_versions where academic_session_id = 'as1'`,
+    );
+    assert.equal(Number(count[0]?.n), 2);
+    await t.pg.close();
+  });
+
+  it("D6: restoring the current version or a missing version is refused", async () => {
+    const a = await mkPublishableUpload("as1", "r1", "o-ai-a");
+    await publishRoutineImpl(ADMIN, a, { db, tx });
+    const v1 = await t.sql.query<{ id: string }>(
+      `select id from routine_versions where routine_upload_id = $1`,
+      [a],
+    );
+    await assert.rejects(
+      restoreRoutineVersionImpl(ADMIN, String(v1[0].id), { db, tx }),
+      /INVALID_STATUS/,
+    );
+    await assert.rejects(
+      restoreRoutineVersionImpl(ADMIN, "no-such-version", { db, tx }),
+      /NOT_FOUND/,
+    );
     await t.pg.close();
   });
 });

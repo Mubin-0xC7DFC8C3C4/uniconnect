@@ -35,10 +35,22 @@ export interface MatchedResultRecord extends ExtractedResultRecord {
 }
 
 export interface ResultDb {
-  findStudentByStudentId(studentId: string): Promise<{ userId: string } | null>;
+  /**
+   * All student profiles whose ID normalises to `studentId`
+   * (uppercase, dashes/spaces stripped — the same normalisation as
+   * `normalizeStudentId`). D2: the matcher must see EVERY match, not
+   * just the first — two profiles normalising to one ID is an
+   * ambiguity that must never auto-link. Returns [] when none match.
+   */
+  findStudentsByStudentId(studentId: string): Promise<{ userId: string }[]>;
   findCourseByCode(code: string): Promise<{ id: string; credit: string | null } | null>;
-  /** True when this student already has a record for the course/semester/session/attempt. */
-  existingAttempt(studentUserId: string, courseId: string, semesterId: string | null, sessionId: string | null, attemptNo: number): Promise<boolean>;
+  /**
+   * True when this student already has a record for the
+   * course/semester/session/attempt TYPE/attempt number (D1: the
+   * identity key includes the attempt type, so a Regular attempt 1
+   * and a Retake attempt 1 are different identities).
+   */
+  existingAttempt(studentUserId: string, courseId: string, semesterId: string | null, sessionId: string | null, attemptType: string, attemptNo: number): Promise<boolean>;
 }
 
 export function createSqlResultDb(
@@ -49,19 +61,22 @@ export function createSqlResultDb(
     return sql.query<T>(text, params);
   };
   return {
-    async findStudentByStudentId(studentId) {
+    async findStudentsByStudentId(studentId) {
       // Dash normalisation (2026-12-11): registration stores the ID
       // normalised (232999101), but result PDFs print it dashed
       // (232-999-101). Both sides are stripped of dashes/spaces, so
       // the dashed PDF form matches the stored form. The SQL-side
-      // replace chain mirrors normalizeStudentId; the unique index
-      // on upper(btrim(student_id)) is NOT dash-aware, so it cannot
-      // be used for this lookup.
+      // replace chain mirrors normalizeStudentId. NO `limit 1`: D2
+      // requires every matching profile to be seen, so two profiles
+      // normalising to one ID surface as ambiguous instead of
+      // silently linking to the first row. (Migration 0040 makes
+      // this impossible for new rows, but the matcher must still
+      // refuse to guess on legacy data.)
       const rows = await query<{ user_id: string }>(
-        `select user_id from student_profiles where replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 limit 1`,
+        `select user_id from student_profiles where replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 order by user_id`,
         [normalizeStudentId(studentId)],
       );
-      return rows[0] ? { userId: rows[0].user_id } : null;
+      return rows.map((r) => ({ userId: r.user_id }));
     },
     async findCourseByCode(code) {
       const rows = await query<{ id: string; credit: string | null }>(
@@ -70,14 +85,15 @@ export function createSqlResultDb(
       );
       return rows[0] ?? null;
     },
-    async existingAttempt(studentUserId, courseId, semesterId, sessionId, attemptNo) {
+    async existingAttempt(studentUserId, courseId, semesterId, sessionId, attemptType, attemptNo) {
       const rows = await query<{ id: string }>(
         `select id from result_records
           where student_user_id = $1 and course_id = $2
             and semester_id is not distinct from $3
             and academic_session_id is not distinct from $4
-            and attempt_no = $5 limit 1`,
-        [studentUserId, courseId, semesterId, sessionId, attemptNo],
+            and status = $5
+            and attempt_no = $6 limit 1`,
+        [studentUserId, courseId, semesterId, sessionId, attemptType, attemptNo],
       );
       return rows.length > 0;
     },
@@ -121,7 +137,7 @@ export async function matchResultRecords(
     targetSemesterName?: string | null;
   },
 ): Promise<{ records: MatchedResultRecord[]; summary: ResultMatchSummary }> {
-  const studentCache = new Map<string, { userId: string } | null>();
+  const studentCache = new Map<string, { userId: string }[]>();
   const courseCache = new Map<string, { id: string; credit: string | null } | null>();
   const summary: ResultMatchSummary = {
     total: records.length,
@@ -182,14 +198,25 @@ export async function matchResultRecords(
     let student: { userId: string } | null = null;
     if (status === "matched" || status === "ambiguous") {
       const key = normalizeStudentId(r.studentIdRaw);
-      student = studentCache.get(key) ?? null;
+      let candidates = studentCache.get(key);
       if (!studentCache.has(key)) {
-        student = await db.findStudentByStudentId(r.studentIdRaw);
-        studentCache.set(key, student);
+        candidates = await db.findStudentsByStudentId(r.studentIdRaw);
+        studentCache.set(key, candidates);
       }
-      if (!student) {
+      // D2: zero profiles -> unknown_student; exactly one -> link
+      // (after name verification at the identity layer); two or
+      // more -> ambiguous, NEVER auto-link to the first row. The
+      // Admin resolves the duplicate in the review queue.
+      if (!candidates || candidates.length === 0) {
         status = "unknown_student";
         notes.push(`no student profile with student ID "${r.studentIdRaw}"`);
+      } else if (candidates.length > 1) {
+        status = "ambiguous";
+        notes.push(
+          `student ID "${r.studentIdRaw}" matches ${candidates.length} student profiles — Admin must resolve the duplicate before linking`,
+        );
+      } else {
+        student = candidates[0];
       }
     }
 
@@ -209,17 +236,21 @@ export async function matchResultRecords(
 
     let attemptNo = 1;
     if (student && course && status === "matched") {
+      // D1: the existing-attempt check is scoped to the attempt TYPE
+      // as well as the number — a Regular attempt 1 does not block a
+      // Retake attempt 1 (different identity), and vice versa.
       const exists = await db.existingAttempt(
         student.userId,
         course.id,
         opts.semesterId,
         opts.academicSessionId,
+        r.status,
         1,
       );
       if (exists) {
         status = "duplicate";
         notes.push(
-          "a result already exists for this student/course/semester/session (attempt 1) — Admin must confirm a retake (new attempt) or reject as a duplicate",
+          `a ${r.status} result already exists for this student/course/semester/session (attempt 1) — Admin must confirm a retake (new attempt) or request a replacement of the published attempt`,
         );
       } else {
         const batchKey = [
@@ -227,6 +258,7 @@ export async function matchResultRecords(
           course.id,
           opts.semesterId ?? "",
           opts.academicSessionId ?? "",
+          r.status,
         ].join("::");
         if (seenInBatch.has(batchKey)) {
           status = "duplicate";

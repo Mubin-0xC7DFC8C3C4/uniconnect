@@ -515,13 +515,17 @@ export async function resolveResultRecipients(
   // joins below are keyed to the recorded student's enrollment, and a
   // faculty member teaching an ACTIVE student is notified even when
   // another student on the same upload is suspended.
+  // D3 (2026-12-11): only PUBLISHED records count — a student whose
+  // only records in this upload were voided (or never published)
+  // must not be told their results are published, and must receive
+  // no hint about pending/unlinked/mismatched records.
   const students = await loadRecipients(
     db,
     `select distinct rr.student_user_id as user_id, u.email, u."name" as name
      from result_records rr
      join "user" u on u.id = rr.student_user_id
      join student_profiles sp on sp.user_id = rr.student_user_id and sp.status = 'active'
-     where rr.result_upload_id = $1 and rr.student_user_id is not null`,
+     where rr.result_upload_id = $1 and rr.student_user_id is not null and rr.is_published`,
     [uploadId],
   );
   const faculty = await loadRecipients(
@@ -535,7 +539,7 @@ export async function resolveResultRecipients(
        and co.semester_id is not distinct from rr.semester_id
      join faculty_profiles fp on fp.id = co.faculty_profile_id and fp.approval_status = 'APPROVED'
      join "user" u on u.id = fp.user_id
-     where rr.result_upload_id = $1 and rr.student_user_id is not null
+     where rr.result_upload_id = $1 and rr.student_user_id is not null and rr.is_published
        and co.faculty_profile_id is not null
      union
      -- Phase 2D (A12): faculty linked to the enrolled student's
@@ -554,7 +558,7 @@ export async function resolveResultRecipients(
      join fac_section_courses sc on sc.course_offering_id = co.id
      join fac_faculty_profiles ffp on ffp.id = sc.faculty_profile_id and ffp.approval_status = 'APPROVED'
      join "user" u on u.id = ffp.user_id
-     where rr.result_upload_id = $1 and rr.student_user_id is not null
+     where rr.result_upload_id = $1 and rr.student_user_id is not null and rr.is_published
        and sc.active = true`,
     [uploadId],
   );
@@ -632,6 +636,14 @@ export interface RoutinePublishedInput {
   versionNo: number;
   entries: number;
   sessionId: string | null;
+  /**
+   * D6 (2026-12-11): the notification dedup key. Defaults to the
+   * upload id. A restore notifies about the SAME upload again, so it
+   * passes `${uploadId}#restore:${newVersionId}` — otherwise the
+   * restore notice would be swallowed behind the original publish
+   * notice (same pattern as the D7 corrected-result notice).
+   */
+  entityId?: string;
 }
 
 export async function notifyRoutinePublished(
@@ -648,7 +660,7 @@ export async function notifyRoutinePublished(
       body: `A new class routine (version ${input.versionNo}) for ${session} is now available — ${input.entries} classes.`,
       detail: `Session: ${session} · Routine version ${input.versionNo}`,
       entityType: "routine_upload",
-      entityId: input.uploadId,
+      entityId: input.entityId ?? input.uploadId,
     },
   });
 }
@@ -710,13 +722,16 @@ export async function resolveCorrectedResultRecipients(
   supersededStudentUserIds: string[],
 ): Promise<NotificationRecipient[]> {
   if (supersededStudentUserIds.length === 0) return [];
+  // D3 (2026-12-11): only PUBLISHED records — the corrected
+  // student is notified about their live, corrected result, never
+  // about a voided or unpublished record.
   const students = await loadRecipients(
     db,
     `select distinct rr.student_user_id as user_id, u.email, u."name" as name
      from result_records rr
      join "user" u on u.id = rr.student_user_id
      join student_profiles sp on sp.user_id = rr.student_user_id and sp.status = 'active'
-     where rr.result_upload_id = $1 and rr.student_user_id = any($2)`,
+     where rr.result_upload_id = $1 and rr.student_user_id = any($2) and rr.is_published`,
     [uploadId, supersededStudentUserIds],
   );
   const faculty = await loadRecipients(
@@ -730,7 +745,7 @@ export async function resolveCorrectedResultRecipients(
        and co.semester_id is not distinct from rr.semester_id
      join faculty_profiles fp on fp.id = co.faculty_profile_id and fp.approval_status = 'APPROVED'
      join "user" u on u.id = fp.user_id
-     where rr.result_upload_id = $1 and rr.student_user_id = any($2)
+     where rr.result_upload_id = $1 and rr.student_user_id = any($2) and rr.is_published
        and co.faculty_profile_id is not null
      union
      select distinct ffp.user_id as user_id, u.email, u."name" as name
@@ -743,7 +758,7 @@ export async function resolveCorrectedResultRecipients(
      join fac_section_courses sc on sc.course_offering_id = co.id
      join fac_faculty_profiles ffp on ffp.id = sc.faculty_profile_id and ffp.approval_status = 'APPROVED'
      join "user" u on u.id = ffp.user_id
-     where rr.result_upload_id = $1 and rr.student_user_id = any($2)
+     where rr.result_upload_id = $1 and rr.student_user_id = any($2) and rr.is_published
        and sc.active = true`,
     [uploadId, supersededStudentUserIds],
   );
@@ -761,6 +776,21 @@ export interface ResultsCorrectedInput {
   supersededPairs: { studentUserId: string; courseId: string }[];
   sessionId: string | null;
   semesterId: string | null;
+  /**
+   * Notification entity id. Defaults to the upload id (the old
+   * publish path, where the correcting upload was always a NEW
+   * upload). The D7 replacement-approval path MUST pass a distinct
+   * entity (e.g. `<uploadId>#replacement:<requestId>`): the approval
+   * corrects records of the ORIGINAL upload, and the initial
+   * publication notification for that upload already occupies the
+   * (type, entity, user) dedup key — without a distinct entity the
+   * corrected notice would be silently swallowed as a replay, and
+   * the corrected student would never be told. A distinct entity
+   * per approval also means a SECOND approved replacement for the
+   * same record notifies again (a new event), while a replay of the
+   * SAME approval still dedups.
+   */
+  entityId?: string;
 }
 
 /**
@@ -798,7 +828,7 @@ export async function notifyResultsCorrected(
       body: `A previously published result for ${label} was corrected — ${n} record${n === 1 ? "" : "s"} superseded by this publication. Please check your updated result.`,
       detail: `Term: ${label} · corrected records: ${n}`,
       entityType: "result_upload",
-      entityId: input.uploadId,
+      entityId: input.entityId ?? input.uploadId,
     },
   });
 }

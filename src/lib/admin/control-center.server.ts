@@ -20,6 +20,7 @@
  */
 import type { DbPort } from "../registration/register.server.ts";
 import { requeueOutboxEmail } from "../email-outbox.server.ts";
+import { sessionHasBothMilestones } from "../academic/session.server.ts";
 import {
   isAdminRole,
   isValidAdminScope,
@@ -903,6 +904,15 @@ export async function listAcademicImpl(
  * active, and enrolment / approval reads report "no active session"
  * until the new one is activated. There is no transactional switch
  * operation (owner decision, P-1).
+ *
+ * Sessions (D5): a session may only be set `active` when BOTH a
+ * Routine and a Result have been published for it. The explicit
+ * activation here enforces that — a session without both milestones
+ * is refused with ACTIVATION_BLOCKED. (The automatic path is
+ * `maybeActivateSession` in the publish functions.) When another
+ * session is already active, the one-active index still produces
+ * the 409 first, so the Admin deactivates the current session
+ * before the milestone check is reached.
  */
 export async function saveAcademicImpl(
   adminUserId: string,
@@ -935,6 +945,32 @@ export async function saveAcademicImpl(
       ],
     );
   };
+  // D5: explicit activation requires both publication milestones.
+  // When another session is already active, skip this check and let
+  // the write hit the one-active index (409, existing P-1
+  // behaviour) — the Admin deactivates the current session first,
+  // and the milestone check is reached on the next attempt. A new
+  // session can never be created `active`: it has no publications
+  // yet, so it must start `draft` (or `upcoming`) and activate via
+  // the publish path once both milestones hold.
+  const wantsActive =
+    input.kind === "session" &&
+    entries.some(([k, v]) => k === "status" && v === "active");
+  if (wantsActive) {
+    const activeRows = await db.query(
+      `select count(*)::int as n from academic_sessions where status = 'active'`,
+    );
+    if (Number(activeRows[0]?.n ?? 0) === 0) {
+      const hasBoth = input.id
+        ? await sessionHasBothMilestones(db, String(input.id))
+        : false;
+      if (!hasBoth) {
+        throw new Error(
+          "ACTIVATION_BLOCKED: a session can only become active after both a Routine and a Result have been published for it — publish both first, or activate it from the publish flow.",
+        );
+      }
+    }
+  }
   // A second active session is refused by the P-1 partial unique index;
   // translate ONLY that violation into a clean 409. The predicate is
   // index-name-specific, so every other error (including the audit

@@ -111,7 +111,7 @@ export async function getMyResultsImpl(
      left join courses c on c.id = rr.course_id
      left join semesters sem on sem.id = rr.semester_id
      left join academic_sessions sess on sess.id = rr.academic_session_id
-     where rr.student_user_id = $1 and rr.is_published
+     where rr.student_user_id = $1 and rr.is_published and not rr.is_voided
      order by sess.year, sess.term, sem.name, rr.course_code_raw`,
     [userId],
   );

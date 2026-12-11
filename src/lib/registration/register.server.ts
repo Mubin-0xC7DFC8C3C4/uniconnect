@@ -66,6 +66,8 @@ import { normalizeStudentId } from "./normalize-student-id.ts";
 import { MAX_PASSWORD_LENGTH } from "./registration-inputs.ts";
 import {
   assignReRegistrationAttempt,
+  RE_REGISTRATION_LIMIT_REACHED,
+  ReRegistrationError,
   type ApplicantKind,
 } from "./reregistration-ledger.server.ts";
 
@@ -148,11 +150,15 @@ export const step2Schema = z
 export const registrationSchema = step1Schema.and(step2Schema).and(
   z.object({
     /**
-     * OTP-gated re-registration (0021, H1): the single-use token issued
-     * by `verifyReregistrationOtp` after the applicant proves inbox
-     * ownership. OPTIONAL — a fresh registration never carries one, and
-     * a re-registration without a valid one is refused with the generic
-     * 409 (see `registerStudent`). At most 128 chars (the token is a
+     * OTP-gated re-registration token (0021, H1): the single-use token
+     * issued by `verifyReregistrationOtp` after the applicant proves
+     * inbox ownership. OPTIONAL — a fresh registration never carries
+     * one. Since the owner decision 2026-12-11 ~15:42 it is ALSO
+     * optional for a re-registration: the plain form re-opens a
+     * rejected application WITHOUT a token (see `registerStudent`),
+     * and a token presented with the submit is still consumed
+     * atomically when valid, so the `?reregister=1` link flow keeps
+     * its single-use semantics. At most 128 chars (the token is a
      * 43-char base64url string; the cap only rejects garbage).
      */
     reregistrationToken: z.string().trim().min(1).max(128).optional(),
@@ -358,16 +364,33 @@ export type RegisterStudentResult = {
  *   `DUPLICATE_REGISTRATION` as before (SEC-29: an anonymous caller
  *   cannot tell a rejected email from any other taken one).
  * - rejected (profile 'rejected' AND latest request 'rejected') -> the
- *   application is re-opened on the SAME "user" row — BUT ONLY with
- *   proof of inbox ownership (0021, H1): the caller must present the
- *   single-use re-registration token issued by
- *   `verifyReregistrationOtp` (`./reregistration-otp.server.ts`). The
- *   token is validated + consumed atomically in this same transaction
- *   BEFORE any password replacement or new request row; a missing,
- *   invalid, expired, already-used, or wrong-user token returns the
- *   EXACT 409 `DUPLICATE_REGISTRATION` as any other taken email
- *   (SEC-29: the response must not confirm the email is rejected).
- *   Once the token is accepted: the profile is updated in place (new
+ *   application is re-opened on the SAME "user" row. PLAIN-FORM
+ *   RE-REGISTRATION (owner decision 2026-12-11 ~15:42, supersedes the
+ *   0021/H1 OTP gate for the SUBMIT step): the plain registration
+ *   form re-opens the application WITHOUT a token — before this fix
+ *   the submit 409'd with DUPLICATE_REGISTRATION for a rejected
+ *   email, so a rejected student could never re-apply without the
+ *   emailed re-registration link. When a valid token IS presented
+ *   (the `?reregister=1` link flow, `verifyReregistrationOtp`), it
+ *   is still consumed atomically in this same transaction BEFORE any
+ *   password replacement or new request row; an absent, invalid,
+ *   expired, already-used, or wrong-user token no longer blocks the
+ *   submit — it is simply ignored and the submit proceeds as a plain
+ *   re-registration. Security trade-off, accepted by the owner: the
+ *   OTP gate proved inbox ownership BEFORE the password replacement.
+ *   Without it, anyone can submit a new application for a rejected
+ *   email and replace the password — but the account still cannot
+ *   become ACTIVE without the post-approval activation link + OTP
+ *   sent to the registered email (`"emailVerified"` stays false;
+ *   Better Auth `requireEmailVerification` denies sign-in), and the
+ *   Admin must approve the new application after reviewing the ID
+ *   documents — the same trust model as a fresh registration, which
+ *   never verified the email before account creation either. The
+ *   3-attempt ledger cap still applies (see `reRegisterRejectedStudent`
+ *   + the catch below: the cap message is only ever returned when a
+ *   valid token was consumed — a plain-form submit that hits the cap
+ *   gets the generic 409 instead, SEC-29).
+ *   Once accepted: the profile is updated in place (new
  *   name/phone/student ID/department/batch, status back to
  *   'pending_review', rejection_reason cleared), a NEW
  *   verification_requests row is inserted (admissible under the
@@ -460,26 +483,24 @@ export async function registerStudent(
           DUPLICATE_REGISTRATION_MESSAGE,
         );
       }
-      // OTP gate (0021, H1): proof of inbox ownership BEFORE any
-      // password replacement or new request row. The token is consumed
-      // atomically in THIS transaction (see consumeReregistrationToken):
-      // a missing/invalid/expired/used/wrong-user token returns the
-      // SAME generic 409 as any other taken email (SEC-29 — the response
-      // must not confirm this email is rejected), and a failed
-      // re-registration below rolls the consume back, so the token
-      // stays usable for a retry.
-      const tokenOk = await consumeReregistrationToken(
-        db,
-        input.reregistrationToken,
-        existingUserId,
-      );
-      if (!tokenOk) {
-        throw new RegistrationError(
-          DUPLICATE_REGISTRATION,
-          409,
-          DUPLICATE_REGISTRATION_MESSAGE,
-        );
-      }
+      // Plain-form re-registration (owner decision 2026-12-11 ~15:42):
+      // a rejected applicant may re-register from the plain form
+      // WITHOUT the OTP-gated token. When a valid token IS presented
+      // (the `?reregister=1` link flow), consume it atomically in
+      // THIS transaction (see consumeReregistrationToken): the
+      // single-use semantics and audit trail of that flow are
+      // preserved, and a failed re-registration below rolls the
+      // consume back, so the token stays usable for a retry. An
+      // absent/invalid/expired/used/wrong-user token no longer
+      // blocks the submit — it is ignored and the submit proceeds
+      // as a plain re-registration.
+      const tokenConsumed = input.reregistrationToken
+        ? await consumeReregistrationToken(
+            db,
+            input.reregistrationToken,
+            existingUserId,
+          )
+        : false;
       // Reusing the applicant's OWN student ID must pass; anyone
       // else's ID still 409s (SEC-29 generic response).
       const ownIdTaken = await db.query(
@@ -494,15 +515,37 @@ export async function registerStudent(
           DUPLICATE_REGISTRATION_MESSAGE,
         );
       }
-      return reRegisterRejectedStudent(db, {
-        userId: existingUserId,
-        previousRequestId: latestRequestId,
-        input,
-        passwordHash,
-        profileDepartment,
-        profileBatch,
-        academicSelectionJson,
-      });
+      try {
+        return await reRegisterRejectedStudent(db, {
+          userId: existingUserId,
+          previousRequestId: latestRequestId,
+          input,
+          passwordHash,
+          profileDepartment,
+          profileBatch,
+          academicSelectionJson,
+        });
+      } catch (err) {
+        // SEC-29: the cap message names re-registration attempts,
+        // which would confirm to an anonymous caller that this
+        // email belongs to a rejected applicant who exhausted
+        // their attempts. That message is only safe when the
+        // caller proved inbox ownership with a valid token (the
+        // pre-2026-12-11 behaviour); a plain-form submit that
+        // hits the cap gets the generic duplicate instead.
+        if (
+          !tokenConsumed &&
+          err instanceof ReRegistrationError &&
+          err.code === RE_REGISTRATION_LIMIT_REACHED
+        ) {
+          throw new RegistrationError(
+            DUPLICATE_REGISTRATION,
+            409,
+            DUPLICATE_REGISTRATION_MESSAGE,
+          );
+        }
+        throw err;
+      }
     }
     const idTaken = await db.query(
       `select user_id from student_profiles where student_id = $1 limit 1`,
@@ -607,9 +650,11 @@ export async function registerStudent(
  * The caller has already established, under the `FOR UPDATE` lock on
  * the user row, that the profile is 'rejected' AND the latest request
  * is 'rejected', and that the submitted student ID belongs to no other
- * user — AND (0021, H1) that the caller presented a valid
- * re-registration token, consumed atomically in this same transaction
- * by `consumeReregistrationToken` before this function runs. Everything
+ * user — and, when the caller presented a re-registration token
+ * (0021, H1 link flow), that it was valid and consumed atomically in
+ * this same transaction by `consumeReregistrationToken` before this
+ * function runs. A plain-form submit presents no token (owner
+ * decision 2026-12-11 ~15:42) and proceeds the same way. Everything
  * below commits or rolls back with the transaction (including the token
  * consume, so a failed re-registration does not burn the token):
  * - "user": name refreshed, "emailVerified" kept false (a new

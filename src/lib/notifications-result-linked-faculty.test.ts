@@ -131,6 +131,9 @@ describe("resolveResultRecipients: linked faculty (Phase 2D, A12)", () => {
 
   it("notifies the linked faculty (via the 0022 link) plus the student in the upload", async () => {
     const uploadId = await makeUploadWithRecord();
+    // D3: the resolvers only ever see PUBLISHED records, so they are
+    // checked after publish (publish itself notifies through them).
+    await publishResultsImpl(ADMIN, uploadId, { db, tx });
     const recipients = await resolveResultRecipients(db, uploadId);
     const ids = recipients.map((r) => r.userId);
     assert.ok(ids.includes("stu-a"), "the student in the upload must be notified");

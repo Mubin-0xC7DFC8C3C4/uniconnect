@@ -386,8 +386,8 @@ describe("notifications: suspended faculty are never notified (H-10)", () => {
     await t.pg.exec(`
       insert into result_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, semester_id, status)
         values ('ru-res','${ADMIN}','r.pdf','result-uploads/ru-res/r.pdf','as1','sem1','extracted');
-      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, academic_session_id, semester_id, match_status)
-        values ('rr-1','ru-res','stu-a','232-115-001','c-ai','as1',null,'matched');
+      insert into result_records(id, result_upload_id, student_user_id, student_id_raw, course_id, academic_session_id, semester_id, match_status, is_published)
+        values ('rr-1','ru-res','stu-a','232-115-001','c-ai','as1',null,'matched',true);
     `);
     const resultRecipients = await resolveResultRecipients(db, "ru-res");
     const resultIds = resultRecipients.map((r) => r.userId);

@@ -7,7 +7,7 @@ import { authMiddleware } from "@/lib/auth/middleware";
 import type { ResultPreview, ResultUploadRow } from "./admin.server";
 import type { MyResults } from "./student.server";
 
-export type { ResultPreview, ResultRecordRow, ResultUploadRow, ResultValidation } from "./admin.server";
+export type { ResultPreview, ResultRecordRow, ResultUploadRow, ResultValidation, ReplacementRequestRow, SkippedResultRecordRow } from "./admin.server";
 export type { MyResultRow, MyResultSemester, MyResults } from "./student.server";
 
 function asRecord(data: unknown): Record<string, unknown> {
@@ -76,6 +76,10 @@ export const correctResultRecord = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator((data: unknown) => {
     const d = asRecord(data);
+    const attemptType = asString(d.attemptType);
+    if (attemptType && !["regular", "retake", "supplementary"].includes(attemptType)) {
+      throw new Error("INVALID_INPUT: attempt type must be regular, retake or supplementary.");
+    }
     return {
       recordId: asId(d.recordId, "record id"),
       studentIdRaw: asString(d.studentIdRaw) || undefined,
@@ -86,6 +90,9 @@ export const correctResultRecord = createServerFn({ method: "POST" })
         d.gradePoint === null ? null : asString(d.gradePoint) || undefined,
       confirmRetake: d.confirmRetake === true,
       reason: asString(d.reason),
+      // D1: the Admin selects the attempt type when the PDF did not
+      // determine it (or determined it wrong).
+      attemptType: (attemptType || undefined) as "regular" | "retake" | "supplementary" | undefined,
     };
   })
   .handler(async ({ data, context }) => {
@@ -152,4 +159,93 @@ export const finalizeCgpa = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { finalizeCgpaImpl } = await import("./admin.server");
     return finalizeCgpaImpl(context.userId, data);
+  });
+
+/** D4: the Skipped Records list — retained invalid_course records with their raw data, skip reason and PDF reference (admin-only). */
+export const listSkippedResultRecords = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ uploadId: asString(asRecord(data).uploadId) || undefined }))
+  .handler(async ({ data, context }) => {
+    const { listSkippedResultRecordsImpl } = await import("./admin.server");
+    return listSkippedResultRecordsImpl(context.userId, { uploadId: data.uploadId ?? null });
+  });
+
+/** D4: re-match one skipped record in place, after the course was created/linked (admin-only). */
+export const rematchResultRecord = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = asRecord(data);
+    return { recordId: asId(d.recordId, "record id"), reason: asString(d.reason) };
+  })
+  .handler(async ({ data, context }) => {
+    const { rematchResultRecordImpl } = await import("./admin.server");
+    return rematchResultRecordImpl(context.userId, data);
+  });
+
+/** D4: bulk re-match of one upload's skipped records (admin-only). */
+export const rematchSkippedRecords = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ uploadId: asId(asRecord(data).uploadId, "upload id") }))
+  .handler(async ({ data, context }) => {
+    const { rematchSkippedRecordsImpl } = await import("./admin.server");
+    return rematchSkippedRecordsImpl(context.userId, data);
+  });
+
+/** D7: list replacement requests (admin-only). */
+export const listReplacementRequests = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .handler(async ({ context }) => {
+    const { listReplacementRequestsImpl } = await import("./admin.server");
+    return listReplacementRequestsImpl(context.userId);
+  });
+
+/**
+ * D7: request a replacement for a published result (admin-only).
+ * From a duplicate record, pass its id as `sourceRecordId` — the
+ * published attempt-1 target is resolved server-side and the
+ * proposed values default to the duplicate's own grades.
+ */
+export const requestReplacement = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = asRecord(data);
+    const gradePoint = d.proposedGradePoint === null || d.proposedGradePoint === "" ? null : Number(d.proposedGradePoint);
+    if (gradePoint !== null && !Number.isFinite(gradePoint)) {
+      throw new Error("INVALID_INPUT: proposed grade point must be a number.");
+    }
+    return {
+      resultRecordId: asString(d.resultRecordId) || undefined,
+      sourceRecordId: asString(d.sourceRecordId) || undefined,
+      proposedLetterGrade: asString(d.proposedLetterGrade) || undefined,
+      proposedGradePoint: gradePoint ?? undefined,
+      reason: asString(d.reason),
+    };
+  })
+  .handler(async ({ data, context }) => {
+    const { requestReplacementImpl } = await import("./admin.server");
+    return requestReplacementImpl(context.userId, data);
+  });
+
+/** D7: approve a replacement request — the published result is updated only now (Super Admin only). */
+export const approveReplacement = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = asRecord(data);
+    return { requestId: asId(d.requestId, "request id"), reason: asString(d.reason) };
+  })
+  .handler(async ({ data, context }) => {
+    const { approveReplacementImpl } = await import("./admin.server");
+    return approveReplacementImpl(context.userId, data);
+  });
+
+/** D7: reject a replacement request — the published result stays untouched (Super Admin only). */
+export const rejectReplacement = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const d = asRecord(data);
+    return { requestId: asId(d.requestId, "request id"), reason: asString(d.reason) };
+  })
+  .handler(async ({ data, context }) => {
+    const { rejectReplacementImpl } = await import("./admin.server");
+    return rejectReplacementImpl(context.userId, data);
   });

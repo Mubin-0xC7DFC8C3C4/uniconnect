@@ -1,6 +1,12 @@
 /**
- * Result republication: same-(student, course)-pair supersession,
- * transactional publish, CGPA re-finalization, corrected-result
+ * Result republication under D1/D7 (owner decisions 2026-12-11):
+ * a new attempt NEVER supersedes an old one — all attempts stay
+ * published and are shown separately — and a published result is
+ * replaced only through the Super Admin replacement-approval flow
+ * (`result_replacements`), which keeps the published result live
+ * until approval and then notifies the corrected recipients (Q-004).
+ *
+ * Also: transactional publish, CGPA re-finalization, corrected-result
  * notifications, and the X-11 suspended-student exclusion (owner
  * decisions 2026-12-10, §3.1–3.3).
  *
@@ -21,9 +27,11 @@ import { createTestPglite, type TestPglite } from "../test-pglite.ts";
 import type { DbPort } from "../registration/register.server.ts";
 import { setPolicyImpl } from "../admin/control-center.server.ts";
 import {
+  approveReplacementImpl,
   createResultUploadImpl,
   finalizeCgpaImpl,
   publishResultsImpl,
+  requestReplacementImpl,
   type ResultStorage,
 } from "./admin.server.ts";
 import {
@@ -32,6 +40,7 @@ import {
   resolveResultRecipients,
   resolveRoutineRecipients,
 } from "../notifications.server.ts";
+import { getMyResultsImpl } from "./student.server.ts";
 
 const ADMIN = "admin-1";
 const ADMIN2 = "admin-2";
@@ -182,10 +191,10 @@ async function countOutbox(recipient: string, title?: string): Promise<number> {
 const CORRECTED_TITLE = "A published result was corrected";
 const PUBLISHED_TITLE = "Your results are published";
 
-describe("result republication: same-pair supersession", () => {
+describe("result republication: attempts coexist, never supersede (D1)", () => {
   beforeEach(seed);
 
-  it("supersedes only the corrected (student, course) pair; other pairs stay published; published_at is preserved", async () => {
+  it("a second attempt does NOT demote the first; both stay published and the student view shows both attempts", async () => {
     const a = await makeUpload([
       { id: "rr-a1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A-", point: "3.5" },
       { id: "rr-a2", student: "stu-a", raw: "232-115-001", course: "c-238", code: "CSE-238", title: "Microprocessor Lab", grade: "B", point: "3" },
@@ -208,29 +217,38 @@ describe("result republication: same-pair supersession", () => {
       `select id, is_published, published_at, letter_grade from result_records where id in ('rr-a1','rr-a2','rr-a3','rr-b1') order by id`,
     );
     const byId = new Map(rows.map((r) => [r.id, r]));
-    // Same pair superseded: old row demoted, timestamp preserved exactly.
-    assert.equal(byId.get("rr-a1")?.is_published, false);
+    // D1: the first attempt is NOT demoted — it stays published with
+    // its timestamp preserved exactly; the new attempt is published
+    // alongside it with its own timestamp.
+    assert.equal(byId.get("rr-a1")?.is_published, true);
     assert.equal(String(byId.get("rr-a1")?.published_at), publishedAtBefore);
     assert.equal(byId.get("rr-a1")?.letter_grade, "A-");
-    // New row published with its own timestamp.
     assert.equal(byId.get("rr-b1")?.is_published, true);
     assert.ok(byId.get("rr-b1")?.published_at);
     // Different course, same student: untouched.
     assert.equal(byId.get("rr-a2")?.is_published, true);
     // Different student, same course: untouched.
     assert.equal(byId.get("rr-a3")?.is_published, true);
-    // Exactly one current publication, and it is the correcting one.
+    // Two publications exist; the newest is the current one (the
+    // publication currency is separate from record supersession —
+    // records are never demoted).
     const pubs = await t.sql.query<{ result_upload_id: string; is_current: boolean }>(
       `select result_upload_id, is_current from result_publications order by published_at`,
     );
     assert.equal(pubs.length, 2);
     assert.equal(pubs.filter((p) => p.is_current).length, 1);
     assert.equal(pubs.find((p) => p.is_current)?.result_upload_id, b);
-    // Student view sees only the corrected row for that pair.
-    const mine = await t.sql.query<{ letter_grade: string }>(
-      `select letter_grade from result_records where student_user_id = 'stu-a' and course_id = 'c-134' and is_published`,
+    // Student view shows BOTH attempts for that pair, separately.
+    const mine = await t.sql.query<{ letter_grade: string; attempt_no: number }>(
+      `select letter_grade, attempt_no from result_records where student_user_id = 'stu-a' and course_id = 'c-134' and is_published order by attempt_no`,
     );
-    assert.deepEqual(mine.map((r) => r.letter_grade), ["A"]);
+    assert.deepEqual(
+      mine.map((r) => ({ letter_grade: r.letter_grade, attempt_no: Number(r.attempt_no) })),
+      [
+        { letter_grade: "A-", attempt_no: 1 },
+        { letter_grade: "A", attempt_no: 2 },
+      ],
+    );
     await t.pg.close();
   });
 
@@ -340,28 +358,29 @@ describe("result republication: same-pair supersession", () => {
   });
 });
 
-describe("result republication: corrected-result notifications (Q-004)", () => {
+describe("replacement approval: corrected-result notifications (Q-004, D7)", () => {
   beforeEach(seed);
 
-  it("corrected students, their faculty and admins get the corrected notice; a new student gets the initial notice; nobody is told twice", async () => {
+  it("corrected students, their faculty and admins get the corrected notice on approval; a new student gets the initial notice on publish; nobody is told twice", async () => {
     const a = await makeUpload([
       { id: "rr-a1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A-", point: "3.5" },
     ]);
     await publishResultsImpl(ADMIN, a, { db, tx });
-    const b = await makeUpload([
-      { id: "rr-b1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A", point: "3.75", attempt: 2 },
-      { id: "rr-b2", student: "stu-b", raw: "232-115-002", course: "c-238", code: "CSE-238", title: "Microprocessor Lab", grade: "A", point: "3.75" },
-    ]);
-    await publishResultsImpl(ADMIN, b, { db, tx });
+    // The published result stays live until the replacement is
+    // approved (D7): requesting alone notifies nobody.
+    const { requestId } = await requestReplacementImpl(
+      ADMIN,
+      { resultRecordId: "rr-a1", proposedLetterGrade: "A", proposedGradePoint: 3.75, reason: "Transcript correction" },
+      { db, tx },
+    );
+    assert.equal(await countNotifications("stu-a", CORRECTED_TITLE), 0);
+    await approveReplacementImpl(ADMIN, { requestId, reason: "Verified against the transcript" }, { db, tx });
 
-    // Corrected student: corrected notice only (in-app + email).
+    // Corrected student: corrected notice only (in-app + email) —
+    // the one initial notice is from upload A, not the approval.
     assert.equal(await countNotifications("stu-a", CORRECTED_TITLE), 1);
-    assert.equal(await countNotifications("stu-a", PUBLISHED_TITLE), 1, "the one initial notice is from upload A, not B");
+    assert.equal(await countNotifications("stu-a", PUBLISHED_TITLE), 1);
     assert.equal(await countOutbox("a@e2e-test.example", CORRECTED_TITLE), 1);
-    // New student on the correcting upload: initial notice only.
-    assert.equal(await countNotifications("stu-b", PUBLISHED_TITLE), 1);
-    assert.equal(await countNotifications("stu-b", CORRECTED_TITLE), 0);
-    assert.equal(await countOutbox("b@e2e-test.example", PUBLISHED_TITLE), 1);
     // Linked faculty (via stu-a's enrollment in o-134): corrected notice.
     assert.equal(await countNotifications(FAC, CORRECTED_TITLE), 1);
     assert.equal(await countOutbox("fac@e2e-test.example", CORRECTED_TITLE), 1);
@@ -372,6 +391,18 @@ describe("result republication: corrected-result notifications (Q-004)", () => {
     // A former admin (plain user now) gets nothing.
     assert.equal(await countNotifications(ADMIN2, CORRECTED_TITLE), 0);
     assert.equal(await countOutbox("admin2@e2e-test.example", CORRECTED_TITLE), 0);
+
+    // A NEW student on a fresh publish: initial notice only.
+    const c = await makeUpload([
+      { id: "rr-c1", student: "stu-b", raw: "232-115-002", course: "c-238", code: "CSE-238", title: "Microprocessor Lab", grade: "A", point: "3.75" },
+    ]);
+    await publishResultsImpl(ADMIN, c, { db, tx });
+    assert.equal(await countNotifications("stu-b", PUBLISHED_TITLE), 1);
+    assert.equal(await countNotifications("stu-b", CORRECTED_TITLE), 0);
+    assert.equal(await countOutbox("b@e2e-test.example", PUBLISHED_TITLE), 1);
+    // Publishing a new upload never re-notifies the corrected student.
+    assert.equal(await countNotifications("stu-a", CORRECTED_TITLE), 1);
+    assert.equal(await countNotifications("stu-a", PUBLISHED_TITLE), 1);
     await t.pg.close();
   });
 
@@ -380,15 +411,20 @@ describe("result republication: corrected-result notifications (Q-004)", () => {
       { id: "rr-a1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A-", point: "3.5" },
     ]);
     await publishResultsImpl(ADMIN, a, { db, tx });
-    const b = await makeUpload([
-      { id: "rr-b1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A", point: "3.75", attempt: 2 },
-    ]);
-    await publishResultsImpl(ADMIN, b, { db, tx });
+    const { requestId } = await requestReplacementImpl(
+      ADMIN,
+      { resultRecordId: "rr-a1", proposedLetterGrade: "A", proposedGradePoint: 3.75, reason: "Transcript correction" },
+      { db, tx },
+    );
+    await approveReplacementImpl(ADMIN, { requestId, reason: "Verified against the transcript" }, { db, tx });
+    // Replay the SAME approval's notification (same per-approval
+    // entity): the dedup backstop drops it.
     const again = await notifyResultsCorrected(db, {
-      uploadId: b,
+      uploadId: a,
       supersededPairs: [{ studentUserId: "stu-a", courseId: "c-134" }],
       sessionId: "as1",
       semesterId: "sem1",
+      entityId: `${a}#replacement:${requestId}`,
     });
     assert.equal(again.notified, 0, "in-app dedup backstop drops the replay");
     assert.equal(again.emailed, 0, "outbox if-absent guard drops the replay email");
@@ -397,31 +433,46 @@ describe("result republication: corrected-result notifications (Q-004)", () => {
     await t.pg.close();
   });
 
-  it("a throwing corrected notifier does not roll back the publish", async () => {
+  it("a throwing corrected notifier does not roll back the replacement approval", async () => {
     const a = await makeUpload([
       { id: "rr-a1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A-", point: "3.5" },
     ]);
     await publishResultsImpl(ADMIN, a, { db, tx });
-    const b = await makeUpload([
-      { id: "rr-b1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A", point: "3.75", attempt: 2 },
-    ]);
-    const res = await publishResultsImpl(ADMIN, b, {
-      db,
-      tx,
-      notifyCorrected: async () => {
-        throw new Error("notification service down");
-      },
-    });
-    assert.equal(res.published, 1);
-    const failed = await t.sql.query<{ n: number }>(
-      `select count(*)::int as n from audit_logs where action = 'notification.failed' and target_id = $1`,
-      [b],
+    const { requestId } = await requestReplacementImpl(
+      ADMIN,
+      { resultRecordId: "rr-a1", proposedLetterGrade: "A", proposedGradePoint: 3.75, reason: "Transcript correction" },
+      { db, tx },
     );
-    assert.equal(Number(failed[0]?.n), 1);
-    const rec = await t.sql.query<{ is_published: boolean }>(
-      `select is_published from result_records where id = 'rr-b1'`,
+    const approved = await approveReplacementImpl(
+      ADMIN,
+      { requestId, reason: "Verified against the transcript" },
+      {
+        db,
+        tx,
+        notifyCorrected: async () => {
+          throw new Error("notification service down");
+        },
+      },
+    );
+    assert.equal(approved.requestId, requestId);
+    assert.equal(approved.recordId, "rr-a1");
+    // The approval committed: the record shows the new grade and the
+    // request is approved, even though the notification failed.
+    const rec = await t.sql.query<{ is_published: boolean; letter_grade: string }>(
+      `select is_published, letter_grade from result_records where id = 'rr-a1'`,
     );
     assert.equal(rec[0]?.is_published, true);
+    assert.equal(rec[0]?.letter_grade, "A");
+    const req = await t.sql.query<{ status: string }>(
+      `select status from result_replacements where id = $1`,
+      [requestId],
+    );
+    assert.equal(req[0]?.status, "approved");
+    const failed = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from audit_logs where action = 'notification.failed' and target_id = $1`,
+      ["rr-a1"],
+    );
+    assert.equal(Number(failed[0]?.n), 1);
     await t.pg.close();
   });
 });
@@ -436,6 +487,10 @@ describe("X-11: suspended students receive no result or routine notifications", 
       { id: "rr-a1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A-", point: "3.5" },
       { id: "rr-b1", student: "stu-b", raw: "232-115-002", course: "c-238", code: "CSE-238", title: "Microprocessor Lab", grade: "B", point: "3" },
     ]);
+    // D3: the recipient resolvers only ever see PUBLISHED records, so
+    // they are checked after publish (publish itself notifies through
+    // the same resolvers).
+    await publishResultsImpl(ADMIN, up, { db, tx });
     const resultRecipients = await resolveResultRecipients(db, up);
     const resultIds = resultRecipients.map((r) => r.userId);
     assert.ok(!resultIds.includes("stu-a"), "suspended student must not be a result recipient");
@@ -443,7 +498,6 @@ describe("X-11: suspended students receive no result or routine notifications", 
     // Faculty linked via the ACTIVE student's enrollment is still notified;
     // (faculty here is linked via stu-a's offering only in the seed, so
     // assert the resolver-level property directly below instead.)
-    await publishResultsImpl(ADMIN, up, { db, tx });
     assert.equal(await countNotifications("stu-a"), 0, "suspended student gets no in-app notification");
     assert.equal(await countOutbox("a@e2e-test.example"), 0, "suspended student gets no email");
     assert.equal(await countNotifications("stu-b", PUBLISHED_TITLE), 1);
@@ -471,6 +525,32 @@ describe("X-11: suspended students receive no result or routine notifications", 
     assert.ok(!routineIds.includes("stu-a"), "suspended student must not be a routine recipient");
     assert.ok(routineIds.includes("stu-b"), "active student still receives routines");
     assert.ok(routineIds.includes(FAC), "assigned faculty still receives routines");
+    await t.pg.close();
+  });
+});
+
+describe("D3: pending/unlinked/mismatched results never leak to a student", () => {
+  beforeEach(seed);
+
+  it("a student whose only record in an upload was voided is not notified and sees nothing", async () => {
+    const up = await makeUpload([
+      { id: "rr-a1", student: "stu-a", raw: "232-115-001", course: "c-134", code: "CSE-134", title: "Data Structure Lab", grade: "A-", point: "3.5" },
+      { id: "rr-b1", student: "stu-b", raw: "232-115-002", course: "c-238", code: "CSE-238", title: "Microprocessor Lab", grade: "B", point: "3" },
+    ]);
+    // stu-b's record is voided before publish (correction path) — it
+    // is never published, so stu-b must receive no hint it exists.
+    await t.pg.exec(`update result_records set is_voided = true where id = 'rr-b1'`);
+    await publishResultsImpl(ADMIN, up, { db, tx });
+    const recipients = await resolveResultRecipients(db, up);
+    const ids = recipients.map((r) => r.userId);
+    assert.ok(ids.includes("stu-a"), "the published student is a recipient");
+    assert.ok(!ids.includes("stu-b"), "the voided-only student must not be a recipient");
+    assert.equal(await countNotifications("stu-a", PUBLISHED_TITLE), 1);
+    assert.equal(await countNotifications("stu-b"), 0, "no in-app hint for the voided record");
+    assert.equal(await countOutbox("b@e2e-test.example"), 0, "no email hint for the voided record");
+    // The student read path shows nothing either.
+    const mine = await getMyResultsImpl("stu-b", { db });
+    assert.equal(mine.semesters.length, 0, "no pending/unlinked/voided record appears in the student view");
     await t.pg.close();
   });
 });

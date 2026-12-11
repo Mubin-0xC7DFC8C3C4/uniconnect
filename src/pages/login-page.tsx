@@ -95,7 +95,7 @@ function denialMessageForGate(gate: {
   const request = gate.requestStatus ?? "";
   const profile = gate.studentStatus ?? "";
   if (request === "rejected" || profile === "rejected") {
-    return "Your application was not approved. Contact the university administration.";
+    return "Your application was not approved. You can register again with updated information, or contact the university administration.";
   }
   if (request === "approved" || request === "pending_email_verification") {
     // RESTORED 2026-11-30 (owner brief — supersedes the 12:11 direct-login

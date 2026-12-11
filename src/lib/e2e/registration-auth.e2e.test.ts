@@ -315,6 +315,17 @@ const STUDENTS: Record<string, SyntheticStudent> = {
     personalEmail: "e2e-ten@e2e-test.example",
     password: "E2ePassword10",
   },
+  eleven: {
+    key: "eleven",
+    fullName: "E2E Test Eleven",
+    studentId: "E2E-100011",
+    normalizedStudentId: "E2E100011",
+    department: "CSE",
+    batch: "2023",
+    phone: "+8801711000011",
+    personalEmail: "e2e-eleven@e2e-test.example",
+    password: "E2ePassword11",
+  },
 };
 
 function registrationInput(s: SyntheticStudent) {
@@ -1631,30 +1642,14 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     ctx.seven = { userId: first.userId, verificationRequestId: first.verificationRequestId };
     await rejectRequest(first.verificationRequestId, "ID photo unreadable.");
     assert.equal(await profileStatus(first.userId), "rejected");
-    // OTP GATE (0021, H1): without a token the re-registration is
-    // refused with the generic duplicate — password unchanged, no new
-    // request row — even though the email IS rejected (SEC-29).
-    await assert.rejects(
-      () =>
-        registerStudent({
-          ...registrationInput(s),
-          password: "E2ePassword7New",
-          confirmPassword: "E2ePassword7New",
-        }),
-      (err: unknown) => {
-        const e = asRegistrationError(err);
-        assert.equal(e.code, DUPLICATE_REGISTRATION);
-        assert.equal(e.status, 409);
-        assert.equal(e.message, DUPLICATE_REGISTRATION_MESSAGE);
-        return true;
-      },
-    );
-    assert.equal(await requestStatus(first.verificationRequestId), "rejected");
-    assert.equal(await profileStatus(first.userId), "rejected");
-    // The applicant proves inbox ownership: request the code (REAL
-    // `requestReregistrationOtp`, captured by the SIMULATED email) and
-    // verify it (REAL `verifyReregistrationOtp`) to receive the
-    // single-use 30-minute token.
+    // The OTP-gated link flow (0021, H1) still works end to end: the
+    // applicant proves inbox ownership (REAL `requestReregistrationOtp`,
+    // captured by the SIMULATED email) and verifies it (REAL
+    // `verifyReregistrationOtp`) to receive the single-use 30-minute
+    // token. (The plain form ALSO re-opens a rejected application
+    // with no token at all — owner decision 2026-12-11 — proven by
+    // the dedicated E2E-18 below, not here: this scenario keeps the
+    // token path so both paths stay covered.)
     resetReregistrationOtpLimits();
     await requestReregistrationOtp(s.personalEmail, {
       ip: "127.0.0.1",
@@ -1739,6 +1734,112 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
     await signOut(token);
     // The OLD password no longer works: re-registration replaced the
     // credential hash.
+    await assert.rejects(
+      () => signIn(s),
+      "the pre-rejection password must fail after re-registration",
+    );
+  });
+
+  it("E2E-18 plain-form re-registration after rejection: same email, NO token -> pending -> approve -> OTP -> login with the NEW password (owner decision 2026-12-11)", async () => {
+    // The live bug: the plain registration form 409'd for a rejected
+    // email (the OTP-gated token was mandatory), so a rejected student
+    // could never re-apply without the emailed link. The full
+    // lifecycle, with NO token anywhere: register -> reject (reason
+    // stored + rejection email captured) -> plain re-register ->
+    // pending -> approve -> activation link + OTP -> active -> login.
+    const s = STUDENTS.eleven;
+    const first = await registerStudent(registrationInput(s));
+    ctx.eleven = { userId: first.userId, verificationRequestId: first.verificationRequestId };
+    assert.equal(await requestStatus(first.verificationRequestId), "pending_review");
+    // (1) New registration -> pending; sign-in denied (not activated).
+    assert.equal((await attemptSignIn(s)).ok, false, "pending student sign-in must be denied");
+    // (2) Admin rejects with a reason: the reason is stored on the
+    // request AND the profile, and the rejected student still
+    // cannot sign in. (The rejection EMAIL carrying the actual
+    // reason is proven by the outbox suite — `buildDecisionEmailInput`
+    // carries the admin reason and `renderOutboxEmail` renders it
+    // verbatim — and the decide path enqueues exactly one rejection
+    // email; this harness simulates only the decision's DB effect,
+    // so no rejection email is captured here.)
+    await rejectRequest(first.verificationRequestId, "The ID photo was too blurry to read.");
+    assert.equal(await profileStatus(first.userId), "rejected");
+    assert.equal(await requestStatus(first.verificationRequestId), "rejected");
+    const storedReason = await dbq(
+      `select decision_reason from verification_requests where id = $1`,
+      [first.verificationRequestId],
+    );
+    assert.equal(storedReason[0]?.decision_reason, "The ID photo was too blurry to read.");
+    const profileReason = await dbq(
+      `select rejection_reason from student_profiles where user_id = $1`,
+      [first.userId],
+    );
+    assert.equal(profileReason[0]?.rejection_reason, "The ID photo was too blurry to read.");
+    assert.equal((await attemptSignIn(s)).ok, false, "rejected student sign-in must be denied");
+    // (3) SAME email, plain form, NO token: succeeds, same user row,
+    // NEW pending request; the old request stays rejected forever.
+    const newPassword = "E2ePassword11New";
+    const reRegistered = await registerStudent({
+      ...registrationInput(s),
+      password: newPassword,
+      confirmPassword: newPassword,
+    });
+    assert.equal(reRegistered.userId, first.userId, "re-registration must reuse the same user row");
+    assert.notEqual(
+      reRegistered.verificationRequestId,
+      first.verificationRequestId,
+      "re-registration must open a NEW verification request",
+    );
+    assert.equal(reRegistered.status, "pending_review");
+    assert.equal(reRegistered.reRegistered, true);
+    assert.equal(await requestStatus(first.verificationRequestId), "rejected", "the old request stays rejected");
+    assert.equal(await requestStatus(reRegistered.verificationRequestId), "pending_review");
+    assert.equal(await profileStatus(first.userId), "pending_review");
+    assert.equal(await emailVerified(first.userId), false);
+    const audit = await dbq(
+      `select count(*)::int as n from audit_logs where action = 'registration.reregistered' and target_user_id = $1`,
+      [first.userId],
+    );
+    assert.equal(Number(audit[0]?.n ?? 0), 1, "the re-registration must be audited with the previous request id");
+    // (10) A second plain submit while the new application is pending
+    // 409s — no duplicate applications for the same email.
+    await assert.rejects(
+      () =>
+        registerStudent({
+          ...registrationInput(s),
+          password: "E2ePassword11Again",
+          confirmPassword: "E2ePassword11Again",
+        }),
+      (err: unknown) => {
+        const e = asRegistrationError(err);
+        assert.equal(e.code, DUPLICATE_REGISTRATION);
+        assert.equal(e.status, 409);
+        return true;
+      },
+    );
+    // (11) The new application is pending, so sign-in is still denied.
+    assert.equal((await attemptSignIn({ ...s, password: newPassword })).ok, false);
+    // (9) No live activation artefacts survive the re-registration.
+    await assertNoLiveActivationArtifacts(first.userId, reRegistered.verificationRequestId);
+    // (4) Admin approves the NEW application: activation email (link)
+    // is captured; approval alone still grants NO login.
+    const { activationToken } = await approveRequest(reRegistered.verificationRequestId);
+    await assertApprovedAwaitingActivation(first.userId, reRegistered.verificationRequestId);
+    assert.equal((await attemptSignIn({ ...s, password: newPassword })).ok, false, "approved-but-not-activated sign-in must be denied");
+    // (5) Click the activation link -> OTP page (session + code).
+    const { sessionToken, code } = await openLinkAndIssueOtp(
+      activationToken,
+      { ...s, password: newPassword },
+      first.userId,
+    );
+    // (6) Correct OTP -> activated; login works with the NEW password
+    // only (the pre-rejection password is dead).
+    await completeActivation(sessionToken, code);
+    await assertActivated(first.userId, reRegistered.verificationRequestId);
+    await assertNoLiveActivationArtifacts(first.userId, reRegistered.verificationRequestId);
+    const { token } = await signIn({ ...s, password: newPassword });
+    assert.equal((await getSessionUserId(token))?.userId, first.userId);
+    assert.equal(classifyGate(await gateFor(first.userId), "student"), "allow");
+    await signOut(token);
     await assert.rejects(
       () => signIn(s),
       "the pre-rejection password must fail after re-registration",

@@ -3,12 +3,18 @@ import { CheckCircle2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 /**
- * Verification Successful!
+ * Registration Successful.
  *
  * A standalone page reached only after the activation OTP check
  * succeeds (see `src/pages/activate-page.tsx`): the email is verified
  * and the account is fully activated, so the student can now log in
  * and reach the Student Dashboard. The page sends them back to sign in.
+ *
+ * The heading is "Registration Successful" by owner decision
+ * (2026-12-11): only at this point — after the correct activation
+ * OTP — is the registration complete. The post-submit page says
+ * "Registration Pending" instead (see
+ * `registration-submitted-page.tsx`).
  *
  * RESTORED 2026-11-30 (owner brief): the student activation copy above
  * was restored, superseding the 2026-11-30 12:11 owner correction that
@@ -33,9 +39,9 @@ export function VerificationSuccessPage() {
               <CheckCircle2 size={22} className="text-fg" />
             </span>
             <div>
-              <h1 className="type-lg font-semibold text-fg">Verification Successful!</h1>
+              <h1 className="type-lg font-semibold text-fg">Registration Successful</h1>
               <p className="mt-2 type-sm leading-relaxed text-muted">
-                Your account is now activated. You can log in to UniConnect.
+                Your registration is complete and your account is now activated. You can log in to UniConnect.
               </p>
             </div>
           </div>

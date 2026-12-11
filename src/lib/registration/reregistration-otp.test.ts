@@ -5,11 +5,15 @@
  * (`requestReregistrationOtp` — always the same generic message,
  * SEC-29), verifies it (`verifyReregistrationOtp` — 6-digit code,
  * 10-min TTL, 5 attempts, single-use) and receives a single-use
- * 30-minute token. The full re-registration submit must present that
- * token; `registerStudent` consumes it atomically in the
- * re-registration transaction and refuses the submit without a valid
- * one (generic 409 `DUPLICATE_REGISTRATION` — the response must not
- * confirm the email is rejected).
+ * 30-minute token. The token flow is KEPT: a token presented with the
+ * full re-registration submit is consumed atomically in the
+ * re-registration transaction. BUT since the owner decision 2026-12-11
+ * ~15:42 the token is no longer REQUIRED for the submit — the plain
+ * registration form re-opens a rejected application without one, so
+ * a missing/invalid/expired token no longer 409s for a rejected email
+ * (it is ignored and the submit proceeds as a plain re-registration).
+ * A token presented for a NON-rejected email still 409s with the
+ * generic `DUPLICATE_REGISTRATION`.
  *
  * Real PGLite (all migrations applied, including 0021) via an injected
  * transaction runner. Synthetic data only; the real application
@@ -564,78 +568,97 @@ describe("re-registration submit gate (0021)", () => {
     return token;
   }
 
-  it("no token: 409 DUPLICATE_REGISTRATION, password unchanged, no new request row", async () => {
-    const before = await row(
-      `select password from "account" where "userId" = $1 and "providerId" = 'credential'`,
-      [REJECTED_USER],
-    );
-    const requestsBefore = await count(
-      `select count(*)::int as n from verification_requests where user_id = $1`,
-      [REJECTED_USER],
-    );
-    await assert.rejects(() => runRegister(baseInput()), (err: unknown) => {
-      assert.equal((err as { code: string }).code, DUPLICATE_REGISTRATION);
-      assert.equal((err as { status: number }).status, 409);
-      assert.equal((err as Error).message, DUPLICATE_REGISTRATION_MESSAGE);
-      return true;
-    });
+  it("no token: the plain form re-opens the rejected application (owner decision 2026-12-11)", async () => {
+    // Before 2026-12-11 this 409'd with DUPLICATE_REGISTRATION — the
+    // live bug: a rejected student could never re-apply from the plain
+    // form. The submit now succeeds with no token at all.
+    const result = await runRegister(baseInput());
+    assert.equal(result.status, "pending_review");
+    assert.equal(result.userId, REJECTED_USER);
+    assert.equal(result.reRegistered, true);
+    assert.notEqual(result.verificationRequestId, REJECTED_REQUEST);
     const after = await row(
       `select password from "account" where "userId" = $1 and "providerId" = 'credential'`,
       [REJECTED_USER],
     );
-    assert.equal(after?.password, before?.password, "the password must be untouched");
+    assert.equal(
+      await verifyPassword({
+        password: "NewPassword123",
+        hash: String(after?.password),
+      }),
+      true,
+    );
     assert.equal(
       await verifyPassword({
         password: OLD_PASSWORD,
         hash: String(after?.password),
       }),
-      true,
+      false,
     );
     assert.equal(
       await count(
         `select count(*)::int as n from verification_requests where user_id = $1`,
         [REJECTED_USER],
       ),
-      requestsBefore,
-      "no new request row may be created",
+      2,
     );
-    // The old request stays rejected; the session is NOT revoked.
+    // The old request stays rejected; the session is revoked.
     assert.equal(
       (await row(`select status from verification_requests where id = $1`, [REJECTED_REQUEST]))?.status,
       "rejected",
     );
     assert.equal(
       await count(`select count(*)::int as n from "session" where "userId" = $1`, [REJECTED_USER]),
-      1,
+      0,
     );
     await t.pg.close();
   });
 
-  it("garbage / expired / wrong-user tokens: 409, password unchanged", async () => {
+  it("garbage / expired / unissued tokens no longer block a rejected email; a token for a PENDING email still 409s", async () => {
     // Expired token, seeded directly (30 minutes ago).
     await t.sql.query(
       `insert into reregistration_tokens (token_hash, user_id, identifier, expires_at)
        values ($1, $2, $3, now() - interval '1 minute')`,
       [hashReregistrationToken("expired-token-plaintext"), REJECTED_USER, REJECTED_EMAIL],
     );
-    const token = await obtainToken();
+    // Before 2026-12-11 each of these 409'd; now the submit proceeds
+    // as a plain re-registration (the bad token is ignored). Only the
+    // first succeeds — after it the application is pending, so the
+    // state is reset between attempts.
     for (const badToken of [
       "not-a-real-token",
       "expired-token-plaintext",
       // Well-formed but never issued (43-char base64url, no row).
       "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     ]) {
-      await assert.rejects(
-        () => runRegister(baseInput({ reregistrationToken: badToken })),
-        (err: unknown) => {
-          assert.equal((err as { code: string }).code, DUPLICATE_REGISTRATION);
-          assert.equal((err as { status: number }).status, 409);
-          return true;
-        },
+      const result = await runRegister(baseInput({ reregistrationToken: badToken }));
+      assert.equal(result.status, "pending_review");
+      assert.equal(result.reRegistered, true);
+      await t.sql.query(
+        `update student_profiles set status = 'rejected', rejection_reason = 'a network errror' where user_id = $1`,
+        [REJECTED_USER],
+      );
+      await t.sql.query(
+        `update verification_requests set status = 'rejected' where id = $1`,
+        [result.verificationRequestId],
       );
     }
+    // The password was replaced by the plain re-registrations above.
+    const account = await row(
+      `select password from "account" where "userId" = $1 and "providerId" = 'credential'`,
+      [REJECTED_USER],
+    );
+    assert.equal(
+      await verifyPassword({
+        password: "NewPassword123",
+        hash: String(account?.password),
+      }),
+      true,
+    );
     // A token minted for the REJECTED user, presented for a PENDING
-    // email, must also 409 (bound to its user).
+    // email, must still 409 (bound to its user — and a pending email
+    // never re-opens).
+    const token = await obtainToken();
     await assert.rejects(
       () =>
         runRegister(
@@ -649,25 +672,6 @@ describe("re-registration submit gate (0021)", () => {
         assert.equal((err as { code: string }).code, DUPLICATE_REGISTRATION);
         return true;
       },
-    );
-    // None of the attempts changed the rejected account's password.
-    const account = await row(
-      `select password from "account" where "userId" = $1 and "providerId" = 'credential'`,
-      [REJECTED_USER],
-    );
-    assert.equal(
-      await verifyPassword({
-        password: OLD_PASSWORD,
-        hash: String(account?.password),
-      }),
-      true,
-    );
-    assert.equal(
-      await count(
-        `select count(*)::int as n from verification_requests where user_id = $1`,
-        [REJECTED_USER],
-      ),
-      1,
     );
     await t.pg.close();
   });

@@ -34,7 +34,15 @@ export interface MatchedRoutineEntry extends RoutineEntry {
 /** Minimal DB port the matcher needs (implemented by createSqlRoutineDb). */
 export interface RoutineDb {
   findCourseByShortForm(shortForm: string): Promise<{ id: string; code: string } | null>;
-  findFacultyByShortForm(shortForm: string): Promise<{ id: string } | null>;
+  /**
+   * D8 (Owner Decision Resolution 2026-12-11): returns EVERY
+   * faculty profile sharing the short form — never a single
+   * arbitrary row. Short forms carry NO unique constraint (two
+   * faculty may legitimately share one), so the matcher must see
+   * all matches to tell "unknown" (0) from "ambiguous" (2+) apart.
+   * The caller never auto-links an ambiguous short form.
+   */
+  findFacultyByShortForm(shortForm: string): Promise<{ id: string }[]>;
   findBatch(batchNo: string): Promise<{ id: string } | null>;
   findSection(batchId: string, name: string): Promise<{ id: string } | null>;
   findOffering(courseId: string, sessionId: string | null, batchId: string, sectionId: string): Promise<{ id: string } | null>;
@@ -43,10 +51,29 @@ export interface RoutineDb {
 export function createSqlRoutineDb(
   sqlProvider: () => Promise<import("../db.ts").Sql> = getSql,
 ): RoutineDb {
-  const query = async <T>(text: string, params: unknown[]): Promise<T[]> => {
+  return buildRoutineDb(async (text, params) => {
     const sql = await sqlProvider();
-    return sql.query<T>(text, params);
-  };
+    return sql.query(text, params);
+  });
+}
+
+/**
+ * The same port over a `DbPort` — for callers that must match
+ * INSIDE a transaction (D6 restore revalidates inside the version
+ * transaction). The matcher must read through the transaction's
+ * connection: reading through the shared pool / a second client
+ * from inside a PGLite transaction deadlocks (the transaction
+ * waits for the matcher query, which waits for the connection the
+ * transaction holds). Production Postgres has the same hazard in
+ * miniature (a second pool client would see pre-transaction state).
+ */
+export function createRoutineDbFromPort(db: import("../registration/register.server.ts").DbPort): RoutineDb {
+  return buildRoutineDb(async (text, params) => db.query(text, params) as Promise<never[]>);
+}
+
+function buildRoutineDb(
+  query: <T>(text: string, params: unknown[]) => Promise<T[]>,
+): RoutineDb {
   return {
     async findCourseByShortForm(shortForm) {
       const rows = await query<{ id: string; code: string }>(
@@ -56,11 +83,14 @@ export function createSqlRoutineDb(
       return rows[0] ?? null;
     },
     async findFacultyByShortForm(shortForm) {
+      // D8: no `limit 1` — every profile sharing the short form is
+      // returned so the matcher can mark the entry ambiguous instead
+      // of silently picking one.
       const rows = await query<{ id: string }>(
-        `select id from faculty_profiles where upper(btrim(short_form)) = $1 limit 1`,
+        `select id from faculty_profiles where upper(btrim(short_form)) = $1`,
         [shortForm.trim().toUpperCase()],
       );
-      return rows[0] ?? null;
+      return rows;
     },
     async findBatch(batchNo) {
       const rows = await query<{ id: string }>(
@@ -155,8 +185,9 @@ export interface RoutineStoredEntryRef {
  * A `matched` entry has no unresolved references by definition, so
  * it contributes to no failure category even if its stored
  * `faculty_profile_id` was never populated (rows inserted without
- * going through the matcher). The matcher never produces an
- * `ambiguous` status, so that count is always 0.
+ * going through the matcher). An `ambiguous` entry (D8: several
+ * faculty profiles share one short form) counts under `ambiguous`
+ * only — its faculty reference is unresolved-but-known, not unknown.
  */
 export function liveRoutineMatchCounts(
   entries: RoutineStoredEntryRef[],
@@ -165,13 +196,18 @@ export function liveRoutineMatchCounts(
   let unknownCourse = 0;
   let unknownFaculty = 0;
   let missingBatchSection = 0;
+  let ambiguous = 0;
   for (const e of entries) {
     if (e.matchStatus === "matched") {
       matched += 1;
       continue;
     }
     if (e.matchStatus === "unknown_course") unknownCourse += 1;
-    if (e.facultyShortForm && e.facultyProfileId == null) unknownFaculty += 1;
+    // D8: an ambiguous entry is NOT an unknown faculty — the short
+    // form resolved to several profiles, and the entry waits for an
+    // Admin decision rather than a new faculty account.
+    if (e.matchStatus === "ambiguous") ambiguous += 1;
+    if (e.matchStatus !== "ambiguous" && e.facultyShortForm && e.facultyProfileId == null) unknownFaculty += 1;
     if (e.batchNo == null || e.section == null) missingBatchSection += 1;
   }
   return {
@@ -180,7 +216,7 @@ export function liveRoutineMatchCounts(
     unknownCourse,
     unknownFaculty,
     missingBatchSection,
-    ambiguous: 0,
+    ambiguous,
   };
 }
 export async function matchRoutineEntries(
@@ -189,7 +225,7 @@ export async function matchRoutineEntries(
   academicSessionId: string | null,
 ): Promise<{ entries: MatchedRoutineEntry[]; summary: RoutineMatchSummary }> {
   const courseCache = new Map<string, { id: string; code: string } | null>();
-  const facultyCache = new Map<string, { id: string } | null>();
+  const facultyCache = new Map<string, { id: string }[]>();
   const batchCache = new Map<string, { id: string } | null>();
   const sectionCache = new Map<string, { id: string } | null>();
   const offeringCache = new Map<string, { id: string } | null>();
@@ -219,17 +255,30 @@ export async function matchRoutineEntries(
       notes.push(`unknown course short form "${e.courseShortForm}"`);
     }
 
+    // D8: short-form-first EXACT matching. The lookup returns every
+    // profile sharing the short form: 0 → unknown, 1 → link, 2+ →
+    // ambiguous — never auto-link, never create a faculty account
+    // from the PDF, and no unique constraint on short forms. An
+    // ambiguous entry waits for a named Admin decision (correction).
     let faculty: { id: string } | null = null;
+    let facultyMatches: { id: string }[] = [];
+    let facultyAmbiguous = false;
     if (e.facultyShortForm) {
       const fKey = e.facultyShortForm.trim().toUpperCase();
-      faculty = facultyCache.get(fKey) ?? null;
+      facultyMatches = facultyCache.get(fKey) ?? [];
       if (!facultyCache.has(fKey)) {
-        faculty = await db.findFacultyByShortForm(e.facultyShortForm);
-        facultyCache.set(fKey, faculty);
+        facultyMatches = await db.findFacultyByShortForm(e.facultyShortForm);
+        facultyCache.set(fKey, facultyMatches);
       }
-      if (!faculty) {
+      if (facultyMatches.length === 1) {
+        faculty = facultyMatches[0];
+      } else if (facultyMatches.length === 0) {
         if (status === "matched") status = "unknown_faculty";
         notes.push(`unknown faculty short form "${e.facultyShortForm}"`);
+      } else {
+        facultyAmbiguous = true;
+        if (status === "matched") status = "ambiguous";
+        notes.push(`multiple faculty profiles share short form "${e.facultyShortForm}" — an Admin must decide which one teaches this class`);
       }
     }
 
@@ -282,12 +331,14 @@ export async function matchRoutineEntries(
     // validator's one issue per entry and the publish guard). The
     // summary counts every unresolved reference independently, so
     // it agrees with the notes below, which list them all.
-    // (The matcher never produces an "ambiguous" status, so that
-    // count stays 0 — the validator's ambiguous issue only fires
-    // for entries handed to it with that status.)
+    // (D8: the matcher CAN produce an "ambiguous" status — when
+    // several faculty profiles share one short form. The validator
+    // reports it as a warning; the publish guard still blocks the
+    // entry because its status is not "matched".)
     if (status === "matched") summary.matched += 1;
     if (!course) summary.unknownCourse += 1;
-    if (e.facultyShortForm && !faculty) summary.unknownFaculty += 1;
+    if (e.facultyShortForm && facultyMatches.length === 0) summary.unknownFaculty += 1;
+    if (facultyAmbiguous) summary.ambiguous += 1;
     if (!batch || !section) summary.missingBatchSection += 1;
     out.push({
       ...e,

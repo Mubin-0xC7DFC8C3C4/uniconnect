@@ -172,10 +172,16 @@ export function validateRoutineEntries(
         entryIndexes: [i],
       });
     } else if (status === "ambiguous") {
+      // D8: the stored match note names the ambiguity (e.g. several
+      // faculty profiles sharing one short form) — surface it so the
+      // Admin sees WHY the entry waits, not just that it is ambiguous.
+      const note = (e as { matchNotes?: string | null }).matchNotes;
       issues.push({
         type: "ambiguous",
         severity: "warning",
-        message: `ambiguous extraction for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): "${e.rawCourse}"`,
+        message: note
+          ? `ambiguous entry for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): ${note}`
+          : `ambiguous extraction for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): "${e.rawCourse}"`,
         entryIndexes: [i],
       });
     }
