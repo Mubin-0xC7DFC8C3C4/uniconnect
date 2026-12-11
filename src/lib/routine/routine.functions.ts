@@ -118,3 +118,11 @@ export const publishRoutine = createServerFn({ method: "POST" })
     const { publishRoutineImpl } = await import("./admin.server");
     return publishRoutineImpl(context.userId, data.uploadId);
   });
+
+export const restoreRoutine = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ versionId: asId(asRecord(data).versionId, "version id") }))
+  .handler(async ({ data, context }) => {
+    const { restoreRoutineVersionImpl } = await import("./admin.server");
+    return restoreRoutineVersionImpl(context.userId, data.versionId);
+  });

@@ -7,6 +7,7 @@ import {
   listRoutineUploads as listRoutineUploadsFn,
   publishRoutine as publishRoutineFn,
   resolveRoutineConflict as resolveRoutineConflictFn,
+  restoreRoutine as restoreRoutineFn,
   startRoutineExtraction as startRoutineExtractionFn,
   type MyRoutine,
   type RoutinePreview,
@@ -56,6 +57,12 @@ export function resolveRoutineConflict(
 
 export function publishRoutine(uploadId: string): Promise<{ versionNo: number; entries: number }> {
   return publishRoutineFn({ data: { uploadId } });
+}
+
+export function restoreRoutine(
+  versionId: string,
+): Promise<{ versionNo: number; sourceVersionNo: number; entries: number }> {
+  return restoreRoutineFn({ data: { versionId } });
 }
 
 /** Read a File as base64 (without the data-URL prefix) for PDF upload. */

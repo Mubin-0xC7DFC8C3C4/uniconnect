@@ -12,11 +12,13 @@ import {
   fileToBase64,
   publishRoutine,
   resolveRoutineConflict,
+  restoreRoutine,
   startRoutineExtraction,
   uploadRoutinePdf,
   type RoutinePreview,
   type RoutineUploadRow,
 } from "@/lib/routine/routine-client";
+import { displayServerError } from "@/lib/routine/routine-errors";
 import {
   fetchExtractionJobStatus,
   resumeExtractionJob,
@@ -78,6 +80,12 @@ export function AdminRoutinePage() {
   const [newRoom, setNewRoom] = useState("");
   const [conflictReason, setConflictReason] = useState("");
   const [publishing, setPublishing] = useState(false);
+  // D6: restore an archived (non-current) version. The confirmation
+  // modal explains what will happen; a failed restore shows the
+  // server's reason in the modal so the admin can act on it.
+  const [restoreVersion, setRestoreVersion] = useState<{ id: string; versionNo: number } | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const [job, setJob] = useState<ExtractionJobStatus | null>(null);
   const [resuming, setResuming] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -235,6 +243,23 @@ export function AdminRoutinePage() {
       toast.error(err instanceof Error ? err.message : "Publishing failed.");
     } finally {
       setPublishing(false);
+    }
+  }
+
+  async function handleRestore() {
+    if (!restoreVersion || !selectedId) return;
+    setRestoring(true);
+    try {
+      const res = await restoreRoutine(restoreVersion.id);
+      toast.success(`Routine restored as version ${res.versionNo}.`);
+      setRestoreVersion(null);
+      setRestoreError(null);
+      void loadUploads();
+      void loadPreview(selectedId);
+    } catch (err) {
+      setRestoreError(displayServerError(err));
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -491,7 +516,18 @@ export function AdminRoutinePage() {
                 <h3 className="type-sm font-medium text-fg">Version history</h3>
                 <ul className="mt-2 space-y-1 type-sm text-muted">
                   {preview.versions.map((v) => (
-                    <li key={v.id}>Version {v.versionNo}{v.isCurrent ? " (current)" : ""} — {v.publishedAt ? formatDateLabel(v.publishedAt) : "—"}</li>
+                    <li key={v.id} className="flex flex-wrap items-center justify-between gap-2">
+                      <span>Version {v.versionNo}{v.isCurrent ? " (current)" : ""} — {v.publishedAt ? formatDateLabel(v.publishedAt) : "—"}</span>
+                      {!v.isCurrent ? (
+                        <Button
+                          variant="secondary"
+                          className="h-7 px-2.5 text-[11px]"
+                          onClick={() => { setRestoreVersion({ id: v.id, versionNo: v.versionNo }); setRestoreError(null); }}
+                        >
+                          Restore
+                        </Button>
+                      ) : null}
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -634,6 +670,25 @@ export function AdminRoutinePage() {
           </div>
         </section>
       ) : null}
+
+      {/* Restore confirmation modal */}
+      <Modal
+        open={restoreVersion !== null}
+        onOpenChange={(open) => { if (!open) { setRestoreVersion(null); setRestoreError(null); } }}
+        title={restoreVersion ? `Restore version ${restoreVersion.versionNo}` : "Restore version"}
+        description="This creates a new version from the older one."
+      >
+        <div className="space-y-4">
+          <p className="type-sm text-muted">
+            The entries are checked against the current courses, rooms and teachers first. If anything no longer matches, the restore stops and nothing changes.
+          </p>
+          {restoreError ? <p className="type-sm text-danger">{restoreError}</p> : null}
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" className="h-9 px-3.5 text-xs" onClick={() => { setRestoreVersion(null); setRestoreError(null); }}>Cancel</Button>
+            <Button className="h-9 px-3.5 text-xs" disabled={restoring} onClick={() => void handleRestore()}>{restoring ? "Restoring…" : "Restore"}</Button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Correction modal */}
       <Modal
