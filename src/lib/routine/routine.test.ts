@@ -19,6 +19,7 @@ import {
 } from "./extract.server.ts";
 import { createSqlRoutineDb, liveRoutineMatchCounts, matchRoutineEntries } from "./match.server.ts";
 import {
+  conflictTypeSummaries,
   summarizeIssueTypes,
   validateRoutineEntries,
 } from "./validate.server.ts";
@@ -460,5 +461,30 @@ describe("routine validation (synthetic)", () => {
     );
     // Warnings are excluded by default.
     assert.deepEqual(summarizeIssueTypes(r.issues, "warning"), []);
+  });
+
+  it("conflictTypeSummaries keeps only the overlap groups, so the header and the error box agree", () => {
+    const r = validateRoutineEntries([
+      { ...entry(), matchStatus: "unknown_course" },
+      { ...entry({ slotIndex: 1, startTime: "10:30", endTime: "12:00" }), matchStatus: "unknown_course" },
+      {
+        ...entry({ batchNo: "61", batchLabel: "61 A", section: "A", facultyShortForm: "AAA" }),
+        matchStatus: "matched",
+      },
+      {
+        ...entry({ batchNo: "62", batchLabel: "62 A", section: "A", courseShortForm: "DSP", facultyShortForm: "BBB" }),
+        matchStatus: "matched",
+      },
+    ]);
+    // The full breakdown is 2 unknown-course + 1 room conflict; the
+    // header shows only the conflict part, from the same data.
+    assert.deepEqual(conflictTypeSummaries(summarizeIssueTypes(r.issues)), [
+      { type: "overlap_room", label: "room conflict", count: 1 },
+    ]);
+    assert.deepEqual(conflictTypeSummaries([]), []);
+    assert.deepEqual(
+      conflictTypeSummaries([{ type: "unknown_course", label: "unknown course", count: 600 }]),
+      [],
+    );
   });
 });

@@ -43,6 +43,7 @@ import {
 import { deriveSession } from "../academic/session-from-pdf.ts";
 import { findOrCreateAcademicSession, maybeActivateSession } from "../academic/session.server.ts";
 import {
+  conflictTypeSummaries,
   summarizeIssueTypes,
   validateRoutineEntries,
   type RoutineIssueTypeSummary,
@@ -418,6 +419,12 @@ export interface RoutinePreview {
    * first-20 cutoff).
    */
   errorTypes: RoutineIssueTypeSummary[];
+  /**
+   * The conflict groups (room / faculty / batch overlaps) from the
+   * same re-validation — the preview header shows these, so the header
+   * and the error box below it always agree on the conflict count.
+   */
+  conflictTypes: RoutineIssueTypeSummary[];
   versions: {
     id: string;
     versionNo: number;
@@ -510,12 +517,14 @@ export async function getRoutineUploadImpl(
       });
     }
   }
+  const errorTypes = summarizeIssueTypes(validation.issues);
   return {
     upload,
     entries,
     validation,
     matchSummary: liveRoutineMatchCounts(entries),
-    errorTypes: summarizeIssueTypes(validation.issues),
+    errorTypes,
+    conflictTypes: conflictTypeSummaries(errorTypes),
     versions,
   };
 }

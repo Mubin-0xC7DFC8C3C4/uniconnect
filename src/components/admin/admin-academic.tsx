@@ -11,6 +11,7 @@ import {
   setAdminPolicy,
   type AcademicKind,
 } from "@/lib/admin/control-center";
+import { displaySessionStatus, normalizeSessionStatus } from "@/lib/admin/session-status";
 
 const KINDS: { kind: AcademicKind; label: string }[] = [
   { kind: "department", label: "Departments" },
@@ -56,7 +57,7 @@ const FORM_FIELDS: Record<AcademicKind, { key: string; label: string; type: "tex
     { key: "year", label: "Year", type: "number" },
     { key: "start_date", label: "Start date", type: "text" },
     { key: "end_date", label: "End date", type: "text" },
-    { key: "status", label: "Status (upcoming/active/closed)", type: "text" },
+    { key: "status", label: "Status (draft/upcoming/active/closed)", type: "text" },
   ],
   semester: [
     { key: "academic_session_id", label: "Academic session ID", type: "text" },
@@ -191,7 +192,19 @@ export function AdminAcademic() {
     const f: Record<string, string> = {};
     for (const field of FORM_FIELDS[kind]) {
       const v = item[field.key];
-      f[field.key] = v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+      // The session status is stored lowercase ("draft") but shown in
+      // readable form ("Draft"); handleSave normalises it back. A
+      // missing status stays empty (skipped on save), never "—".
+      f[field.key] =
+        kind === "session" && field.key === "status"
+          ? v === null || v === undefined
+            ? ""
+            : displaySessionStatus(String(v))
+          : v === null || v === undefined
+            ? ""
+            : typeof v === "object"
+              ? JSON.stringify(v)
+              : String(v);
     }
     setForm(f);
   }
@@ -203,7 +216,14 @@ export function AdminAcademic() {
       for (const field of FORM_FIELDS[kind]) {
         const raw = (form[field.key] ?? "").trim();
         if (raw === "") continue;
-        fields[field.key] = field.type === "number" ? Number(raw) : raw;
+        // The session status is shown in readable form ("Draft") but
+        // stored lowercase ("draft") — normalise it back here.
+        fields[field.key] =
+          kind === "session" && field.key === "status"
+            ? normalizeSessionStatus(raw)
+            : field.type === "number"
+              ? Number(raw)
+              : raw;
       }
       const id = editing && typeof editing.id === "string" ? editing.id : null;
       await saveAcademicRecord(kind, fields, id);
@@ -342,6 +362,10 @@ export function AdminAcademic() {
                     <tr className="border-b border-line bg-sunken/60 text-xs font-semibold text-muted uppercase tracking-wider">
                       <th className="px-4 py-3.5">Record</th>
                       <th className="px-4 py-3.5">Details</th>
+                      {/* Sessions carry a status (Draft / Upcoming /
+                          Active / Closed) that used to hide in the
+                          Details text — it has its own column now. */}
+                      {kind === "session" ? <th className="px-4 py-3.5">Status</th> : null}
                       <th className="px-4 py-3.5 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -368,6 +392,11 @@ export function AdminAcademic() {
                             </button>
                           </td>
                           <td className="px-4 py-3.5 type-xs text-muted">{details || "—"}</td>
+                          {kind === "session" ? (
+                            <td className="px-4 py-3.5 type-xs font-medium text-fg">
+                              {displaySessionStatus(typeof item.status === "string" ? item.status : "")}
+                            </td>
+                          ) : null}
                           <td className="px-4 py-3.5 text-right whitespace-nowrap">
                             <Button variant="secondary" className="h-8 px-3 text-xs mr-2" onClick={() => openEdit(item)}>Edit</Button>
                             <Button

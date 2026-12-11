@@ -157,6 +157,12 @@ describe("routine admin against the real PDF", () => {
       preview.errorTypes.find((t) => t.type === "overlap_faculty")?.count,
       1,
     );
+    // The preview header shows the same conflict groups as the error
+    // box — from the same breakdown, so the two can never disagree.
+    assert.deepEqual(preview.conflictTypes, [
+      { type: "overlap_room", label: "room conflict", count: 7 },
+      { type: "overlap_faculty", label: "faculty conflict", count: 1 },
+    ]);
     assert.equal(preview.validation.publishable, false);
     await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
     await t.pg.close();

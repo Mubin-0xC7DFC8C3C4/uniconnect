@@ -53,6 +53,20 @@ describe("displayServerError — plain-language reason for a failed restore", ()
   });
 });
 
+describe("preview header conflict count — source pin", () => {
+  it("admin-routine.tsx renders the conflict groups in the preview header, from the same data as the error box", async () => {
+    const component = await read("../../components/admin/admin-routine.tsx");
+    assert.ok(
+      component.includes("preview.conflictTypes"),
+      "expected the Routine Admin preview header to render the conflict groups from the preview",
+    );
+    assert.ok(
+      component.includes("`${t.count} ${t.label}`"),
+      "expected the header to use the same count + label text as the error box breakdown",
+    );
+  });
+});
+
 describe("restore wiring — source pins (wrapper not importable under plain node)", () => {
   it("routine.functions.ts declares a restoreRoutine server fn calling restoreRoutineVersionImpl", async () => {
     const fns = await read("./routine.functions.ts");

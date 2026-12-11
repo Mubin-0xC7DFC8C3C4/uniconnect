@@ -122,6 +122,29 @@ export function summarizeIssueTypes(
   );
 }
 
+/**
+ * The conflict groups (room / faculty / batch overlaps) from an
+ * error-type breakdown, so the preview header can show the same
+ * conflict numbers as the error box. The header used to show no
+ * conflict count at all — only match counts — so nothing on the page
+ * said how many conflicts the error box lists, and the count could
+ * only be guessed from the entries (the Autumn 2026 routine has 8
+ * conflict groups involving 26 entries across 16 distinct classes).
+ * The header now renders exactly these groups, from the same data
+ * the error box renders, so the two can never disagree.
+ */
+const CONFLICT_TYPES: RoutineIssue["type"][] = [
+  "overlap_room",
+  "overlap_faculty",
+  "overlap_batch",
+];
+
+export function conflictTypeSummaries(
+  summaries: RoutineIssueTypeSummary[],
+): RoutineIssueTypeSummary[] {
+  return summaries.filter((s) => CONFLICT_TYPES.includes(s.type));
+}
+
 export function validateRoutineEntries(
   entries: Array<RoutineEntry & { matchStatus?: string }>,
 ): RoutineValidationReport {

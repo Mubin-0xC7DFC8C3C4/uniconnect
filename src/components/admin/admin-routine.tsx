@@ -396,10 +396,16 @@ export function AdminRoutinePage() {
                       the stored extraction summary: the stored one is
                       written once at extraction time and never updated
                       by corrections, so on an older upload it
-                      disagrees with the per-entry notes. No counts
-                      before extraction (no entries yet). */}
+                      disagrees with the per-entry notes. The conflict
+                      groups come from the same re-validation as the
+                      error box below, so the header and the error box
+                      always agree on them. No counts before extraction
+                      (no entries yet). */}
                   {preview.entries.length > 0
                     ? ` · ${preview.matchSummary.total} entries · ${preview.matchSummary.matched} matched · ${preview.matchSummary.unknownCourse} unknown course · ${preview.matchSummary.unknownFaculty} unknown faculty · ${preview.matchSummary.missingBatchSection} missing batch/section`
+                    : ""}
+                  {preview.conflictTypes.length > 0
+                    ? ` · ${preview.conflictTypes.map((t) => `${t.count} ${t.label}`).join(" · ")}`
                     : ""}
                 </p>
                 {jobState === "processing" || jobState === "queued" ? (
