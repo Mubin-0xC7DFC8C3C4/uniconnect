@@ -17,7 +17,7 @@ import {
   splitSlotTokens,
   type RoutineEntry,
 } from "./extract.server.ts";
-import { createSqlRoutineDb, matchRoutineEntries } from "./match.server.ts";
+import { createSqlRoutineDb, liveRoutineMatchCounts, matchRoutineEntries } from "./match.server.ts";
 import {
   summarizeIssueTypes,
   validateRoutineEntries,
@@ -234,6 +234,99 @@ describe("routine matching (synthetic PGLite)", () => {
     assert.match(entries[0].matchNotes ?? "", /unknown course short form/);
     assert.match(entries[0].matchNotes ?? "", /unknown faculty short form/);
     assert.match(entries[0].matchNotes ?? "", /not found in the academic DB/);
+  });
+
+  it("live header counts counted from stored rows equal the matcher summary", async () => {
+    // The preview header must not trust the stored extraction
+    // summary (written once at extraction time, never updated by
+    // corrections): it re-counts from the stored rows. The stored
+    // rows round-trip through the batch/section join, so a resolved
+    // reference surfaces its batch number / section name and an
+    // unresolved one surfaces null — map the matcher output the
+    // same way and the two summaries must be identical.
+    const db = createSqlRoutineDb(() => Promise.resolve(sql));
+    const { entries, summary } = await matchRoutineEntries(
+      [
+        entry(),
+        entry({ courseShortForm: "NOPE", rawCourse: "NOPE" }),
+        entry({ facultyShortForm: "ZZZ", rawFaculty: "ZZZ" }),
+        entry({ batchNo: "99", batchLabel: "99 A" }),
+      ],
+      db,
+      "as1",
+    );
+    const stored = entries.map((e) => ({
+      matchStatus: e.matchStatus,
+      facultyShortForm: e.facultyShortForm,
+      facultyProfileId: e.facultyProfileId,
+      batchNo: e.batchId ? Number(e.batchNo) : null,
+      section: e.sectionId ? e.section : null,
+    }));
+    assert.deepEqual(liveRoutineMatchCounts(stored), summary);
+  });
+});
+
+describe("live routine match counts (from stored rows)", () => {
+  it("counts each unresolved reference independently", () => {
+    const counts = liveRoutineMatchCounts([
+      { matchStatus: "unknown_course", facultyShortForm: "ZZZ", facultyProfileId: null, batchNo: null, section: null },
+      { matchStatus: "unknown_faculty", facultyShortForm: "ZZZ", facultyProfileId: null, batchNo: 60, section: "A" },
+      { matchStatus: "matched", facultyShortForm: "BAH", facultyProfileId: "fp1", batchNo: 60, section: "A" },
+    ]);
+    assert.deepEqual(counts, {
+      total: 3,
+      matched: 1,
+      unknownCourse: 1,
+      unknownFaculty: 2,
+      missingBatchSection: 1,
+      ambiguous: 0,
+    });
+  });
+
+  it("a matched entry with no stored faculty id still counts as matched only", () => {
+    // Rows inserted without going through the matcher carry a null
+    // faculty_profile_id even when the entry matched; a matched
+    // entry has no unresolved references by definition.
+    const counts = liveRoutineMatchCounts([
+      { matchStatus: "matched", facultyShortForm: "BAH", facultyProfileId: null, batchNo: 60, section: "A" },
+    ]);
+    assert.deepEqual(counts, {
+      total: 1,
+      matched: 1,
+      unknownCourse: 0,
+      unknownFaculty: 0,
+      missingBatchSection: 0,
+      ambiguous: 0,
+    });
+  });
+
+  it("counts follow a correction", () => {
+    const before = liveRoutineMatchCounts([
+      { matchStatus: "unknown_course", facultyShortForm: "ZZZ", facultyProfileId: null, batchNo: null, section: null },
+    ]);
+    assert.equal(before.unknownCourse, 1);
+    assert.equal(before.unknownFaculty, 1);
+    assert.equal(before.missingBatchSection, 1);
+    // The same entry after correction: matched, all references resolved.
+    const after = liveRoutineMatchCounts([
+      { matchStatus: "matched", facultyShortForm: "BAH", facultyProfileId: "fp1", batchNo: 60, section: "A" },
+    ]);
+    assert.deepEqual(after, {
+      total: 1,
+      matched: 1,
+      unknownCourse: 0,
+      unknownFaculty: 0,
+      missingBatchSection: 0,
+      ambiguous: 0,
+    });
+  });
+
+  it("an entry with no faculty short form is never an unknown faculty", () => {
+    const counts = liveRoutineMatchCounts([
+      { matchStatus: "missing_batch_section", facultyShortForm: null, facultyProfileId: null, batchNo: null, section: null },
+    ]);
+    assert.equal(counts.unknownFaculty, 0);
+    assert.equal(counts.missingBatchSection, 1);
   });
 });
 

@@ -113,11 +113,76 @@ export interface RoutineMatchSummary {
 }
 
 /**
- * Match every entry. `academicSessionId` scopes the offering lookup; when
- * it is null no offering can be resolved (entries stay unmatched on the
- * offering, flagged in the note — the course/faculty/batch matches still
- * resolve so Admin can see what is known).
+ * A stored routine-entry row, as the preview reads it back: the
+ * primary match status plus the resolved-reference ids the matcher
+ * wrote. `batchNo` / `section` come from the preview's batch/section
+ * join, so they are null exactly when the stored batch/section id
+ * is null (or the referenced row is gone).
  */
+export interface RoutineStoredEntryRef {
+  matchStatus: string;
+  facultyShortForm: string | null;
+  facultyProfileId: string | null;
+  batchNo: number | null;
+  section: string | null;
+}
+
+/**
+ * The preview header's match counts, counted LIVE from the stored
+ * rows — the same source the validator re-validates from — so the
+ * header, the error box and the per-entry notes agree on every
+ * upload, including one extracted before a counting fix. The stored
+ * `extraction_summary` is NOT the source for these numbers: it is
+ * written once at extraction time (with the matcher's then-current
+ * counting rules) and never updated by corrections or conflict
+ * resolutions, so on an older upload it disagrees with the notes
+ * (live 2026-12-11: the Autumn 2026 upload's stored summary still
+ * said "0 unknown faculty · 0 missing batch/section" while every
+ * entry's note named an unknown faculty and a missing
+ * batch/section).
+ *
+ * Equivalence with `matchRoutineEntries`' summary, for rows the
+ * matcher wrote:
+ * - unknown course: the matcher assigns the primary status from the
+ *   FIRST failure and a course failure always wins it, so an
+ *   unresolved course is exactly the entries whose primary status
+ *   is `unknown_course`.
+ * - unknown faculty: the matcher counts a short form that was
+ *   supplied and did not resolve; the stored `faculty_profile_id`
+ *   is the matcher's faculty id, set exactly when it resolved.
+ * - missing batch/section: the matcher counts either reference
+ *   unresolved; the stored ids surface as nulls exactly then.
+ * A `matched` entry has no unresolved references by definition, so
+ * it contributes to no failure category even if its stored
+ * `faculty_profile_id` was never populated (rows inserted without
+ * going through the matcher). The matcher never produces an
+ * `ambiguous` status, so that count is always 0.
+ */
+export function liveRoutineMatchCounts(
+  entries: RoutineStoredEntryRef[],
+): RoutineMatchSummary {
+  let matched = 0;
+  let unknownCourse = 0;
+  let unknownFaculty = 0;
+  let missingBatchSection = 0;
+  for (const e of entries) {
+    if (e.matchStatus === "matched") {
+      matched += 1;
+      continue;
+    }
+    if (e.matchStatus === "unknown_course") unknownCourse += 1;
+    if (e.facultyShortForm && e.facultyProfileId == null) unknownFaculty += 1;
+    if (e.batchNo == null || e.section == null) missingBatchSection += 1;
+  }
+  return {
+    total: entries.length,
+    matched,
+    unknownCourse,
+    unknownFaculty,
+    missingBatchSection,
+    ambiguous: 0,
+  };
+}
 export async function matchRoutineEntries(
   entries: RoutineEntry[],
   db: RoutineDb,

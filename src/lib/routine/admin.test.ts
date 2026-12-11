@@ -119,6 +119,20 @@ describe("routine admin against the real PDF", () => {
     // belongs to.
     assert.equal(preview.upload.summary.sessionName, "Autumn 2026");
     assert.equal(preview.entries.length, 600);
+    // The preview header counts are counted live from the stored
+    // rows, not read from the stored summary. Extraction has just
+    // run against this same seeded DB, so the live counts must
+    // agree with the freshly written stored summary — and they are
+    // not the pre-fix shape: in this seeded DB some references do
+    // resolve (32 courses, 44 faculty, 32 batch/sections), so the
+    // unknown counts are below 600.
+    assert.equal(preview.matchSummary.total, preview.upload.summary.total);
+    assert.equal(preview.matchSummary.matched, preview.upload.summary.matched);
+    assert.equal(preview.matchSummary.unknownCourse, preview.upload.summary.unknownCourse);
+    assert.equal(preview.matchSummary.unknownFaculty, preview.upload.summary.unknownFaculty);
+    assert.equal(preview.matchSummary.missingBatchSection, preview.upload.summary.missingBatchSection);
+    assert.equal(preview.matchSummary.total, 600);
+    assert.equal(preview.matchSummary.matched, 0);
     // The 8 genuine conflicts in the SOURCE routine surface here (7
     // room + 1 faculty). The total error count is higher in this test
     // because the test DB does not contain the routine's courses /
@@ -231,6 +245,46 @@ describe("routine correction, conflict resolution and publishing", () => {
     const again = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(again.upload.status, "published");
     assert.equal(again.versions[0].isCurrent, true);
+    await t.pg.close();
+  });
+
+  it("preview header counts are counted live — a stale stored summary is ignored", async () => {
+    // Live 2026-12-11: the production Autumn 2026 upload's stored
+    // summary still said "0 unknown faculty · 0 missing
+    // batch/section" (written at extraction time, before the
+    // counting fix) while every entry's note named an unknown
+    // faculty and a missing batch/section. The header must not
+    // trust the stored summary.
+    const { uploadId } = await createRoutineUploadImpl(
+      ADMIN,
+      { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
+      { db, storage: fakeStorage(Buffer.from("%PDF-1.4 fake")) },
+    );
+    // A pre-fix stored summary: primary-status counts only (each
+    // entry counted once, by its first failure).
+    await t.pg.exec(`update routine_uploads set academic_session_id = 'as1',
+      extraction_summary = '{"total":3,"matched":1,"unknownCourse":1,"unknownFaculty":1,"missingBatchSection":0,"sessionName":"Autumn 2026"}'::jsonb
+      where id = '${uploadId}'`);
+    await t.pg.exec(`
+      insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status)
+        values ('lh-1','${uploadId}',null,0,'09:00','10:30','503',null,null,null,'NOPE','ZZZ','unknown_course'),
+               ('lh-2','${uploadId}',null,0,'10:30','12:00','503','b60','s60a',null,'AI','ZZZ','unknown_faculty'),
+               ('lh-3','${uploadId}','o-ai-a',1,'09:00','10:30','504','b60','s60a','fp-bah','AI','BAH','matched');
+    `);
+    const preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
+    // Live counts: lh-1 carries all three failures, lh-2 an unknown
+    // faculty, lh-3 none.
+    assert.deepEqual(preview.matchSummary, {
+      total: 3,
+      matched: 1,
+      unknownCourse: 1,
+      unknownFaculty: 2,
+      missingBatchSection: 1,
+      ambiguous: 0,
+    });
+    // The stored summary is untouched — and no longer the source.
+    assert.equal(preview.upload.summary.unknownFaculty, 1);
+    assert.equal(preview.upload.summary.missingBatchSection, 0);
     await t.pg.close();
   });
 

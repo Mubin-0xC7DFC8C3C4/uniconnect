@@ -367,11 +367,15 @@ export function AdminRoutinePage() {
                 <p className="mt-1 type-sm text-muted">
                   Status: <strong className="text-fg capitalize">{displayStatus}</strong>
                   {sessionName ? ` · Session: ${sessionName}` : ""}
-                  {typeof preview.upload.summary.total === "number" ? ` · ${String(preview.upload.summary.total)} entries` : ""}
-                  {typeof preview.upload.summary.matched === "number" ? ` · ${String(preview.upload.summary.matched)} matched` : ""}
-                  {typeof preview.upload.summary.unknownCourse === "number" ? ` · ${String(preview.upload.summary.unknownCourse)} unknown course` : ""}
-                  {typeof preview.upload.summary.unknownFaculty === "number" ? ` · ${String(preview.upload.summary.unknownFaculty)} unknown faculty` : ""}
-                  {typeof preview.upload.summary.missingBatchSection === "number" ? ` · ${String(preview.upload.summary.missingBatchSection)} missing batch/section` : ""}
+                  {/* The counts come from the live match summary, not
+                      the stored extraction summary: the stored one is
+                      written once at extraction time and never updated
+                      by corrections, so on an older upload it
+                      disagrees with the per-entry notes. No counts
+                      before extraction (no entries yet). */}
+                  {preview.entries.length > 0
+                    ? ` · ${preview.matchSummary.total} entries · ${preview.matchSummary.matched} matched · ${preview.matchSummary.unknownCourse} unknown course · ${preview.matchSummary.unknownFaculty} unknown faculty · ${preview.matchSummary.missingBatchSection} missing batch/section`
+                    : ""}
                 </p>
                 {jobState === "processing" || jobState === "queued" ? (
                   <div className="mt-3">

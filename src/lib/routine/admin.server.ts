@@ -34,8 +34,10 @@ import {
 } from "./extract.server.ts";
 import {
   createSqlRoutineDb,
+  liveRoutineMatchCounts,
   matchRoutineEntries,
   type RoutineDb,
+  type RoutineMatchSummary,
 } from "./match.server.ts";
 import { deriveSession } from "../academic/session-from-pdf.ts";
 import { findOrCreateAcademicSession } from "../academic/session.server.ts";
@@ -398,6 +400,16 @@ export interface RoutinePreview {
   entries: RoutineEntryRow[];
   validation: ReturnType<typeof validateRoutineEntries>;
   /**
+   * Match counts counted LIVE from the stored rows (the same source
+   * the validator re-validates from), so the preview header agrees
+   * with the error box and the per-entry notes. The stored
+   * `extraction_summary` is NOT the source for these numbers: it is
+   * written once at extraction time and never updated by corrections
+   * or conflict resolutions, so on an upload extracted before a
+   * counting fix it still holds the old counts.
+   */
+  matchSummary: RoutineMatchSummary;
+  /**
    * Error issues grouped by type (from the same re-validation), so
    * the UI can show a breakdown that adds up to
    * `validation.errors` — the 8 genuine conflicts in the Autumn
@@ -497,7 +509,14 @@ export async function getRoutineUploadImpl(
       });
     }
   }
-  return { upload, entries, validation, errorTypes: summarizeIssueTypes(validation.issues), versions };
+  return {
+    upload,
+    entries,
+    validation,
+    matchSummary: liveRoutineMatchCounts(entries),
+    errorTypes: summarizeIssueTypes(validation.issues),
+    versions,
+  };
 }
 
 /**
