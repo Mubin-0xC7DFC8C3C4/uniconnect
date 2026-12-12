@@ -562,38 +562,30 @@ describe("faculty re-registration submit (P-10 / 0029)", () => {
     );
   });
 
-  it("submit stores an applicant-supplied routine short form (upper-cased) on the new row (Part 2)", async () => {
+  it("submit derives the routine short form from the name initials (owner directive 2026-12-12)", async () => {
     const token = await obtainReregistrationToken(REJECTED_EMAIL);
     const result = await submitFacultyReregistration(
-      submitInput({ token, shortForm: "sas" }),
+      submitInput({ token }),
       { db: plainDb(), tx },
     );
     const prof = await row(
       `select short_form from fac_faculty_profiles where id = $1`,
       [result.profileId],
     );
-    assert.equal(prof?.short_form, "SAS");
+    assert.equal(prof?.short_form, "RF", '"Rejected Faculty" → RF');
   });
 
-  it("submit refuses a malformed routine short form with 400 (Part 2)", async () => {
+  it("submit ignores any supplied short form (no faculty-facing input)", async () => {
     const token = await obtainReregistrationToken(REJECTED_EMAIL);
-    let caught: unknown = null;
-    try {
-      await submitFacultyReregistration(submitInput({ token, shortForm: "S" }), {
-        db: plainDb(),
-        tx,
-      });
-    } catch (err) {
-      caught = err;
-    }
-    assertFacultyError(caught, "INVALID_INPUT", 400);
-    assert.equal(
-      await count(`select count(*)::int as n from fac_faculty_profiles where user_id = $1`, [
-        REJECTED_USER,
-      ]),
-      1,
-      "no new profile row on a refused submit",
+    const result = await submitFacultyReregistration(
+      submitInput({ token, shortForm: "S" }),
+      { db: plainDb(), tx },
     );
+    const prof = await row(
+      `select short_form from fac_faculty_profiles where id = $1`,
+      [result.profileId],
+    );
+    assert.equal(prof?.short_form, "RF", "derived value; supplied value ignored, not validated");
   });
 
   it("a second live row is refused while the first is PENDING (live-row index)", async () => {

@@ -18,11 +18,12 @@
  * - An existing course (matched by `upper(btrim(code))`) is returned
  *   as-is and NEVER overwritten — title, credit, short form and
  *   department the Admin configured stay exactly as they are.
- * - A created course carries only what the sheet proves: the
- *   upper-cased code and the title. Credit, short form and
- *   department stay NULL (the result sheet prints no credits or
- *   GPA/CGPA — the Admin sets credits, CGPA is calculated on the
- *   standard 4.00 scale over known-credit courses).
+ * - A created course carries the upper-cased code and the title,
+ *   plus type + credit from the owner credit rule (2026-12-12: lab
+ *   1.5, theory 3 — see `course-credit.ts`; on the reference sheet
+ *   the official Lab/Theory type decides). Short form and
+ *   department stay NULL. The Admin can edit the credit afterwards
+ *   in Academic management; it is never overwritten by re-seeding.
  *
  * Server-only (uses the shared DbPort).
  */
@@ -31,6 +32,15 @@ import {
   REFERENCE_COURSE_CODES,
   SPRING_2026_3Y1T_COURSES,
 } from "../results/result-schema.ts";
+import {
+  LAB_CREDIT,
+  THEORY_CREDIT,
+  classifyCourseCredit,
+  normalizeTitleForPartner,
+  oddPartnerCode,
+  type ClassifiableCourse,
+  type CourseKind,
+} from "./course-credit.ts";
 
 export const COURSE_CODE_RE = /^[A-Z]{2,4}-\d{3}$/;
 
@@ -53,6 +63,13 @@ export interface CourseSeedOptions {
    * official codes may be created, with official titles.
    */
   referenceExamination?: boolean;
+  /**
+   * Courses the caller already knows about (the batch being seeded),
+   * used as context for the even/odd partner credit check so a lab
+   * is recognised even when its theory partner is created later in
+   * the same batch.
+   */
+  knownCourses?: ClassifiableCourse[];
 }
 
 async function selectCourseByCode(
@@ -92,28 +109,47 @@ export async function findOrCreateCourse(
   if (existing) return { ...existing, created: false };
 
   let title: string;
-  let type: "theory" | "lab" = "theory";
+  let kind: CourseKind;
   if (opts.referenceExamination) {
     const official = SPRING_2026_3Y1T_COURSES.find((c) => c.code === code);
     if (!official || !REFERENCE_COURSE_CODES.includes(code)) return null;
     title = official.title;
-    type = official.type === "Lab" ? "lab" : "theory";
+    // The official Lab/Theory type is verified data and decides the
+    // credit on the reference sheet.
+    kind = official.type === "Lab" ? "lab" : "theory";
   } else {
     title = (input.title ?? "").replace(/\s+/g, " ").trim();
     if (!title) return null;
+    kind = classifyCourseCredit({ code, title }, opts.knownCourses ?? []).kind;
+    if (kind === "theory") {
+      // The odd partner may already exist in the database (seeded by
+      // an earlier page or upload) without being in this batch.
+      const partnerCode = oddPartnerCode(code);
+      if (partnerCode) {
+        const partner = await selectCourseByCode(db, partnerCode);
+        if (
+          partner &&
+          normalizeTitleForPartner(partner.title) ===
+            normalizeTitleForPartner(title)
+        ) {
+          kind = "lab";
+        }
+      }
+    }
   }
+  const credit = kind === "lab" ? LAB_CREDIT : THEORY_CREDIT;
 
-  // Insert only what the sheet proves. `on conflict (code) do
-  // nothing` covers a concurrent creation of the same upper-cased
-  // code; the re-read then returns that row (created: false). An
-  // existing row under a differently-cased code was already found
-  // by the select above, so it is never duplicated or overwritten.
+  // `on conflict (code) do nothing` covers a concurrent creation of
+  // the same upper-cased code; the re-read then returns that row
+  // (created: false). An existing row under a differently-cased code
+  // was already found by the select above, so it is never duplicated
+  // or overwritten.
   const inserted = await db.query(
     `insert into courses (code, title, short_form, credit, type, department_id)
-     values ($1, $2, null, null, $3, null)
+     values ($1, $2, null, $3, $4, null)
      on conflict (code) do nothing
      returning id, code, title, credit`,
-    [code, title, type],
+    [code, title, credit, kind],
   );
   const row = inserted[0];
   if (row) {
@@ -144,11 +180,23 @@ export async function findOrCreateCourses(
   const created: FoundCourse[] = [];
   const refusedCodes: string[] = [];
   const seen = new Set<string>();
+  // The whole batch is partner context for credit classification, so
+  // an even lab is recognised even when its odd theory partner is
+  // created later in the same batch.
+  const knownCourses: ClassifiableCourse[] = courses
+    .filter((course) => (course.code ?? "").trim() && (course.title ?? "").trim())
+    .map((course) => ({
+      code: (course.code ?? "").trim().toUpperCase(),
+      title: (course.title ?? "").replace(/\s+/g, " ").trim(),
+    }));
   for (const course of courses) {
     const code = (course.code ?? "").trim().toUpperCase();
     if (!code || seen.has(code)) continue;
     seen.add(code);
-    const found = await findOrCreateCourse(db, course, opts);
+    const found = await findOrCreateCourse(db, course, {
+      ...opts,
+      knownCourses: [...knownCourses, ...(opts.knownCourses ?? [])],
+    });
     if (!found) refusedCodes.push(code);
     else if (found.created) created.push(found);
   }

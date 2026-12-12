@@ -62,17 +62,6 @@ export const MAX_PASSWORD_LENGTH = 128;
 export const UNIVERSITY_DEPARTMENTS = ["CSE", "EEE", "BBA", "English", "Law", "Economics"] as const;
 
 /**
- * Faculty routine short form (Part 2): 2–4 letters with an optional
- * trailing digit (e.g. SAS, New1) — the SAME rule as
- * `FACULTY_SHORT_FORM_RE` in `src/lib/faculty/services/linking.ts`,
- * which is the server source of truth (the admin approval path
- * validates + clash-checks there). This copy exists so the sign-up
- * validators — which run on the client as well as the server — can
- * check the format without importing the server module.
- */
-export const FACULTY_SHORT_FORM_RE = /^[A-Za-z]{2,4}\d?$/;
-
-/**
  * Student batch number, as typed at sign-up when the university has
  * not configured academic rows (Part 2): 1–3 digits. Real MU batches
  * in the Autumn 2026 routine are 58–67 (see the academic-structure
@@ -239,8 +228,6 @@ export function normalizeSubmitFacultyReregistrationInput(data: unknown): {
   department: string;
   phone: string | null;
   password: string;
-  /** Applicant-supplied routine short form, upper-cased (Part 2); null when not supplied. */
-  shortForm: string | null;
 } {
   const input = (data ?? {}) as Record<string, unknown>;
   const { email } = normalizeRequestResetInput(data);
@@ -253,16 +240,9 @@ export function normalizeSubmitFacultyReregistrationInput(data: unknown): {
   const department = str("department");
   const phone = str("phone") || null;
   const password = typeof input.password === "string" ? input.password : "";
-  // Part 2: the optional routine short form, validated here exactly
-  // as the server validates it (`resolveShortForm` in the faculty
-  // linking module) — a malformed value is a 400, never stored.
-  const shortFormRaw = str("shortForm");
-  const shortForm = shortFormRaw === "" ? null : shortFormRaw.toUpperCase();
-  if (shortForm !== null && !FACULTY_SHORT_FORM_RE.test(shortForm)) {
-    throw new Error(
-      "INVALID_INPUT: the routine short form must be 2–4 letters with an optional trailing digit.",
-    );
-  }
+  // No short-form input: faculty give no short form at sign-up or
+  // re-registration (owner directive 2026-12-12) — the system
+  // derives it from the name initials server-side.
   if (fullName.length < 2 || fullName.length > 120) {
     throw new Error("INVALID_INPUT: full name must be 2–120 characters.");
   }
@@ -276,5 +256,5 @@ export function normalizeSubmitFacultyReregistrationInput(data: unknown): {
     throw new Error("INVALID_INPUT: phone must be at most 30 characters.");
   }
   assertPasswordLength(password, "password");
-  return { email, token, fullName, designation, department, phone, password, shortForm };
+  return { email, token, fullName, designation, department, phone, password };
 }

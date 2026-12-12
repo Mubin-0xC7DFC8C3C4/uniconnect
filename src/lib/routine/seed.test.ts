@@ -124,7 +124,8 @@ describe("routine auto-seeding", () => {
     assert.deepEqual(idsAfter, idsBefore, "same row ids after re-seeding");
 
     // Shape of the seeded rows: ordinal batch names, upper sections,
-    // course code=title=short form, credit null, lab typing.
+    // course code=title=short form, owner credit rule (theory 3,
+    // lab 1.5), lab typing.
     const batches = await t.sql.query<{ batch_no: number; name: string; status: string }>(
       `select batch_no, name, status from batches order by batch_no`,
     );
@@ -139,10 +140,10 @@ describe("routine auto-seeding", () => {
       `select code, title, short_form, credit, type, department_id from courses order by short_form`,
     );
     assert.deepEqual(
-      courses.map((c) => [c.code, c.title, c.short_form, c.credit, c.type, c.department_id === first.departmentId]),
+      courses.map((c) => [c.code, c.title, c.short_form, Number(c.credit), c.type, c.department_id === first.departmentId]),
       [
-        ["AI", "AI", "AI", null, "theory", true],
-        ["AI Lab", "AI Lab", "AI Lab", null, "lab", true],
+        ["AI", "AI", "AI", 3, "theory", true],
+        ["AI Lab", "AI Lab", "AI Lab", 1.5, "lab", true],
       ],
     );
     const offerings = await t.sql.query<{ status: string; room: unknown; semester_id: unknown }>(

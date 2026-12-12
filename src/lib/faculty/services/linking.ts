@@ -26,15 +26,15 @@
  * - Offerings are NEVER auto-created and never invented: a link
  *   requires an existing `course_offerings` row, and a missing one
  *   fails with a clear error naming it (§6.2, §7.2).
- * - `short_form` is NEVER auto-derived from a name (Q-002, owner
- *   decision 2026-12-10 — verified-only Faculty Initial): it is
- *   admin-assigned at approval, or NULL (routine matching then
- *   reports `unknown_faculty` for that person's classes until it is
- *   set). No verified mapping document has been supplied, so there is
- *   no mapping source to read from — Initial stays unset unless the
- *   admin supplies it at approval; no placeholder is ever generated
- *   from a name or email. A colliding short form is a 409, never a
- *   silent overwrite.
+ * - `short_form` is derived from the faculty member's name initials
+ *   at registration (owner directive 2026-12-12, superseding Q-002
+ *   verified-only): "Tajbin Jahan" → "TJ". The admin sees the derived
+ *   value at approval and edits it there only to fix a mismatch with
+ *   the routine or a duplicate; an admin-set value is never
+ *   overwritten. A duplicate short form does NOT block approval —
+ *   neither holder claims the routine classes until the admin edits
+ *   one (sole-holder guard), and the duplicate is surfaced in the
+ *   faculty list/detail.
  * - `department_id` is resolved from the module free-text department
  *   against `departments.code`/`name` (case-insensitive); when no
  *   reliable mapping exists the host row is created with
@@ -166,26 +166,27 @@ export interface FacProfileForHost {
 }
 
 /**
- * Validate an admin-assigned short form (Q-002, verified-only): 2–4 letters with an
- * optional trailing digit, stored upper-case. Returns null when the
- * admin left it blank (NULL on the host row — never auto-derived).
- * A short form already held by ANOTHER faculty member is a 409.
+ * Validate the effective short form (admin-edited at approval, else
+ * the value derived from the name initials — owner directive
+ * 2026-12-12): 2–4 letters with an optional trailing digit, stored
+ * upper-case. Returns null when blank (NULL on the host row). A
+ * short form another approved faculty member already holds is NOT
+ * an error: duplicates are allowed, neither holder claims the
+ * routine classes (sole-holder guard), and the admin fixes the
+ * duplicate by editing one — see `shortFormSharedBy`.
  */
 export async function resolveShortForm(
   tx: Db,
   userId: string,
   shortFormIn: unknown,
 ): Promise<string | null> {
+  void tx;
+  void userId;
   if (shortFormIn === undefined || shortFormIn === null || (typeof shortFormIn === 'string' && shortFormIn.trim() === '')) return null;
   const shortForm = str(shortFormIn, 'Short form', { max: 5 }).trim().toUpperCase();
   if (!FACULTY_SHORT_FORM_RE.test(shortForm)) {
     throw validation('Short form must be 2–4 letters with an optional trailing digit (for example SAS)');
   }
-  const clash = await tx.get(
-    'SELECT id FROM faculty_profiles WHERE upper(btrim(short_form)) = ? AND user_id <> ?',
-    [shortForm, userId],
-  );
-  if (clash) throw conflict(`Short form "${shortForm}" is already assigned to another faculty member`);
   return shortForm;
 }
 

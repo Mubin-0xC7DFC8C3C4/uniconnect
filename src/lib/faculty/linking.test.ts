@@ -526,21 +526,28 @@ describe("host faculty_profiles on approval (A3)", () => {
     assert.equal(host.rows.length, 0);
   });
 
-  it("rolls the whole approval back on a short-form collision: still PENDING, no host row, no email", async () => {
+  it("duplicate short form does not block approval — it is flagged for the admin (owner directive 2026-12-12)", async () => {
     const f1 = await h.makeFaculty("First Shortform Teacher");
     await h.approve(f1.profileId, { shortForm: "SAS" });
     const f2 = await h.makeFaculty("Second Shortform Teacher");
-    const sentBefore = h.email.sent.length;
     const r = await h.call("POST", `/admin/faculty/${f2.profileId}/approve`, "admin-1", { shortForm: "SAS" });
-    assert.equal(r.status, 409, JSON.stringify(r.json));
-    const prof = await h.pg.query<{ approval_status: string }>(
-      `select approval_status from fac_faculty_profiles where id = $1`,
-      [f2.profileId],
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.equal(
+      (r.json as { shortFormSharedBy?: number }).shortFormSharedBy,
+      1,
+      "approval response flags the duplicate holder",
     );
-    assert.equal(prof.rows[0].approval_status, "PENDING");
-    const host = await h.pg.query(`select id from faculty_profiles where user_id = $1`, [f2.userId]);
-    assert.equal(host.rows.length, 0);
-    assert.equal(h.email.sent.length, sentBefore, "no activation email for a rolled-back approval");
+    // Both hold SAS; neither claims routine classes (sole-holder
+    // guard, covered in routine-read.test.ts) until the admin edits
+    // one. The faculty list flags both rows.
+    const list = await h.call("GET", "/admin/faculty", "admin-1");
+    assert.equal(list.status, 200, JSON.stringify(list.json));
+    const rows = list.json as Array<{ id: string; shortForm: string | null; shortFormSharedBy: number }>;
+    for (const f of [f1, f2]) {
+      const row = rows.find((x) => x.id === f.profileId);
+      assert.equal(row?.shortForm, "SAS");
+      assert.equal(row?.shortFormSharedBy, 1, "list flags the duplicate");
+    }
   });
 
   it("suspend mirrors the host status and deactivates assignments; reinstate mirrors back", async () => {
@@ -591,7 +598,7 @@ describe("host faculty_profiles on approval (A3)", () => {
   });
 });
 
-describe("faculty short form is verified-only (Q-002)", () => {
+describe("faculty short form derived from name initials (owner directive 2026-12-12, supersedes Q-002)", () => {
   let h: Awaited<ReturnType<typeof makeHarness>>;
   beforeEach(async () => {
     h = await makeHarness();
@@ -605,24 +612,24 @@ describe("faculty short form is verified-only (Q-002)", () => {
     return rows.rows[0]?.short_form ?? null;
   }
 
-  it("approval without a short form leaves Initial NULL — never derived from the name or email", async () => {
-    // A name whose initials would be trivially derivable (SAS) must
-    // NOT produce one: no verified mapping document has been supplied.
+  it("approval without a short form lands the name-initials derivation", async () => {
+    // Three-word name → three letters, matching the routine's
+    // TAM/SAS style.
     const f = await h.makeFaculty("Sara Ahmed Siddiqui");
     await h.approve(f.profileId);
-    assert.equal(await hostShortForm(f.userId), null);
+    assert.equal(await hostShortForm(f.userId), "SAS");
   });
 
-  it("an admin-supplied short form is stored upper-cased; a blank one stays NULL", async () => {
+  it("an admin-supplied short form is stored upper-cased; blank keeps the derived value", async () => {
     const f = await h.makeFaculty("Lowercase Teacher");
     await h.approve(f.profileId, { shortForm: "sas" });
     assert.equal(await hostShortForm(f.userId), "SAS");
     const g = await h.makeFaculty("Blank Teacher");
     await h.approve(g.profileId, { shortForm: "   " });
-    assert.equal(await hostShortForm(g.userId), null);
+    assert.equal(await hostShortForm(g.userId), "BT");
   });
 
-  it("re-approval without a short form preserves the existing Initial (never clears or re-derives it)", async () => {
+  it("re-approval without a short form preserves the admin-set Initial (never overwritten by the derived value)", async () => {
     const f = await h.makeFaculty("Preserve Teacher");
     await h.approve(f.profileId, { shortForm: "PRV" });
     assert.equal(await hostShortForm(f.userId), "PRV");

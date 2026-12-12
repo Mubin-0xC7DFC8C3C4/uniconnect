@@ -26,7 +26,10 @@ import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createTestPglite, type TestPglite } from "../test-pglite.ts";
 import type { DbPort } from "../registration/register.server.ts";
-import { findOrCreateCourse } from "../academic/course.server.ts";
+import {
+  findOrCreateCourse,
+  findOrCreateCourses,
+} from "../academic/course.server.ts";
 import {
   createSqlResultDb,
   matchResultRecords,
@@ -170,7 +173,7 @@ function extracted(over: Partial<ExtractedResultRecord> = {}): ExtractedResultRe
 describe("course auto-create guards", () => {
   beforeEach(seed);
 
-  it("reference sheet: official title/type seeded, credit/short-form/department null; non-listed code refused", async () => {
+  it("reference sheet: official title/type seeded, lab credit 1.5, short-form/department null; non-listed code refused", async () => {
     const created = await findOrCreateCourse(
       db,
       { code: "cse-134", title: "Garbled OCR Title" },
@@ -179,7 +182,7 @@ describe("course auto-create guards", () => {
     assert.equal(created?.created, true);
     assert.equal(created?.code, "CSE-134");
     assert.equal(created?.title, "Data Structure Lab");
-    assert.equal(created?.credit, null);
+    assert.equal(Number(created?.credit), 1.5, "owner credit rule: lab 1.5");
     const row = await db.query(
       `select type, short_form, department_id from courses where code = 'CSE-134'`,
     );
@@ -235,6 +238,66 @@ describe("course auto-create guards", () => {
     );
     assert.equal(row[0].short_form, "AI");
     assert.equal(row[0].department_id, "d1");
+    await t.pg.close();
+  });
+
+  it("owner credit rule: even partner of an odd same-title course is the lab (batch context)", async () => {
+    // The sheet prints both titles without a Lab word, and the even
+    // course is seeded first: batch context must still pair them.
+    const { created } = await findOrCreateCourses(db, [
+      { code: "CSE-422", title: "Artificial Intelligence" },
+      { code: "CSE-421", title: "Artificial Intelligence" },
+      { code: "CSE-423", title: "Machine Learning" },
+    ]);
+    assert.equal(created.length, 3);
+    const rows = await db.query(
+      `select code, credit, type from courses order by code`,
+    );
+    assert.deepEqual(
+      rows.map((r) => [r.code, Number(r.credit), r.type]),
+      [
+        ["CSE-421", 3, "theory"],
+        ["CSE-422", 1.5, "lab"],
+        ["CSE-423", 3, "theory"],
+      ],
+    );
+    await t.pg.close();
+  });
+
+  it("owner credit rule: partner already in the database pairs a later even course", async () => {
+    const theory = await findOrCreateCourse(db, {
+      code: "CSE-421",
+      title: "Artificial Intelligence",
+    });
+    assert.equal(Number(theory?.credit), 3);
+    // Seeded alone in a later batch: the DB partner lookup pairs it.
+    const lab = await findOrCreateCourse(db, {
+      code: "CSE-422",
+      title: "Artificial Intelligence",
+    });
+    assert.equal(Number(lab?.credit), 1.5);
+    const row = await db.query(
+      `select type from courses where code = 'CSE-422'`,
+    );
+    assert.equal(row[0].type, "lab");
+    await t.pg.close();
+  });
+
+  it("owner credit rule: an Admin-set credit is never overwritten by re-seeding", async () => {
+    const created = await findOrCreateCourse(db, {
+      code: "CSE-424",
+      title: "Artificial Intelligence Lab",
+    });
+    assert.equal(Number(created?.credit), 1.5);
+    // Admin deliberately sets a different credit; a later sheet
+    // naming the same course must leave it exactly as set.
+    await t.pg.exec(`update courses set credit = 2.5 where code = 'CSE-424'`);
+    const again = await findOrCreateCourse(db, {
+      code: "CSE-424",
+      title: "Artificial Intelligence Lab",
+    });
+    assert.equal(again?.created, false);
+    assert.equal(Number(again?.credit), 2.5);
     await t.pg.close();
   });
 });

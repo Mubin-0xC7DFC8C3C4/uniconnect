@@ -24,13 +24,13 @@
  * prints a GPA/CGPA, the printed value is primary (owner ruling);
  * that needs a parser + storage change, not a formula change.
  *
- * Credit source: the sheet prints no credits and the reference
- * course list carries none either, so auto-seeded courses start
- * with `credit = null`. The Admin sets credits in Academic
- * management; CGPA computes over records whose course credit is
- * known, and the student UI states that basis (excluded courses
- * are named by count, never silently dropped or given an invented
- * credit).
+ * Credit source: the sheet prints no credits, so auto-seeded
+ * courses carry the owner credit rule (2026-12-12: lab 1.5, theory
+ * 3 — see `../academic/course-credit.ts`); the Admin can edit any
+ * course's credit in Academic management. CGPA computes over
+ * records whose course credit is known; a course whose credit is
+ * still unset (e.g. Admin cleared it) is excluded and named by
+ * count in the student UI, never silently dropped.
  *
  * Pure functions over plain record inputs so the maths is unit-testable
  * without a database.

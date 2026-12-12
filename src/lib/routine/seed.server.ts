@@ -9,10 +9,12 @@
  * created if it does not exist yet, so the matcher can resolve every
  * entry instead of flagging hundreds of unknown courses. The PDF is
  * the source: nothing is invented beyond what it prints (a seeded
- * course's code and title are its printed short form, credit stays
- * null for an Admin to fill in, and no faculty account is ever
- * created — a teacher initial links to an offering only when exactly
- * one APPROVED host faculty profile carries it).
+ * course's code and title are its printed short form, and no faculty
+ * account is ever created — a teacher initial links to an offering
+ * only when exactly one APPROVED host faculty profile carries it).
+ * Credit follows the owner rule (2026-12-12): lab 1.5, theory 3,
+ * classified by `classifyCourseCredit`; the Admin can edit any
+ * course's credit afterwards and re-seeding never overwrites it.
  *
  * Idempotent: existing rows are reused untouched (never updated),
  * inserts use ON CONFLICT DO NOTHING + reselect, and a second run
@@ -28,6 +30,7 @@
  * short forms and initials are what the PDF prints).
  */
 import type { DbPort } from "../registration/register.server.ts";
+import { classifyCourseCredit } from "../academic/course-credit.ts";
 import type { RoutineEntry } from "./extract.server.ts";
 
 export interface RoutineSeedFailedCourse {
@@ -308,17 +311,25 @@ export async function seedRoutineAcademicStructure(
     }
     if (toInsert.length > 0) {
       // code = title = short_form = the printed short form (one
-      // shared parameter per row), credit null, type lab/theory.
+      // shared parameter per row); type + credit from the owner
+      // credit rule (lab 1.5, theory 3 — see course-credit.ts),
+      // classified with the whole printed batch as partner context.
+      const batchContext = [...printedByNorm.values()].map((printed) => ({
+        code: printed,
+        title: printed,
+      }));
       const inserted = await db.query(
         `insert into courses (code, title, short_form, credit, type, department_id)
-         values ${toInsert.map((_, i) => `($${1 + i * 3}, $${1 + i * 3}, $${1 + i * 3}, null, $${2 + i * 3}, $${3 + i * 3})`).join(", ")}
+         values ${toInsert.map((_, i) => `($${1 + i * 4}, $${1 + i * 4}, $${1 + i * 4}, $${2 + i * 4}, $${3 + i * 4}, $${4 + i * 4})`).join(", ")}
          on conflict do nothing
          returning id, short_form`,
-        toInsert.flatMap(({ printed }) => [
-          printed,
-          /\bLab$/i.test(printed) ? "lab" : "theory",
-          department.id,
-        ]),
+        toInsert.flatMap(({ printed }) => {
+          const classification = classifyCourseCredit(
+            { code: printed, title: printed },
+            batchContext,
+          );
+          return [printed, classification.credit, classification.kind, department.id];
+        }),
       );
       for (const r of inserted) {
         const printed = String(r.short_form);

@@ -5,7 +5,8 @@ import { ensureObject, newId } from '../util.ts';
 import type { Deps } from './context.ts';
 import { mapProfile, requireAdmin, getLiveFacultyProfileRow } from './guards.ts';
 import { sendFacultyActivationEmail, sendFacultyRejectionEmail } from '../activation.server.ts';
-import { FACULTY_SHORT_FORM_RE, upsertHostFacultyProfile } from './linking.ts';
+import { upsertHostFacultyProfile } from './linking.ts';
+import { deriveShortFormFromName } from '../short-form.ts';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -16,20 +17,15 @@ export async function registerFaculty(deps: Deps, body: unknown) {
   const designation = str(b.designation, 'Designation', { max: 100 });
   const department = str(b.department, 'Department', { max: 100 });
   const phone = str(b.phone, 'Phone', { optional: true, max: 30 }) || null;
-  // Part 2 (owner directive 2026-12-11): the applicant's own routine
-  // short form — the code the university prints for them on the class
-  // routine, which is what routine matching keys faculty by. OPTIONAL:
-  // blank stays NULL and the admin can still assign one at approval.
-  // Format-checked here; a clash with another faculty member is NOT
-  // checked at sign-up (that would tell an anonymous caller the code
-  // is taken — SEC-29) — the admin's approval still clash-checks via
-  // `resolveShortForm` (Q-002, verified-only), and the value is never
-  // auto-derived from a name.
-  const shortFormRaw = str(b.shortForm, 'Short form', { optional: true, max: 5 });
-  const shortForm = shortFormRaw ? shortFormRaw.trim().toUpperCase() : null;
-  if (shortForm !== null && !FACULTY_SHORT_FORM_RE.test(shortForm)) {
-    throw validation('Short form must be 2–4 letters with an optional trailing digit (for example SAS)');
-  }
+  // Owner directive 2026-12-12 (supersedes Q-002 verified-only):
+  // faculty give NO short form at sign-up. The system derives it
+  // from the name initials ("Tajbin Jahan" → "TJ") and their classes
+  // auto-fetch from the published routine by matching those initials
+  // to the routine's teacher initials. The admin sees the derived
+  // value at approval and edits it there only to fix a mismatch or
+  // duplicate. Any shortForm in the request body is ignored — there
+  // is no faculty-facing short-form input anywhere.
+  const shortForm = deriveShortFormFromName(fullName);
   if (typeof b.password !== 'string' || b.password.length < 8 || b.password.length > 128) throw validation('Password must be 8–128 characters');
   if (!EMAIL_RE.test(email)) throw validation('Email address is not valid');
   const domain = email.split('@')[1];
@@ -81,11 +77,51 @@ async function withUsers(deps: Deps, rows: any[]) {
   return out;
 }
 
+/**
+ * Approved-holder count per short form (host + module profiles,
+ * one count per user). A short form with 2+ approved holders is a
+ * duplicate: neither holder claims the routine classes (sole-holder
+ * guard) until the admin edits one — the list/detail surface it so
+ * the fix is easy (owner directive 2026-12-12).
+ */
+async function approvedShortFormHolders(
+  deps: Deps,
+): Promise<Map<string, number>> {
+  const rows = await deps.db.all(
+    `SELECT sf, count(*)::int AS holders FROM (
+       SELECT DISTINCT user_id, upper(btrim(short_form)) AS sf
+         FROM faculty_profiles
+        WHERE approval_status = 'APPROVED' AND btrim(coalesce(short_form, '')) <> ''
+       UNION
+       SELECT DISTINCT user_id, upper(btrim(short_form)) AS sf
+         FROM fac_faculty_profiles
+        WHERE approval_status = 'APPROVED' AND btrim(coalesce(short_form, '')) <> ''
+     ) holders GROUP BY sf`,
+  );
+  return new Map(rows.map((r: any) => [String(r.sf), Number(r.holders)]));
+}
+
+/** Other approved faculty holding this row's short form (0 = sole holder / none). */
+function shortFormSharedBy(
+  holders: Map<string, number>,
+  row: any,
+): number {
+  const sf = typeof row.short_form === 'string' ? row.short_form.trim().toUpperCase() : '';
+  if (!sf) return 0;
+  const total = holders.get(sf) ?? 0;
+  return Math.max(0, total - (row.approval_status === 'APPROVED' ? 1 : 0));
+}
+
 export async function listFaculty(deps: Deps, p: Principal | null, status?: string) {
   requireAdmin(deps, p);
   const where = status ? 'WHERE approval_status = ?' : '';
   const rows = await deps.db.all(`SELECT * FROM fac_faculty_profiles ${where} ORDER BY created_at DESC`, status ? [oneOf(status, ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'] as const, 'status')] : []);
-  return withUsers(deps, rows);
+  const holders = await approvedShortFormHolders(deps);
+  const withNames = await withUsers(deps, rows);
+  return withNames.map((profile, i) => ({
+    ...profile,
+    shortFormSharedBy: shortFormSharedBy(holders, rows[i]),
+  }));
 }
 
 export async function facultyHistory(deps: Deps, p: Principal | null, profileId: string) {
@@ -98,8 +134,12 @@ export async function facultyHistory(deps: Deps, p: Principal | null, profileId:
   // department mapped, so an unmapped department is visible for
   // review instead of silently NULL.
   const host: any = await deps.db.get('SELECT id, short_form, department_id, approval_status FROM faculty_profiles WHERE user_id = ?', [(prof as any).user_id]);
+  const holders = await approvedShortFormHolders(deps);
   return {
-    profile: (await withUsers(deps, [prof]))[0],
+    profile: {
+      ...(await withUsers(deps, [prof]))[0],
+      shortFormSharedBy: shortFormSharedBy(holders, prof),
+    },
     hostProfile: host
       ? { id: String(host.id), shortForm: (host.short_form as string | null) ?? null, departmentId: (host.department_id as string | null) ?? null, approvalStatus: String(host.approval_status) }
       : null,
@@ -111,14 +151,18 @@ const TRANSITIONS: Record<string, string[]> = { PENDING: ['APPROVED', 'REJECTED'
 
 export interface DecideFacultyOptions {
   /**
-   * Admin-assigned faculty short form (Q-002 verified-only, Phase 1 final update §6.4):
-   * 2–4 letters + optional trailing digit, e.g. SAS. Only used on
-   * APPROVE, for the host `faculty_profiles` row. Blank/absent falls
-   * back to the short form already on the module profile (the value
-   * supplied at sign-up / recorded for the applicant) — NEVER
-   * auto-derived from a name, and NULL when neither exists. A
-   * colliding short form fails the whole decision (the approval
-   * rolls back, no email); the admin then supplies a different one.
+   * Admin-edited faculty short form: 2–4 letters + optional trailing
+   * digit, e.g. SAS. Only used on APPROVE, for the host
+   * `faculty_profiles` row. The approval box is prefilled with the
+   * value derived from the faculty member's name initials (owner
+   * directive 2026-12-12, superseding Q-002); the admin edits it
+   * only to fix a mismatch with the routine or a duplicate. Blank/
+   * absent keeps an existing host value (an admin-set short form is
+   * never overwritten), else falls back to the module profile's
+   * derived value. A short form another approved faculty member
+   * already holds does NOT block approval — neither holder claims
+   * the routine classes until the admin edits one (sole-holder
+   * guard), and the duplicate is surfaced via `shortFormSharedBy`.
    */
   shortForm?: unknown;
 }
@@ -136,8 +180,10 @@ export interface DecideFacultyResult {
    * of the department mapping (§6.4). False on non-APPROVE decisions.
    */
   departmentUnmapped: boolean;
-  /** Effective host short form after APPROVE (admin-supplied, else the module profile's, else a previously set host value); null otherwise. */
+  /** Effective host short form after APPROVE (admin-edited, else existing host value, else the derived module value); null otherwise. */
   shortForm: string | null;
+  /** Other APPROVED faculty holding the same short form after APPROVE (0 = sole holder; >0 = duplicate the admin should fix — neither holder claims the routine classes). */
+  shortFormSharedBy: number;
   /** Routine entries whose `faculty_profile_id` was backfilled from the raw short form on APPROVE. */
   backfilledRoutineEntries: number;
   /** Course offerings whose `faculty_profile_id` was backfilled from those entries on APPROVE. */
@@ -148,7 +194,7 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
   const admin = requireAdmin(deps, p);
   const reason = str(reasonIn, 'Reason', { optional: decision === 'APPROVED', max: 500 }) || null;
   const now = deps.clock.now().toISOString();
-  const { from, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings } = await deps.db.transaction(async (tx) => {
+  const { from, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings } = await deps.db.transaction(async (tx) => {
     const row: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
     if (!row) throw notFound('Faculty profile not found');
     if (!TRANSITIONS[row.approval_status]?.includes(decision)) throw conflict(`Cannot change status from ${row.approval_status} to ${decision}`);
@@ -184,29 +230,44 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     let hostProfileId: string | null = null;
     let departmentUnmapped = false;
     let shortForm: string | null = null;
+    let shortFormSharedBy = 0;
     let backfilledRoutineEntries = 0;
     let backfilledOfferings = 0;
     if (decision === 'APPROVED') {
-      // Blank admin input falls back to the module profile's short
-      // form (owner flow: the teacher initial is what routine
-      // matching keys by, and the Assignments UI that used to set it
-      // is removed). `resolveShortForm` inside the upsert still
-      // format- and clash-checks the effective value.
+      // Effective short form precedence: the admin's edit wins; blank
+      // admin input keeps an existing host value (an admin-set short
+      // form is never overwritten by the derived module value on a
+      // later re-approval); otherwise the module profile's derived
+      // value (owner directive 2026-12-12). `resolveShortForm`
+      // inside the upsert still format-checks the effective value.
       const suppliedBlank =
         opts.shortForm === undefined ||
         opts.shortForm === null ||
         (typeof opts.shortForm === 'string' && opts.shortForm.trim() === '');
+      const existingHost: any = suppliedBlank
+        ? await tx.get('SELECT short_form FROM faculty_profiles WHERE user_id = ?', [row.user_id])
+        : null;
       const host = await upsertHostFacultyProfile(tx, {
         facProfile: row,
         adminUserId: admin.userId,
         approvalStatus: 'APPROVED',
         reviewReason: reason,
-        shortForm: suppliedBlank ? (row.short_form ?? undefined) : opts.shortForm,
+        shortForm: suppliedBlank
+          ? (existingHost?.short_form ?? row.short_form ?? undefined)
+          : opts.shortForm,
         now,
       });
       hostProfileId = host.id;
       departmentUnmapped = host.departmentUnmapped;
       shortForm = host.shortForm ? host.shortForm.trim().toUpperCase() : null;
+      if (!suppliedBlank && shortForm) {
+        // Keep the module profile in step with the admin's edit so
+        // the faculty list/detail show the effective value.
+        await tx.run(
+          'UPDATE fac_faculty_profiles SET short_form = ?, updated_at = ? WHERE id = ?',
+          [shortForm, now, profileId],
+        );
+      }
       if (shortForm) {
         // Backfill the routine linkage from the raw teacher initial,
         // in the same transaction: entries still unlinked whose raw
@@ -225,6 +286,9 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
             WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?`,
           [shortForm, shortForm],
         );
+        shortFormSharedBy = holders.filter(
+          (h) => String(h.user_id) !== String(row.user_id),
+        ).length;
         if (holders.length === 1 && String(holders[0].user_id) === String(row.user_id)) {
           const entries = await tx.run(
             `UPDATE routine_entries SET faculty_profile_id = ?
@@ -266,9 +330,9 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     }
     // REJECTED creates no host row (§6.2): a rejected applicant never
     // reaches the host table, so there is nothing to clean up.
-    return { from: row.approval_status as string, userId: row.user_id as string, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings };
+    return { from: row.approval_status as string, userId: row.user_id as string, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings };
   });
-  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings } });
+  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings } });
 
   // First approval only (A9: the welcome email goes out only on the
   // first approval — a reinstatement sends nothing): the approved
@@ -309,7 +373,7 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
       emailSent = sent.emailSent;
     }
   }
-  return { profileId, approvalStatus: decision, emailSent, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings };
+  return { profileId, approvalStatus: decision, emailSent, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings };
 }
 
 /**

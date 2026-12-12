@@ -30,8 +30,10 @@ interface FacultyRow {
   phone: string | null;
   approvalStatus: string;
   createdAt: string;
-  /** Part 2: the routine short form the applicant supplied at sign-up (null when not supplied). */
+  /** Routine short form derived from the name initials (admin-editable at approval); null when not derivable/set. */
   shortForm: string | null;
+  /** Other approved faculty holding the same short form (>0 = duplicate: neither claims routine classes until the admin edits one). */
+  shortFormSharedBy: number;
 }
 
 const STATUSES = ["PENDING", "APPROVED", "REJECTED", "SUSPENDED"];
@@ -58,20 +60,19 @@ export function AdminFacultyPage() {
   // result is visible after the toast disappears (it otherwise lives
   // only in `audit_logs` as FACULTY_ACTIVATION_LINK_RESENT).
   const [resendNote, setResendNote] = useState<{ id: string; text: string } | null>(null);
-  // Phase 2a (D-1): the admin-assigned faculty short form (2–4
-  // letters, optional trailing digit, e.g. SAS) sent with an approval
-  // for the host profile — routine matching keys faculty by it. It is
-  // NEVER auto-derived from a name; blank means NULL (matching for
-  // that faculty stays blocked until an admin sets it).
+  // The faculty short form (2–4 letters, optional trailing digit,
+  // e.g. SAS) sent with an approval for the host profile — routine
+  // matching keys faculty by it. It is derived from the faculty
+  // member's name initials at registration (owner directive
+  // 2026-12-12); the admin edits it here only to fix a mismatch with
+  // the routine or a duplicate.
   const [shortForm, setShortForm] = useState("");
   const [shortFormError, setShortFormError] = useState("");
 
-  // Part 2: prefill the approval short-form box with the short form
-  // the applicant supplied at sign-up, so approving as-is confirms
-  // it (the value still lands only through the admin's approval
-  // submit — it is never applied automatically). Prefilled once per
-  // selected profile, so the admin's own edits are never clobbered
-  // by a detail reload.
+  // Prefill the approval short-form box with the derived value, so
+  // approving as-is confirms it. Prefilled once per selected
+  // profile, so the admin's own edits are never clobbered by a
+  // detail reload.
   const lastPrefilledProfileId = useRef<string | null>(null);
   useEffect(() => {
     const profile = detail.data?.profile;
@@ -92,10 +93,12 @@ export function AdminFacultyPage() {
     }
     setBusy(true);
     try {
-      const res = await facultyPost<{ emailSent?: boolean; hostProfileId?: string | null; departmentUnmapped?: boolean }>(`/admin/faculty/${id}/${action}`, { reason: r, shortForm: opts?.shortForm });
+      const res = await facultyPost<{ emailSent?: boolean; hostProfileId?: string | null; departmentUnmapped?: boolean; shortForm?: string | null; shortFormSharedBy?: number }>(`/admin/faculty/${id}/${action}`, { reason: r, shortForm: opts?.shortForm });
       toast(
         action === "approve"
-          ? res.emailSent
+          ? res.shortForm && (res.shortFormSharedBy ?? 0) > 0
+            ? `Approved — but short form ${res.shortForm} is also held by ${res.shortFormSharedBy} other approved faculty. Neither will claim the routine classes until you edit one.`
+            : res.emailSent
             ? res.departmentUnmapped
               ? "Approved — email sent. The department could not be matched, so the faculty record needs admin review."
               : "Approved — email sent"
@@ -189,6 +192,7 @@ export function AdminFacultyPage() {
                     <th className="py-2 pr-2">Name</th>
                     <th className="py-2 pr-2">Email</th>
                     <th className="py-2 pr-2">Department</th>
+                    <th className="py-2 pr-2">Short form</th>
                     <th className="py-2 pr-2">Applied</th>
                     <th className="py-2 pr-2">Status</th>
                     <th />
@@ -200,6 +204,15 @@ export function AdminFacultyPage() {
                       <td className="py-2 pr-2">{f.fullName}</td>
                       <td className="py-2 pr-2">{f.email}</td>
                       <td className="py-2 pr-2">{f.department}</td>
+                      <td className="py-2 pr-2">
+                        {f.shortForm ?? "—"}
+                        {f.shortForm && f.shortFormSharedBy > 0 ? (
+                          <span className="ml-2 rounded-md border border-line bg-bg px-2 py-0.5 text-xs font-medium text-danger">
+                            Duplicate — shared with {f.shortFormSharedBy} approved{" "}
+                            {f.shortFormSharedBy === 1 ? "faculty member" : "faculty members"}
+                          </span>
+                        ) : null}
+                      </td>
                       <td className="py-2 pr-2">{fmtDate(f.createdAt)}</td>
                       <td className="py-2 pr-2">{f.approvalStatus}</td>
                       <td className="py-2">
@@ -262,12 +275,25 @@ export function AdminFacultyPage() {
                 <dd>{detail.data.profile.phone ?? "—"}</dd>
                 <dt className="text-muted">Status</dt>
                 <dd>{detail.data.profile.approvalStatus}</dd>
-                {/* Part 2: the short form the applicant supplied at
-                    sign-up, shown next to the assigned host value so
-                    the admin can confirm, correct, or clear it in the
-                    approval box below. */}
-                <dt className="text-muted">Short form (from application)</dt>
-                <dd>{detail.data.profile.shortForm ?? "—"}</dd>
+                {/* The short form derived from the name initials,
+                    shown next to the assigned host value so the admin
+                    can confirm or correct it in the approval box
+                    below. */}
+                <dt className="text-muted">Short form (derived from name)</dt>
+                <dd>
+                  {detail.data.profile.shortForm ?? "—"}
+                  {detail.data.profile.shortForm &&
+                  detail.data.profile.shortFormSharedBy > 0 ? (
+                    <span className="ml-2 rounded-md border border-line bg-bg px-2 py-0.5 text-xs font-medium text-danger">
+                      Duplicate — shared with{" "}
+                      {detail.data.profile.shortFormSharedBy} approved{" "}
+                      {detail.data.profile.shortFormSharedBy === 1
+                        ? "faculty member"
+                        : "faculty members"}
+                      ; neither claims the routine classes until one is edited
+                    </span>
+                  ) : null}
+                </dd>
                 {/* Phase 2a (A3/D-1): the host profile's assigned short
                     form, when one exists. */}
                 <dt className="text-muted">Short form</dt>
@@ -286,9 +312,10 @@ export function AdminFacultyPage() {
                     />
                   </label>
                   <p className="mb-3 text-sm text-muted">
-                    2–4 letters with an optional trailing digit. Routine
-                    matching keys faculty by this code — leave it blank
-                    to set it later. It is never derived from the name.
+                    Derived from the faculty member's name initials.
+                    Routine matching keys faculty by this code — edit
+                    it only if it does not match the routine or another
+                    approved faculty member already holds it.
                   </p>
                   {shortFormError ? (
                     <p className="mb-3 text-sm text-danger">{shortFormError}</p>

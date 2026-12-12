@@ -457,7 +457,7 @@ describe("faculty routine short-form match + dashboard union (owner flow)", () =
     );
   });
 
-  it("decideFaculty falls back to the module short form and backfills routine + offering links", async () => {
+  it("decideFaculty falls back to the derived module short form and backfills routine + offering links", async () => {
     // Routine rows carrying SAS exist BEFORE approval (seeded routine).
     await h.pg.exec(
       `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, routine_version_id)
@@ -465,17 +465,18 @@ describe("faculty routine short-form match + dashboard union (owner flow)", () =
          ('e-sas-1','u-cur','o-dsp-a',1,'09:00','10:30','601','b60','s60a',NULL,'DSP','sas','matched','v2'),
          ('e-sas-removed','u-cur','o-dsp-a',2,'09:00','10:30','601','b60','s60a',NULL,'DSP','SAS','removed','v2')`,
     );
+    // No short form at sign-up (owner directive 2026-12-12): the
+    // system derives SAS from the name initials.
     const reg = await h.call("POST", "/faculty/register", null, {
-      fullName: "Sara Short",
+      fullName: "Sara Ahmed Siddiqui",
       email: "sara.short@e2e-test.example",
       password: "CorrectHorse9!",
       designation: "Lecturer",
       department: "CSE",
-      shortForm: "sas",
     });
     assert.equal(reg.status, 201, JSON.stringify(reg.json));
     const profileId = (reg.json as { profileId: string }).profileId;
-    // Admin approves WITHOUT typing a short form: the module value wins.
+    // Admin approves WITHOUT typing a short form: the derived value wins.
     const approved = await h.call("POST", `/admin/faculty/${profileId}/approve`, "admin-1", {});
     assert.equal(approved.status, 200, JSON.stringify(approved.json));
     const body = approved.json as {

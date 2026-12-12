@@ -309,53 +309,56 @@ describe("faculty registration + approval (host PGLite, real adapters)", () => {
     assert.equal((await h.call("POST", "/faculty/register", null, regBody({ department: "" }))).status, 400);
   });
 
-  // ── Part 2: applicant-supplied routine short form ───────────────
+  // ── Short form derived from name initials (owner directive
+  // 2026-12-12, superseding Q-002): faculty give no short form;
+  // "Dr Test Faculty" derives "DTF" (prefixes count as words).
 
-  it("stores an applicant-supplied routine short form, upper-cased, on the profile", async () => {
+  it("derives the routine short form from the name initials at sign-up", async () => {
+    const r = await h.call("POST", "/faculty/register", null, regBody());
+    assert.equal(r.status, 201);
+    const prof = await h.pg.query<{ short_form: string | null }>(
+      `select short_form from fac_faculty_profiles where id = $1`,
+      [(r.json as { profileId: string }).profileId],
+    );
+    assert.equal(prof.rows[0].short_form, "DTF");
+  });
+
+  it("ignores any short form supplied at sign-up (no faculty-facing input)", async () => {
     const r = await h.call("POST", "/faculty/register", null, regBody({ shortForm: "sas" }));
     assert.equal(r.status, 201);
     const prof = await h.pg.query<{ short_form: string | null }>(
       `select short_form from fac_faculty_profiles where id = $1`,
       [(r.json as { profileId: string }).profileId],
     );
-    assert.equal(prof.rows[0].short_form, "SAS");
+    assert.equal(prof.rows[0].short_form, "DTF", "derived value, not the supplied one");
+    const malformed = await h.call(
+      "POST",
+      "/faculty/register",
+      null,
+      regBody({ email: "other.faculty@e2e-test.example", shortForm: "S" }),
+    );
+    assert.equal(malformed.status, 201, "a supplied value is ignored, never validated");
   });
 
-  it("rejects a malformed routine short form at sign-up", async () => {
-    assert.equal(
-      (await h.call("POST", "/faculty/register", null, regBody({ shortForm: "S" }))).status,
-      400,
-    );
-    assert.equal(
-      (await h.call("POST", "/faculty/register", null, regBody({ shortForm: "SASSE" }))).status,
-      400,
-    );
-  });
-
-  it("registers without a short form (NULL) and approval without one leaves the host row NULL", async () => {
+  it("approval without an admin edit lands the derived short form on the host row", async () => {
     const r = await h.call("POST", "/faculty/register", null, regBody());
     assert.equal(r.status, 201);
     const profileId = (r.json as { profileId: string }).profileId;
-    const prof = await h.pg.query<{ short_form: string | null }>(
-      `select short_form from fac_faculty_profiles where id = $1`,
-      [profileId],
-    );
-    assert.equal(prof.rows[0].short_form, null);
     const approved = await h.call("POST", `/admin/faculty/${profileId}/approve`, "admin-1", {});
     assert.equal(approved.status, 200);
     const host = await h.pg.query<{ short_form: string | null }>(
       `select short_form from faculty_profiles where user_id = (select user_id from fac_faculty_profiles where id = $1)`,
       [profileId],
     );
-    assert.equal(host.rows[0].short_form, null);
+    assert.equal(host.rows[0].short_form, "DTF");
   });
 
-  it("approval with the applicant-supplied short form lands it on the host row (routine matching key)", async () => {
-    const r = await h.call("POST", "/faculty/register", null, regBody({ shortForm: "sas" }));
+  it("admin edit at approval overrides the derived short form on host + module rows", async () => {
+    const r = await h.call("POST", "/faculty/register", null, regBody());
     assert.equal(r.status, 201);
     const profileId = (r.json as { profileId: string }).profileId;
-    // The admin page prefills the approval box with the applicant's
-    // value; approving as-is confirms it.
+    // The admin page prefills the approval box with the derived
+    // value; the admin edits it to fix a routine mismatch.
     const approved = await h.call("POST", `/admin/faculty/${profileId}/approve`, "admin-1", {
       shortForm: "SAS",
     });
@@ -365,6 +368,11 @@ describe("faculty registration + approval (host PGLite, real adapters)", () => {
       [profileId],
     );
     assert.equal(host.rows[0].short_form, "SAS");
+    const prof = await h.pg.query<{ short_form: string | null }>(
+      `select short_form from fac_faculty_profiles where id = $1`,
+      [profileId],
+    );
+    assert.equal(prof.rows[0].short_form, "SAS", "module row kept in step with the admin edit");
   });
 
   it("prevents duplicate accounts (case-insensitive)", async () => {

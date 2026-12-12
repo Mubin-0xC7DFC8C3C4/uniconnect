@@ -32,7 +32,7 @@
  * overwrite; the DB unique index is the backstop. The parser reads
  * no printed GPA/CGPA; CGPA is calculated on the owner-directed
  * standard 4.00 scale (2026-12-12, see `cgpa.server.ts`) over
- * courses whose credit the Admin has set — no credit is invented.
+ * course credits (owner rule: lab 1.5, theory 3, Admin-editable).
  */
 import { randomUUID } from "node:crypto";
 import { withTransaction } from "../registration/register.server.ts";
@@ -1570,8 +1570,10 @@ export async function publishResultsImpl(
  * it, history preserved); F credit stays in the attempted
  * denominator at 0 points and does not count as completed.
  * Records whose course credit is not set yet are excluded and
- * counted (`skippedNoCredit`) — a credit is never invented; the
- * Admin sets credits in Academic management and re-finalises.
+ * counted (`skippedNoCredit`); the Admin sets the credit in
+ * Academic management and re-finalises. (Auto-seeded courses carry
+ * the owner credit rule — lab 1.5, theory 3 — so this now only
+ * bites when a credit was deliberately cleared.)
  */
 export async function finalizeCgpaImpl(
   adminUserId: string,

@@ -4,7 +4,6 @@ import {
   ACADEMIC_BATCH_RE,
   ACADEMIC_SECTION_RE,
   assertPasswordLength,
-  FACULTY_SHORT_FORM_RE,
   MAX_PASSWORD_LENGTH,
   normalizeRequestResetInput,
   normalizeSubmitFacultyReregistrationInput,
@@ -122,11 +121,6 @@ describe("Part 2 — sign-up matching constants", () => {
     assert.deepEqual([...UNIVERSITY_DEPARTMENTS], ["CSE", "EEE", "BBA", "English", "Law", "Economics"]);
   });
 
-  it("FACULTY_SHORT_FORM_RE accepts the routine's short forms, rejects the rest", () => {
-    for (const ok of ["SAS", "AH", "AAB", "New1", "SRC"]) assert.ok(FACULTY_SHORT_FORM_RE.test(ok), ok);
-    for (const bad of ["S", "SASSE", "SA1S", "S-1", "SAS12", ""]) assert.ok(!FACULTY_SHORT_FORM_RE.test(bad), bad);
-  });
-
   it("ACADEMIC_BATCH_RE accepts 1–3 digits only", () => {
     for (const ok of ["58", "60", "67", "100"]) assert.ok(ACADEMIC_BATCH_RE.test(ok), ok);
     for (const bad of ["2023", "abc", "60A", ""]) assert.ok(!ACADEMIC_BATCH_RE.test(bad), bad);
@@ -140,7 +134,7 @@ describe("Part 2 — sign-up matching constants", () => {
   });
 });
 
-describe("normalizeSubmitFacultyReregistrationInput — shortForm (Part 2)", () => {
+describe("normalizeSubmitFacultyReregistrationInput — no short-form input (owner directive 2026-12-12)", () => {
   const base = {
     email: "teacher@e2e-test.example",
     token: "t".repeat(43),
@@ -151,25 +145,12 @@ describe("normalizeSubmitFacultyReregistrationInput — shortForm (Part 2)", () 
     password: "password123",
   };
 
-  it("passes a valid short form through, upper-cased", () => {
+  it("carries no shortForm field — faculty give none; the server derives it from the name", () => {
+    assert.equal("shortForm" in normalizeSubmitFacultyReregistrationInput(base), false);
     assert.equal(
-      normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "sas" }).shortForm,
-      "SAS",
-    );
-  });
-
-  it("absent short form normalises to null", () => {
-    assert.equal(normalizeSubmitFacultyReregistrationInput(base).shortForm, null);
-  });
-
-  it("rejects a malformed short form", () => {
-    assert.throws(
-      () => normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "S" }),
-      /routine short form/,
-    );
-    assert.throws(
-      () => normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "SASSE" }),
-      /routine short form/,
+      "shortForm" in normalizeSubmitFacultyReregistrationInput({ ...base, shortForm: "sas" }),
+      false,
+      "a supplied value is dropped, not passed through",
     );
   });
 });

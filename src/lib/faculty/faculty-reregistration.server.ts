@@ -96,7 +96,7 @@ import {
   withTransaction,
   type DbPort,
 } from "../registration/register.server.ts";
-import { FACULTY_SHORT_FORM_RE } from "./services/linking.ts";
+import { deriveShortFormFromName } from "./short-form.ts";
 
 export type { DbPort } from "../registration/register.server.ts";
 /** Re-exported so tests + wrappers share one source of truth for the limits. */
@@ -552,8 +552,6 @@ export type SubmitFacultyReregistrationInput = {
   department: string;
   phone?: string | null;
   password: string;
-  /** Applicant-supplied routine short form (Part 2, migration 0043); null/absent when not supplied. */
-  shortForm?: string | null;
 };
 
 export type SubmitFacultyReregistrationResult = {
@@ -617,19 +615,11 @@ export async function submitFacultyReregistration(
   const designation = rawInput.designation.trim();
   const department = rawInput.department.trim();
   const phone = (rawInput.phone ?? "").trim() || null;
-  // Part 2 (migration 0043): the applicant's own routine short form.
-  // Format-checked only — a clash is the approval's problem
-  // (`resolveShortForm`), never a sign-up oracle (SEC-29).
-  const shortFormRaw =
-    typeof rawInput.shortForm === "string" ? rawInput.shortForm.trim() : "";
-  const shortForm = shortFormRaw === "" ? null : shortFormRaw.toUpperCase();
-  if (shortForm !== null && !FACULTY_SHORT_FORM_RE.test(shortForm)) {
-    throw new FacultyReregistrationError(
-      "INVALID_INPUT",
-      400,
-      "Short form must be 2–4 letters with an optional trailing digit (for example SAS)",
-    );
-  }
+  // Owner directive 2026-12-12: faculty give no short form — it is
+  // derived from the name initials (admin fixes mismatches at
+  // approval). Any supplied value is ignored; there is no
+  // faculty-facing short-form input.
+  const shortForm = deriveShortFormFromName(fullName);
   if (!FACULTY_EMAIL_RE.test(email)) {
     throw new FacultyReregistrationError("INVALID_INPUT", 400, "Email address is not valid");
   }
