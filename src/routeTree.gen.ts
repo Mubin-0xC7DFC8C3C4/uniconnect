@@ -29,13 +29,11 @@ import { Route as AppResultsRouteImport } from './routes/_app/results'
 import { Route as AppRoutineRouteImport } from './routes/_app/routine'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AdminIndexRouteImport } from './routes/admin/index'
-import { Route as AdminAssignmentsRouteImport } from './routes/admin/assignments'
 import { Route as AdminAttendanceRouteImport } from './routes/admin/attendance'
 import { Route as AdminDeletionRequestsRouteImport } from './routes/admin/deletion-requests'
 import { Route as AdminEventsRouteImport } from './routes/admin/events'
 import { Route as AdminFacultyRouteImport } from './routes/admin/faculty'
 import { Route as AdminLoginRouteImport } from './routes/admin/login'
-import { Route as AdminMarksSheetsRouteImport } from './routes/admin/marks-sheets'
 import { Route as AdminPendingPlacementsRouteImport } from './routes/admin/pending-placements'
 import { Route as AdminResultsRouteImport } from './routes/admin/results'
 import { Route as AdminRoutineRouteImport } from './routes/admin/routine'
@@ -149,11 +147,6 @@ const AdminIndexRoute = AdminIndexRouteImport.update({
   path: '/admin/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AdminAssignmentsRoute = AdminAssignmentsRouteImport.update({
-  id: '/admin/assignments',
-  path: '/admin/assignments',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const AdminAttendanceRoute = AdminAttendanceRouteImport.update({
   id: '/admin/attendance',
   path: '/admin/attendance',
@@ -177,11 +170,6 @@ const AdminFacultyRoute = AdminFacultyRouteImport.update({
 const AdminLoginRoute = AdminLoginRouteImport.update({
   id: '/admin/login',
   path: '/admin/login',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AdminMarksSheetsRoute = AdminMarksSheetsRouteImport.update({
-  id: '/admin/marks-sheets',
-  path: '/admin/marks-sheets',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AdminPendingPlacementsRoute = AdminPendingPlacementsRouteImport.update({
@@ -269,13 +257,11 @@ export interface FileRoutesByFullPath {
   '/results': typeof AppResultsRoute
   '/routine': typeof AppRoutineRoute
   '/settings': typeof AppSettingsRoute
-  '/admin/assignments': typeof AdminAssignmentsRoute
   '/admin/attendance': typeof AdminAttendanceRoute
   '/admin/deletion-requests': typeof AdminDeletionRequestsRoute
   '/admin/events': typeof AdminEventsRoute
   '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
-  '/admin/marks-sheets': typeof AdminMarksSheetsRoute
   '/admin/pending-placements': typeof AdminPendingPlacementsRoute
   '/admin/results': typeof AdminResultsRoute
   '/admin/routine': typeof AdminRoutineRoute
@@ -310,13 +296,11 @@ export interface FileRoutesByTo {
   '/results': typeof AppResultsRoute
   '/routine': typeof AppRoutineRoute
   '/settings': typeof AppSettingsRoute
-  '/admin/assignments': typeof AdminAssignmentsRoute
   '/admin/attendance': typeof AdminAttendanceRoute
   '/admin/deletion-requests': typeof AdminDeletionRequestsRoute
   '/admin/events': typeof AdminEventsRoute
   '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
-  '/admin/marks-sheets': typeof AdminMarksSheetsRoute
   '/admin/pending-placements': typeof AdminPendingPlacementsRoute
   '/admin/results': typeof AdminResultsRoute
   '/admin/routine': typeof AdminRoutineRoute
@@ -353,13 +337,11 @@ export interface FileRoutesById {
   '/_app/results': typeof AppResultsRoute
   '/_app/routine': typeof AppRoutineRoute
   '/_app/settings': typeof AppSettingsRoute
-  '/admin/assignments': typeof AdminAssignmentsRoute
   '/admin/attendance': typeof AdminAttendanceRoute
   '/admin/deletion-requests': typeof AdminDeletionRequestsRoute
   '/admin/events': typeof AdminEventsRoute
   '/admin/faculty': typeof AdminFacultyRoute
   '/admin/login': typeof AdminLoginRoute
-  '/admin/marks-sheets': typeof AdminMarksSheetsRoute
   '/admin/pending-placements': typeof AdminPendingPlacementsRoute
   '/admin/results': typeof AdminResultsRoute
   '/admin/routine': typeof AdminRoutineRoute
@@ -396,13 +378,11 @@ export interface FileRouteTypes {
     | '/results'
     | '/routine'
     | '/settings'
-    | '/admin/assignments'
     | '/admin/attendance'
     | '/admin/deletion-requests'
     | '/admin/events'
     | '/admin/faculty'
     | '/admin/login'
-    | '/admin/marks-sheets'
     | '/admin/pending-placements'
     | '/admin/results'
     | '/admin/routine'
@@ -437,13 +417,11 @@ export interface FileRouteTypes {
     | '/results'
     | '/routine'
     | '/settings'
-    | '/admin/assignments'
     | '/admin/attendance'
     | '/admin/deletion-requests'
     | '/admin/events'
     | '/admin/faculty'
     | '/admin/login'
-    | '/admin/marks-sheets'
     | '/admin/pending-placements'
     | '/admin/results'
     | '/admin/routine'
@@ -479,13 +457,11 @@ export interface FileRouteTypes {
     | '/_app/results'
     | '/_app/routine'
     | '/_app/settings'
-    | '/admin/assignments'
     | '/admin/attendance'
     | '/admin/deletion-requests'
     | '/admin/events'
     | '/admin/faculty'
     | '/admin/login'
-    | '/admin/marks-sheets'
     | '/admin/pending-placements'
     | '/admin/results'
     | '/admin/routine'
@@ -511,13 +487,11 @@ export interface RootRouteChildren {
   RegisterRoute: typeof RegisterRoute
   RegistrationSubmittedRoute: typeof RegistrationSubmittedRoute
   VerificationSuccessRoute: typeof VerificationSuccessRoute
-  AdminAssignmentsRoute: typeof AdminAssignmentsRoute
   AdminAttendanceRoute: typeof AdminAttendanceRoute
   AdminDeletionRequestsRoute: typeof AdminDeletionRequestsRoute
   AdminEventsRoute: typeof AdminEventsRoute
   AdminFacultyRoute: typeof AdminFacultyRoute
   AdminLoginRoute: typeof AdminLoginRoute
-  AdminMarksSheetsRoute: typeof AdminMarksSheetsRoute
   AdminPendingPlacementsRoute: typeof AdminPendingPlacementsRoute
   AdminResultsRoute: typeof AdminResultsRoute
   AdminRoutineRoute: typeof AdminRoutineRoute
@@ -676,13 +650,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/admin/assignments': {
-      id: '/admin/assignments'
-      path: '/admin/assignments'
-      fullPath: '/admin/assignments'
-      preLoaderRoute: typeof AdminAssignmentsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/admin/attendance': {
       id: '/admin/attendance'
       path: '/admin/attendance'
@@ -716,13 +683,6 @@ declare module '@tanstack/react-router' {
       path: '/admin/login'
       fullPath: '/admin/login'
       preLoaderRoute: typeof AdminLoginRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/admin/marks-sheets': {
-      id: '/admin/marks-sheets'
-      path: '/admin/marks-sheets'
-      fullPath: '/admin/marks-sheets'
-      preLoaderRoute: typeof AdminMarksSheetsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/admin/pending-placements': {
@@ -858,13 +818,11 @@ const rootRouteChildren: RootRouteChildren = {
   RegisterRoute: RegisterRoute,
   RegistrationSubmittedRoute: RegistrationSubmittedRoute,
   VerificationSuccessRoute: VerificationSuccessRoute,
-  AdminAssignmentsRoute: AdminAssignmentsRoute,
   AdminAttendanceRoute: AdminAttendanceRoute,
   AdminDeletionRequestsRoute: AdminDeletionRequestsRoute,
   AdminEventsRoute: AdminEventsRoute,
   AdminFacultyRoute: AdminFacultyRoute,
   AdminLoginRoute: AdminLoginRoute,
-  AdminMarksSheetsRoute: AdminMarksSheetsRoute,
   AdminPendingPlacementsRoute: AdminPendingPlacementsRoute,
   AdminResultsRoute: AdminResultsRoute,
   AdminRoutineRoute: AdminRoutineRoute,

@@ -38,7 +38,6 @@ import {
   markMyNotificationRead,
 } from "@/lib/notifications-client";
 import { signOut } from "@/lib/auth/client";
-import { ACCOUNT_DELETED_LOGIN_HREF } from "@/lib/auth/session-expired";
 import { DELETION_CONFIRMATION_TEXT } from "@/lib/faculty/deletion-constants";
 import {
   fetchMySelfDeletionUsage,
@@ -1544,17 +1543,15 @@ function StudentSelfDeletionSection() {
     setBusy(true);
     setError(null);
     try {
-      const result = await requestSelfDeletion({
+      await requestSelfDeletion({
         password,
         confirmation,
         reason: reason || undefined,
       });
-      toast(
-        `Your account has been deleted. This was self-deletion ${result.cycleNo} of ${result.maxCycles} — you can sign up again with the same email and student ID.`,
-      );
       // Sessions are revoked server-side; sign out locally and land
-      // on the login page with the deletion notice.
-      await signOut(ACCOUNT_DELETED_LOGIN_HREF);
+      // on the plain login page with NO notice (owner directive
+      // 2026-12-12 — never reveal account state on /login).
+      await signOut("/login");
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not delete your account.";
       setError(message);

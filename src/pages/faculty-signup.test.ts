@@ -1,5 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildFacultyRegisterBody,
   FACULTY_DEFAULT_DESIGNATION,
@@ -83,23 +86,11 @@ describe("validateFacultySignup", () => {
     assert.equal(validateFacultySignup(blank).confirmPassword, undefined);
   });
 
-  it("short form is optional, but when supplied must be 2–4 letters + optional digit (Part 2)", () => {
-    // Absent (older callers) and blank both pass — the admin assigns
-    // one at approval instead.
+  it("collects no routine short form at sign-up (owner directive 2026-12-12)", () => {
+    // Registration works without it; the admin assigns the short form
+    // at approval (backend column/handling unchanged).
     assert.deepEqual(validateFacultySignup(validInput()), {});
-    const blank = validInput();
-    blank.shortForm = "   ";
-    assert.deepEqual(validateFacultySignup(blank), {});
-    for (const ok of ["SAS", "sas", "AH", "New1"]) {
-      const input = validInput();
-      input.shortForm = ok;
-      assert.equal(validateFacultySignup(input).shortForm, undefined, ok);
-    }
-    for (const bad of ["S", "SASSE", "SA1S"]) {
-      const input = validInput();
-      input.shortForm = bad;
-      assert.match(validateFacultySignup(input).shortForm ?? "", /2–4 letters/, bad);
-    }
+    assert.equal("shortForm" in buildFacultyRegisterBody(validInput()), false);
   });
 });
 
@@ -130,10 +121,27 @@ describe("buildFacultyRegisterBody", () => {
     assert.equal(buildFacultyRegisterBody(input).email, "ayesha@example.com");
   });
 
-  it("includes the short form, upper-cased, when supplied — omits it when blank (Part 2)", () => {
-    const input = validInput();
-    input.shortForm = "sas";
-    assert.equal(buildFacultyRegisterBody(input).shortForm, "SAS");
+  it("never sends a shortForm key (owner directive 2026-12-12)", () => {
     assert.equal("shortForm" in buildFacultyRegisterBody(validInput()), false);
   });
+});
+
+describe("faculty sign-up UI shows no routine short form field (owner directive 2026-12-12)", () => {
+  // Source pins (no React rendering harness in this repo — same
+  // pattern as faculty-success-state.test.ts). Both sign-up surfaces
+  // must be free of the field; the admin approval short-form handling
+  // is backend/admin UI and intentionally untouched.
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  for (const file of [
+    "src/pages/faculty-signup-tab.tsx",
+    "src/pages/faculty/faculty-register-page.tsx",
+    "src/pages/faculty-signup.ts",
+  ]) {
+    it(`${file} has no short-form field or payload key`, () => {
+      const source = readFileSync(join(repoRoot, file), "utf8");
+      assert.ok(!source.includes("Routine short form"), `${file} must not label a short-form field`);
+      assert.ok(!source.includes('name="shortForm"'), `${file} must not render a shortForm input`);
+      assert.ok(!source.includes("shortForm"), `${file} must not reference shortForm at all`);
+    });
+  }
 });

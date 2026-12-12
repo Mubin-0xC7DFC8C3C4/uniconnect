@@ -37,8 +37,10 @@ function kindBadge(kind: ApprovalItem["kind"]): string {
  * publication, marks submissions and recorded result corrections.
  * Each row links to the place the decision is actually made (the
  * Applications queue for registrations, the Faculty page, the Routine
- * and Results admin pages, the Marks Sheets page). Nothing here is a
- * placeholder approval.
+ * and Results admin pages). Marks submissions stay listed for
+ * visibility but have no review screen since the Marks Sheets page
+ * was removed (2026-12-12), so they render no Open button. Nothing
+ * here is a placeholder approval.
  */
 export function AdminApprovals({ onNavigateTab }: { onNavigateTab: (tab: AdminTab) => void }) {
   const [items, setItems] = useState<ApprovalItem[]>([]);
@@ -140,7 +142,9 @@ export function AdminApprovals({ onNavigateTab }: { onNavigateTab: (tab: AdminTa
                       </span>
                     </td>
                     <td className="px-4 py-3.5 text-right whitespace-nowrap">
-                      {item.kind === "registration" ? (
+                      {item.kind === "marks_submission" ? (
+                        <span className="type-xs text-muted">—</span>
+                      ) : item.kind === "registration" ? (
                         <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => onNavigateTab("review")}>
                           Review application
                         </Button>

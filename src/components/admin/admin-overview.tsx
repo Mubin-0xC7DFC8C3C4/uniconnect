@@ -1,4 +1,4 @@
-import { ArrowRight, TriangleAlert } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { type AdminTab } from "./admin-header";
@@ -84,19 +84,6 @@ export function AdminOverview({ onNavigateTab }: { onNavigateTab: (tab: AdminTab
           Administrative Control Dashboard
         </h2>
       </div>
-
-      {data.warnings.length > 0 ? (
-        <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-50 p-4 dark:bg-amber-950/30">
-          <p className="flex items-center gap-2 type-sm font-medium text-amber-800 dark:text-amber-300">
-            <TriangleAlert size={16} /> Operational warnings
-          </p>
-          <ul className="list-disc pl-5 type-sm text-amber-800 dark:text-amber-300">
-            {data.warnings.map((w) => (
-              <li key={w}>{w}</li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
 
       <dl className="grid grid-cols-2 gap-px border border-line bg-line sm:grid-cols-3 lg:grid-cols-4">
         {metrics.map((m) => (

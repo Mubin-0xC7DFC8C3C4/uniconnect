@@ -38,7 +38,10 @@
  * `OTP_INVALID_OR_EXPIRED` for a wrong code and an expired/missing code.
  * Activation (`"emailVerified" = true` + profile `active` + request
  * `active` + `activated_at`) happens ONLY on proof (a correct code),
- * in ONE transaction — never otherwise.
+ * in ONE transaction — never otherwise. That same transaction also
+ * re-links preserved academic records from a prior self-deleted
+ * account with the same email + student ID (Part F — see
+ * `./self-deletion-relink.server.ts`; a no-op for everyone else).
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -53,6 +56,7 @@ import {
 } from "../auth/password-reset.server.ts";
 import { hashOtpCode, incrementOtpAttemptAtomic } from "../otp.server.ts";
 import { withTransaction, type DbPort } from "./register.server.ts";
+import { relinkPreservedRecordsAfterSelfDeletion } from "./self-deletion-relink.server.ts";
 import {
   ACTIVATION_SESSION_INVALID,
   ActivationError,
@@ -497,6 +501,13 @@ export async function verifyActivationOtp(
       );
     }
     await consumeActivationSession(tx, sessionHash);
+    // Part F: both identity proofs are now complete (admin ID
+    // review approved this request; the OTP proved email
+    // ownership), so preserved records from a prior self-deleted
+    // account with the same email + student ID move to this
+    // account in this same transaction. A failure here rolls the
+    // whole activation back; the OTP stays usable for a retry.
+    await relinkPreservedRecordsAfterSelfDeletion(tx, userId);
     const now = new Date().toISOString();
     await tx.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)

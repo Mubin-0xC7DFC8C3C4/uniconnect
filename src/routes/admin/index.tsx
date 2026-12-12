@@ -23,7 +23,7 @@ import { AdminActivity } from "@/components/admin/admin-activity";
  * Academic, Approvals, Activity — every one backed by real database
  * records. Routine and Results live on their own admin routes
  * (/admin/routine, /admin/results), linked from the header, as do
- * Faculty, Assignments and Marks Sheets. The nine demo-only CRUD tabs
+ * Faculty. The nine demo-only CRUD tabs
  * removed 2026-11-28 stay removed.
  */
 const VALID_TABS: AdminTab[] = [

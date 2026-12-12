@@ -1285,7 +1285,9 @@ export async function listApprovalsImpl(
       status: String(r.status),
       createdAt: toIso(r.submitted_at),
       detail: "Marks sheet submitted by faculty, awaiting Admin review.",
-      link: "/admin/marks-sheets",
+      // No Marks Sheets admin page since 2026-12-12 (owner directive);
+      // the queue row stays for visibility, linking back to Approvals.
+      link: "/admin?tab=approvals",
     });
   }
 

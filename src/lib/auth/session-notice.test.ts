@@ -92,3 +92,34 @@ test("the session-expired message says only that the session expired", () => {
     "the old combined wording must be gone",
   );
 });
+
+test("no account-deleted notice anywhere: plain /login after self-deletion (owner directive 2026-12-12)", () => {
+  const helpers = read("session-expired.ts");
+  assert.ok(!helpers.includes("ACCOUNT_DELETED"), "deleted-notice helpers must be gone");
+  assert.ok(!helpers.includes("hasAccountDeletedNotice"), "deleted-notice check must be gone");
+  assert.ok(!helpers.includes("deleted=1"), "no ?deleted=1 flag may be minted");
+  assert.ok(
+    !helpers.includes("Your account has been deleted"),
+    "no account-deleted message may exist",
+  );
+
+  const login = readFileSync(join(dir, "../../pages/login-page.tsx"), "utf8");
+  assert.ok(!login.includes("ACCOUNT_DELETED"), "login page must not show a deleted notice");
+  assert.ok(!login.includes("hasAccountDeletedNotice"), "login page must not read ?deleted=1");
+  // A failed sign-in stays generic — never reveals account state.
+  assert.ok(
+    login.includes("Incorrect email or password. Please check your credentials and try again."),
+    "generic incorrect-credentials message stays",
+  );
+
+  const dashboard = readFileSync(join(dir, "../../pages/dashboard-page.tsx"), "utf8");
+  assert.ok(!dashboard.includes("ACCOUNT_DELETED"), "deletion must not redirect with a notice flag");
+  assert.ok(
+    dashboard.includes('await signOut("/login")'),
+    "after self-deletion the student lands on the plain /login",
+  );
+  assert.ok(
+    !dashboard.includes("Your account has been deleted"),
+    "no deletion flash/toast message",
+  );
+});

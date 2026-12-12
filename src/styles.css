@@ -1,6 +1,24 @@
 @import "tailwindcss";
 @import "../design/tokens.css";
 
+/* Tailwind's dark: variant must follow the APP theme, not only the OS.
+   design/tokens.css goes dark when data-theme="dark", or when the OS
+   prefers dark and the user has not explicitly chosen light. The
+   default dark: (prefers-color-scheme only) mismatched both ways:
+   OS dark + app light applied dark: text colours on light surfaces
+   (pink-on-pink routine error box, 1.4:1), and OS light + app dark
+   never applied them. This variant mirrors the token rules exactly. */
+@custom-variant dark {
+  &:where(html[data-theme="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(html:not([data-theme="light"]) *) {
+      @slot;
+    }
+  }
+}
+
 @theme inline {
   --font-mono: ui-monospace, "SF Mono", "Berkeley Mono", monospace;
   --color-bg: var(--bg);

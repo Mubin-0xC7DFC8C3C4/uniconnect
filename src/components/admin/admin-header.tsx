@@ -22,9 +22,10 @@ import { Button } from "@/components/ui/button";
 // Approvals and Activity tabs. The nine demo-only CRUD tabs removed
 // 2026-11-28 stay removed — their edits only ever touched sample data
 // in this browser. Routine and Results are separate admin routes
-// (/admin/routine, /admin/results), as are Faculty, Assignments and
-// Marks Sheets (built by the parallel faculty agent); they appear here
-// as navigation links, not tabs.
+// (/admin/routine, /admin/results), as is Faculty; they appear here
+// as navigation links, not tabs. (Assignments and Marks Sheets were
+// removed from the admin panel 2026-12-12 by owner directive — the
+// faculty API/services and data behind them are unchanged.)
 export type AdminTab =
   | "overview"
   | "review"
@@ -50,9 +51,7 @@ interface AdminHeaderProps {
 
 const ROUTE_LINKS: { href: string; label: string; icon: typeof LayoutDashboard }[] = [
   { href: "/admin/faculty", label: "Faculty", icon: GraduationCap },
-  { href: "/admin/assignments", label: "Assignments", icon: BookOpenCheck },
   { href: "/admin/pending-placements", label: "Pending placements", icon: Users },
-  { href: "/admin/marks-sheets", label: "Marks Sheets", icon: ClipboardCheck },
   { href: "/admin/routine", label: "Routine", icon: CalendarDays },
   { href: "/admin/results", label: "Results", icon: ListChecks },
   { href: "/admin/attendance", label: "Attendance", icon: CalendarCheck },

@@ -63,6 +63,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   "student.reactivated": "Student reactivated",
   "student.suspended": "Student suspended",
   "student.self_deletion.completed": "Student deleted their own account",
+  "student.self_deletion.records_relinked": "Previous academic records restored",
   "self_deletion.grant_extra_cycle": "Extra self-deletion cycle granted",
   "faculty.deletion_request.approved": "Faculty deletion approved",
   "faculty.deletion_request.rejected": "Faculty deletion rejected",

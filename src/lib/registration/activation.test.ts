@@ -478,6 +478,31 @@ class FakeDb {
       return [];
     }
 
+    // ── self-deletion re-link (Part F) ──
+    // The fake seeds no self-deletion ledger rows, so the re-link
+    // step inside verifyActivationOtp always finds no prior deleted
+    // account and is a no-op here (the real behaviour is covered by
+    // self-deletion-relink.test.ts against PGLite).
+    if (
+      sql.startsWith('select u.email as user_email') &&
+      sql.includes('join student_profiles sp')
+    ) {
+      const user = this.users.get(String(params[0]));
+      const profile = this.profiles.get(String(params[0]));
+      if (!user || !profile) return [];
+      return [
+        {
+          user_email: String(user.email),
+          personal_email: String(profile.personal_email ?? user.email),
+          student_id: String(profile.student_id ?? "232-000-000"),
+          status: String(profile.status),
+        },
+      ];
+    }
+    if (sql.includes("from student_self_deletion_cycles c")) {
+      return [];
+    }
+
     // ── audit_logs ──
     if (sql.startsWith("insert into audit_logs")) {
       // The ACTIVATION_COMPLETED audit row (the only audit insert the
@@ -494,9 +519,10 @@ class FakeDb {
         string,
         string,
       ];
+      const actionMatch = /values \(\$1, '([^']+)'/.exec(sql);
       this.audit.push({
         actor_user_id: actorUserId,
-        action: "ACTIVATION_COMPLETED",
+        action: actionMatch ? actionMatch[1] : "ACTIVATION_COMPLETED",
         target_user_id: actorUserId,
         target_type: "verification_request",
         target_id: targetId,

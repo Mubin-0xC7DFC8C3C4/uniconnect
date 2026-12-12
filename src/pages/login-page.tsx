@@ -5,9 +5,7 @@ import { authClient } from "@/lib/auth/client";
 import { resolvePostLoginDecision } from "@/lib/auth/login-destination";
 import { getSessionGate } from "@/lib/auth/session.functions";
 import {
-  ACCOUNT_DELETED_MESSAGE,
   SESSION_EXPIRED_MESSAGE,
-  hasAccountDeletedNotice,
   hasSessionExpiredNotice,
 } from "@/lib/auth/session-expired";
 import { getFacultyGate } from "@/lib/faculty/route-gate.functions";
@@ -168,15 +166,10 @@ export function LoginPage() {
       setErrors((prev) =>
         prev.form ? prev : { ...prev, form: SESSION_EXPIRED_MESSAGE },
       );
-    } else if (hasAccountDeletedNotice(window.location.search)) {
-      // Self-deletion (Part 2, 2026-12-12): after deleting their own
-      // account the student lands here with `?deleted=1` — show the
-      // deletion notice (and the re-registration path) instead of
-      // the expired-session text.
-      setErrors((prev) =>
-        prev.form ? prev : { ...prev, form: ACCOUNT_DELETED_MESSAGE },
-      );
     }
+    // No account-deleted notice (owner directive 2026-12-12): after
+    // self-deletion the student lands on this plain page with no
+    // message — account state is never revealed here.
   }, []);
 
   useEffect(() => {

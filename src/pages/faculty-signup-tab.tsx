@@ -26,7 +26,6 @@ import {
 export function FacultySignupTab() {
   const [fullName, setFullName] = useState("");
   const [department, setDepartment] = useState("");
-  const [shortForm, setShortForm] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -41,7 +40,7 @@ export function FacultySignupTab() {
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
-    const input = { fullName, department, shortForm, phone, email, password, confirmPassword };
+    const input = { fullName, department, phone, email, password, confirmPassword };
     const next = validateFacultySignup(input);
     setErrors(next);
     setFormError("");
@@ -106,29 +105,6 @@ export function FacultySignupTab() {
           ))}
         </SelectInput>
       </Field>
-
-      {/* Part 2: the routine short form — the short code the university
-          prints for this faculty member on the class routine (for
-          example SAS). It is what links their classes to this account
-          once the admin confirms it at approval. Optional: leave it
-          blank and the admin will add it. */}
-      <Field label="Routine short form (optional)" htmlFor="facultyShortForm" error={errors.shortForm}>
-        <TextInput
-          id="facultyShortForm"
-          name="shortForm"
-          type="text"
-          autoComplete="off"
-          placeholder="e.g. SAS"
-          value={shortForm}
-          onChange={(event) => setShortForm(event.target.value)}
-          aria-invalid={Boolean(errors.shortForm)}
-        />
-      </Field>
-      <p className="type-xs text-muted">
-        The short code on your class routine, if you know it. The admin
-        confirms it when approving your account — leave it blank if you
-        are not sure.
-      </p>
 
       <Field label="Phone (optional)" htmlFor="facultyPhone" error={errors.phone}>
         <TextInput

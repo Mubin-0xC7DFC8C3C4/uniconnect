@@ -1,33 +1,18 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ACCOUNT_DELETED_LOGIN_HREF,
-  ACCOUNT_DELETED_MESSAGE,
   SESSION_EXPIRED_ADMIN_LOGIN_HREF,
   SESSION_EXPIRED_LOGIN_HREF,
   SESSION_EXPIRED_MESSAGE,
-  hasAccountDeletedNotice,
   hasSessionExpiredNotice,
   loginRedirectForPath,
 } from "./session-expired.ts";
 
-describe("hasAccountDeletedNotice (Part 2, self-deletion)", () => {
-  it("is true only for ?deleted=1", () => {
-    assert.equal(hasAccountDeletedNotice("?deleted=1"), true);
-    assert.equal(hasAccountDeletedNotice("?tab=review&deleted=1"), true);
-    assert.equal(hasAccountDeletedNotice(""), false);
-    assert.equal(hasAccountDeletedNotice("?deleted=0"), false);
-    assert.equal(hasAccountDeletedNotice("?session=expired"), false);
-    assert.equal(ACCOUNT_DELETED_LOGIN_HREF, "/login?deleted=1");
-  });
-
-  it("the message tells the student they can sign up again", () => {
-    assert.equal(
-      ACCOUNT_DELETED_MESSAGE,
-      "Your account has been deleted. You can sign up again with the same email and student ID.",
-    );
-  });
-});
+// Owner directive 2026-12-12: there is NO account-deleted notice —
+// after self-deletion the student lands on the plain /login and the
+// login page never reveals account state. The absence of the whole
+// ?deleted=1 path is pinned by source assertions in
+// session-notice.test.ts.
 
 describe("hasSessionExpiredNotice", () => {
   it("is true only for ?session=expired", () => {

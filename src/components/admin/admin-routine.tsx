@@ -457,10 +457,15 @@ export function AdminRoutinePage() {
               </div>
             </div>
 
-            {/* Conflicts */}
+            {/* Conflicts. Contrast (2026-12-12): rose-800 on rose-50
+                (7.3:1) in light, rose-200 on the dark tint (12.6:1) in
+                dark. The old rose-700/rose-400 pair rendered
+                pink-on-pink (1.4:1) when the OS was dark but the app
+                theme was light, because Tailwind's dark: followed the
+                OS — see the @custom-variant in src/styles.css. */}
             {errorIssues.length > 0 ? (
-              <div className="mt-5 rounded-xl border border-rose-500/30 bg-rose-50 p-4 dark:bg-rose-950/30">
-                <p className="type-sm font-medium text-rose-700 dark:text-rose-400">
+              <div className="mt-5 rounded-xl border border-rose-500/50 bg-rose-50 p-4 dark:bg-rose-950/30">
+                <p className="type-sm font-medium text-rose-800 dark:text-rose-200">
                   {preview.validation.errors} error(s) block publishing — resolve each one below.
                 </p>
                 {/* Breakdown by type: the counts add up to the total
@@ -468,13 +473,13 @@ export function AdminRoutinePage() {
                     Autumn 2026 routine) are visible as their own
                     category instead of hiding in the total. */}
                 {preview.errorTypes.length > 0 ? (
-                  <p className="mt-1 type-sm text-rose-700 dark:text-rose-400">
+                  <p className="mt-1 type-sm text-rose-800 dark:text-rose-200">
                     {preview.errorTypes.map((t) => `${t.count} ${t.label}`).join(" · ")}
                   </p>
                 ) : null}
                 <ul className="mt-3 space-y-3">
                   {pageErrorIssues.map((issue, idx) => (
-                    <li key={`${issue.type}-${safeErrorsPage * ERRORS_PER_PAGE + idx}`} className="flex flex-wrap items-start justify-between gap-2 type-sm text-rose-700 dark:text-rose-400">
+                    <li key={`${issue.type}-${safeErrorsPage * ERRORS_PER_PAGE + idx}`} className="flex flex-wrap items-start justify-between gap-2 type-sm text-rose-800 dark:text-rose-200">
                       <span>{issue.message}</span>
                       <span className="flex gap-2">
                         {issue.entryIndexes.slice(0, 2).map((ei) => {

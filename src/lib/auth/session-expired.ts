@@ -44,24 +44,11 @@ export function hasSessionExpiredNotice(search: string): boolean {
   }
 }
 
-/** Shown on the login page ONLY after a student deleted their own account. */
-export const ACCOUNT_DELETED_MESSAGE =
-  "Your account has been deleted. You can sign up again with the same email and student ID.";
-
-const ACCOUNT_DELETED_PARAM = "deleted";
-const ACCOUNT_DELETED_VALUE = "1";
-
-/** Student login with the account-deleted notice flag (after self-deletion). */
-export const ACCOUNT_DELETED_LOGIN_HREF = `/login?${ACCOUNT_DELETED_PARAM}=${ACCOUNT_DELETED_VALUE}`;
-
-/** True when a URL search string carries `?deleted=1`. */
-export function hasAccountDeletedNotice(search: string): boolean {
-  try {
-    return new URLSearchParams(search).get(ACCOUNT_DELETED_PARAM) === ACCOUNT_DELETED_VALUE;
-  } catch {
-    return false;
-  }
-}
+// NOTE (owner directive 2026-12-12): there is deliberately NO
+// account-deleted notice. After self-deletion the student lands on
+// the plain /login with no message — the login page must never
+// reveal account state. A later sign-in attempt with the deleted
+// credentials gets only the generic incorrect-credentials error.
 
 /** Paths anyone may visit without a session (landing, auth, registration). */
 const PUBLIC_PATHS = new Set([
