@@ -1,20 +1,36 @@
 /**
- * CGPA / credit calculation (Phase 2 Stage A, design doc §6).
+ * CGPA / credit calculation.
  *
- * The grading scale, pass mark, and retake policy are NOT invented here:
- * they are read from `academic_policies` (keys `grading_scale`,
- * `pass_mark`, `retake_policy`). CGPA finalization is BLOCKED until all
- * three are configured. The policy shapes are documented below; an
- * Admin configures them, and a malformed policy fails CLOSED instead of
- * producing a wrong CGPA.
+ * Owner ruling 2026-12-12 (supersedes the Q-001 policy gate): CGPA
+ * is calculated on the standard 4.00 scale — A+ 4.00, A 3.75,
+ * A- 3.50, B+ 3.25, B 3.00, B- 2.75, C+ 2.50, C 2.25, D 2.00,
+ * F 0.00 — as CGPA = Σ(credit × grade point) / Σ(attempted
+ * credits) over the current EFFECTIVE result per course. A
+ * retake/supplementary attempt updates the effective result (the
+ * latest attempt counts); every attempt stays in history. An F
+ * contributes 0 points but its credit stays in the attempted
+ * denominator. D and above pass (completed credit); F does not.
  *
- * Rules from the spec:
- *   - An F grade stays in history and does NOT count as completed credit
- *     under the configured passing policy.
- *   - A retake is a NEW attempt (never an overwrite); only the attempt
- *     the retake policy selects counts toward the CGPA (default: the
- *     latest attempt, when the policy says so — the policy decides).
- *   - Credit comes from the course record (the PDF prints no credit).
+ * The standard scale below is the DEFAULT policy: `parsePolicies`
+ * returns it when `academic_policies` has no rows, so CGPA is never
+ * blocked on configuration again. A configured policy still wins,
+ * and a MALFORMED configured policy still fails closed instead of
+ * silently falling back — the Admin must fix what they set.
+ *
+ * Printed GPA/CGPA: the reference result sheet prints NO GPA/CGPA
+ * (and no credits) — verified against the sheet — and the parser
+ * extracts none, so the calculated value is what students see,
+ * labelled "Calculated on standard 4.00 scale". If a future sheet
+ * prints a GPA/CGPA, the printed value is primary (owner ruling);
+ * that needs a parser + storage change, not a formula change.
+ *
+ * Credit source: the sheet prints no credits and the reference
+ * course list carries none either, so auto-seeded courses start
+ * with `credit = null`. The Admin sets credits in Academic
+ * management; CGPA computes over records whose course credit is
+ * known, and the student UI states that basis (excluded courses
+ * are named by count, never silently dropped or given an invented
+ * credit).
  *
  * Pure functions over plain record inputs so the maths is unit-testable
  * without a database.
@@ -40,10 +56,45 @@ export interface PolicySet {
   gradingScale: GradingPolicy | null;
   passMark: unknown;
   retakePolicy: unknown;
+  /** Malformed configured policies only — absent rows use the standard defaults. */
   missing: string[];
+  /** True when the standard 4.00 scale supplied any absent policy. */
+  usingStandardDefaults: boolean;
 }
 
-/** Read the three required policies from academic_policies rows. */
+/** The owner-directed standard 4.00 scale (2026-12-12). */
+export const STANDARD_GRADING_POLICY: GradingPolicy = {
+  scale: [
+    { grade: "A+", point: 4 },
+    { grade: "A", point: 3.75 },
+    { grade: "A-", point: 3.5 },
+    { grade: "B+", point: 3.25 },
+    { grade: "B", point: 3 },
+    { grade: "B-", point: 2.75 },
+    { grade: "C+", point: 2.5 },
+    { grade: "C", point: 2.25 },
+    { grade: "D", point: 2 },
+    { grade: "F", point: 0 },
+  ],
+  passingGrades: ["A+", "A", "A-", "B+", "B", "B-", "C+", "C", "D"],
+  // Retake/supplementary updates the effective result: latest counts.
+  retake: "latest",
+  maxPoint: 4,
+};
+
+export const STANDARD_PASS_MARK = { minimum_grade: "D" } as const;
+export const STANDARD_RETAKE_POLICY = { mode: "latest" } as const;
+
+/** Student-facing basis note for a calculated CGPA. */
+export const CGPA_STANDARD_SCALE_NOTE = "Calculated on standard 4.00 scale";
+
+/**
+ * Read the three policies from academic_policies rows. Absent rows
+ * fall back to the owner-directed standard defaults (2026-12-12);
+ * a present-but-malformed grading_scale is reported in `missing`
+ * and yields no policy (fail closed — never silently substitute a
+ * different scale for one the Admin configured wrongly).
+ */
 export function parsePolicies(
   rows: { key: string; value: unknown }[],
 ): PolicySet {
@@ -52,26 +103,33 @@ export function parsePolicies(
   const scaleRaw = byKey.get("grading_scale");
   const passRaw = byKey.get("pass_mark");
   const retakeRaw = byKey.get("retake_policy");
-  if (scaleRaw === undefined) missing.push("grading_scale");
-  if (passRaw === undefined) missing.push("pass_mark");
-  if (retakeRaw === undefined) missing.push("retake_policy");
+  const usingStandardDefaults =
+    scaleRaw === undefined || passRaw === undefined || retakeRaw === undefined;
 
   let gradingScale: GradingPolicy | null = null;
-  if (scaleRaw !== undefined && typeof scaleRaw === "object" && scaleRaw !== null) {
+  if (scaleRaw === undefined) {
+    gradingScale = STANDARD_GRADING_POLICY;
+  } else if (typeof scaleRaw === "object" && scaleRaw !== null) {
     const s = scaleRaw as Record<string, unknown>;
     const scale = Array.isArray(s.scale) ? (s.scale as GradingScaleEntry[]) : null;
     const passingGrades = Array.isArray(s.passing_grades) ? (s.passing_grades as string[]) : null;
     const retake = s.retake === "best" ? "best" : s.retake === "latest" ? "latest" : null;
     const maxPoint = typeof s.max_point === "number" ? s.max_point : null;
-    if (scale && passingGrades && retake && maxPoint !== null) {
+    if (scale && scale.length > 0 && passingGrades && retake && maxPoint !== null) {
       gradingScale = { scale, passingGrades, retake, maxPoint };
     } else {
       missing.push("grading_scale (malformed: needs scale[], passing_grades[], retake, max_point)");
     }
-  } else if (scaleRaw !== undefined) {
+  } else {
     missing.push("grading_scale (malformed: expected an object)");
   }
-  return { gradingScale, passMark: passRaw ?? null, retakePolicy: retakeRaw ?? null, missing };
+  return {
+    gradingScale,
+    passMark: passRaw ?? STANDARD_PASS_MARK,
+    retakePolicy: retakeRaw ?? STANDARD_RETAKE_POLICY,
+    missing,
+    usingStandardDefaults,
+  };
 }
 
 export interface ResultRowInput {
@@ -105,15 +163,19 @@ function round2(n: number): number {
 /**
  * Compute GPA/CGPA for one set of result rows (one semester, or all
  * semesters for a cumulative CGPA — the caller selects the rows).
+ * Σ(credit × grade point) / Σ(attempted credits) over the effective
+ * (policy-selected) attempt per course; F credit stays in the
+ * denominator at 0 points. Rows with unknown/non-positive credit
+ * are excluded by the caller (and reported there) — a credit is
+ * never invented here.
  *
- * Throws when the grading policy is missing or malformed: CGPA
- * finalization is BLOCKED until grading_scale + pass_mark +
- * retake_policy are all configured. The caller must surface this as
- * "policy not configured", never as a number.
+ * Throws only when the policy itself is missing/malformed (a
+ * configured-but-broken policy); absent configuration resolves to
+ * the standard scale in `parsePolicies`.
  */
 export function computeCgpa(rows: ResultRowInput[], policy: GradingPolicy): CgpaResult {
   if (!policy || !Array.isArray(policy.scale) || policy.scale.length === 0) {
-    throw new Error("CGPA is blocked: grading_scale policy is not configured");
+    throw new Error("CGPA cannot be calculated: the configured grading_scale policy is malformed");
   }
   const pointByGrade = new Map(policy.scale.map((s) => [s.grade.toUpperCase(), s.point]));
   const passing = new Set(policy.passingGrades.map((g) => g.toUpperCase()));

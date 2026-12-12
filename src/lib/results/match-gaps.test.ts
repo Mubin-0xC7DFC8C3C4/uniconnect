@@ -57,10 +57,10 @@ describe("result matching gaps (Phase 2D)", () => {
          ('stu-60','Student Sixty','s60@e2e-test.example',true),
          ('stu-58','Student Senior','s58@e2e-test.example',true),
          ('stu-61','Student Retake','s61@e2e-test.example',true);
-       insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
-         values ('stu-60','Student Sixty','01000000001','s60@e2e-test.example','232-115-001'),
-                ('stu-58','Student Senior','01000000002','s58@e2e-test.example','222-115-068'),
-                ('stu-61','Student Retake','01000000003','s61@e2e-test.example','241-115-007')`,
+       insert into student_profiles(user_id,full_name,phone,personal_email,student_id,status)
+         values ('stu-60','Student Sixty','01000000001','s60@e2e-test.example','232-115-001','active'),
+                ('stu-58','Student Senior','01000000002','s58@e2e-test.example','222-115-068','active'),
+                ('stu-61','Student Retake','01000000003','s61@e2e-test.example','241-115-007','active')`,
     );
   });
 
@@ -156,8 +156,8 @@ describe("result matching gaps (Phase 2D)", () => {
     await pg.exec(
       `insert into "user"(id,name,email,"emailVerified") values
          ('stu-norm','Student Normalised','snorm@e2e-test.example',true);
-       insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
-         values ('stu-norm','Student Normalised','01000000009','snorm@e2e-test.example','232999101')`,
+       insert into student_profiles(user_id,full_name,phone,personal_email,student_id,status)
+         values ('stu-norm','Student Normalised','01000000009','snorm@e2e-test.example','232999101','active')`,
     );
     const db = createSqlResultDb(() => Promise.resolve(sql));
     const { records, summary } = await matchResultRecords(
@@ -198,7 +198,7 @@ describe("result matching gaps (Phase 2D)", () => {
     assert.equal(summary.ambiguous, 1);
     assert.equal(records[0].matchStatus, "ambiguous");
     assert.equal(records[0].studentUserId, null);
-    assert.ok(records[0].matchNotes?.includes("matches 2 student profiles"));
+    assert.ok(records[0].matchNotes?.includes("matches 2 active student profiles"));
   });
 
   it("a Retake attempt 1 matches when a Regular attempt 1 exists; a second Regular is a duplicate (D1)", async () => {

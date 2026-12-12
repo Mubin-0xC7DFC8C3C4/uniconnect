@@ -34,7 +34,8 @@ const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium d
 const INPUT = "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
 
 interface AssignedCourse {
-  id: string;
+  /** Null for routine-derived classes, which have no attendance workspace yet. */
+  id: string | null;
   courseCode: string;
   courseTitle: string;
   batch: string;
@@ -72,7 +73,11 @@ export function FacultyAttendancePage() {
   const [section, setSection] = useState("");
   const [courseId, setCourseId] = useState("");
 
-  const list = courses.data ?? [];
+  // Only assignment-backed courses have an attendance workspace;
+  // routine-derived classes (id null) show on the dashboard/routine.
+  const list = (courses.data ?? []).filter(
+    (c): c is AssignedCourse & { id: string } => c.id !== null,
+  );
   const batches = useMemo(() => [...new Set(list.map((c) => c.batch))], [list]);
   const sections = useMemo(
     () => [...new Set(list.filter((c) => c.batch === batch).map((c) => c.section))],
@@ -101,24 +106,24 @@ export function FacultyAttendancePage() {
         <PageHeader
           kicker="Faculty"
           title="Attendance"
-          lede="Mark attendance for your assigned classes and review the history. Select a batch, then a section, then a course."
+          lede="Mark attendance for your classes and review the history. Select a batch, then a section, then a course."
         />
 
         {courses.loading && !courses.data ? (
-          <div className="flex flex-col gap-3" aria-label="Loading your assigned classes">
+          <div className="flex flex-col gap-3" aria-label="Loading your classes">
             <div className="h-10 animate-pulse rounded-md bg-surface" />
             <div className="h-10 w-2/3 animate-pulse rounded-md bg-surface" />
-            <p className="text-sm text-muted">Loading your assigned classes…</p>
+            <p className="text-sm text-muted">Loading your classes…</p>
           </div>
         ) : courses.error ? (
           <EmptyState
-            title="Your assigned classes could not be loaded."
+            title="Your classes could not be loaded."
             body={courses.error}
           />
         ) : list.length === 0 ? (
           <EmptyState
-            title="No assigned classes yet"
-            body="An administrator assigns courses to you. Once assigned, they will appear here and you can mark attendance for them."
+            title="No attendance courses yet"
+            body="Your classes from the published routine appear on your dashboard and routine. Attendance marking opens here once a course workspace is available for a class."
           />
         ) : (
           <>

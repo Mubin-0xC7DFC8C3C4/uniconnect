@@ -88,7 +88,7 @@ function fakeStorage(pdf: Buffer): RoutineStorage {
 describe("routine admin against the real PDF", () => {
   beforeEach(seed);
 
-  it("extracts 600 entries, surfaces the 8 genuine conflicts, and blocks publishing", { timeout: 120000 }, async (tt) => {
+  it("extracts 600 entries, auto-seeds the academic structure, surfaces the 8 conflicts as warnings, and force-publishes with audit", { timeout: 120000 }, async (tt) => {
     if (!existsSync(ROUTINE_PDF)) {
       tt.skip("real Routine PDF not present");
       return;
@@ -120,51 +120,73 @@ describe("routine admin against the real PDF", () => {
     // belongs to.
     assert.equal(preview.upload.summary.sessionName, "Autumn 2026");
     assert.equal(preview.entries.length, 600);
+    // Auto-seeding (2026-12-12): extraction created the batches,
+    // sections, courses and offerings the PDF names, so every entry
+    // matches. The seeded summary is mirrored into the extraction
+    // summary, and the seeding itself is audited.
+    const seeded = preview.upload.summary.seeded as {
+      courses: { created: number; failed: unknown[] };
+      offerings: { created: number };
+      batches: { created: number };
+    };
+    assert.ok(seeded.courses.created > 0);
+    assert.deepEqual(seeded.courses.failed, []);
+    assert.ok(seeded.offerings.created > 0);
+    assert.ok(seeded.batches.created > 0);
+    const seedAudit = await t.sql.query<{ n: number }>(
+      `select count(*)::int as n from audit_logs where action = 'routine.academic_seeded' and target_id = $1`,
+      [uploadId],
+    );
+    assert.equal(Number(seedAudit[0].n), 1);
     // The preview header counts are counted live from the stored
-    // rows, not read from the stored summary. Extraction has just
-    // run against this same seeded DB, so the live counts must
-    // agree with the freshly written stored summary — and they are
-    // not the pre-fix shape: in this seeded DB some references do
-    // resolve (32 courses, 44 faculty, 32 batch/sections), so the
-    // unknown counts are below 600.
+    // rows, not read from the stored summary, and must agree with
+    // the freshly written stored summary.
     assert.equal(preview.matchSummary.total, preview.upload.summary.total);
     assert.equal(preview.matchSummary.matched, preview.upload.summary.matched);
     assert.equal(preview.matchSummary.unknownCourse, preview.upload.summary.unknownCourse);
     assert.equal(preview.matchSummary.unknownFaculty, preview.upload.summary.unknownFaculty);
     assert.equal(preview.matchSummary.missingBatchSection, preview.upload.summary.missingBatchSection);
     assert.equal(preview.matchSummary.total, 600);
-    assert.equal(preview.matchSummary.matched, 0);
-    // The 8 genuine conflicts in the SOURCE routine surface here (7
-    // room + 1 faculty). The total error count is higher in this test
-    // because the test DB does not contain the routine's courses /
-    // faculty / batches, so most entries are additionally flagged
-    // unknown — each of those is a real blocking error too, and
-    // publication must stay blocked until Admin seeds the academic
-    // data and corrects them.
+    assert.equal(preview.matchSummary.matched, 600);
+    assert.equal(preview.matchSummary.unknownCourse, 0);
+    assert.equal(preview.matchSummary.missingBatchSection, 0);
+    // Teachers not linked yet are counted as information (only SRC
+    // and BAH have profiles in this DB) — never as blockers.
+    assert.ok(preview.matchSummary.unknownFaculty > 0);
+    // The 8 genuine conflicts in the SOURCE routine surface as
+    // WARNINGS (7 room + 1 faculty, owner ruling 2026-12-12): zero
+    // errors, publishable, conflict groups in the header.
+    assert.equal(preview.validation.errors, 0);
+    assert.equal(preview.validation.warnings, 8);
     assert.equal(preview.validation.issues.filter((x) => x.type === "overlap_room").length, 7);
     assert.equal(preview.validation.issues.filter((x) => x.type === "overlap_faculty").length, 1);
-    // The error-type breakdown the page shows adds up to the error
-    // total, with the conflicts as their own category.
-    assert.equal(
-      preview.errorTypes.reduce((n, t) => n + t.count, 0),
-      preview.validation.errors,
-    );
-    assert.equal(
-      preview.errorTypes.find((t) => t.type === "overlap_room")?.count,
-      7,
-    );
-    assert.equal(
-      preview.errorTypes.find((t) => t.type === "overlap_faculty")?.count,
-      1,
-    );
-    // The preview header shows the same conflict groups as the error
-    // box — from the same breakdown, so the two can never disagree.
+    assert.deepEqual(preview.errorTypes, []);
     assert.deepEqual(preview.conflictTypes, [
       { type: "overlap_room", label: "room conflict", count: 7 },
       { type: "overlap_faculty", label: "faculty conflict", count: 1 },
     ]);
-    assert.equal(preview.validation.publishable, false);
-    await assert.rejects(publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
+    assert.equal(preview.validation.publishable, true);
+    assert.equal(preview.accounting.publishable, true);
+    assert.equal(preview.accounting.ready, 600);
+    // Force publish over the 8 conflicts succeeds and is audited
+    // with the override counts.
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.entries, 600);
+    assert.equal(published.forcePublished, true);
+    assert.deepEqual(published.conflictsOverridden, {
+      total: 8,
+      byType: { overlap_room: 7, overlap_faculty: 1 },
+    });
+    const pubAudit = await t.sql.query<{ actor_user_id: string; metadata: { forcePublished: boolean; conflictsOverridden: { total: number; byType: Record<string, number> } } }>(
+      `select actor_user_id, metadata from audit_logs where action = 'routine.published' and target_id = $1`,
+      [uploadId],
+    );
+    assert.equal(pubAudit[0].actor_user_id, ADMIN);
+    assert.equal(pubAudit[0].metadata.forcePublished, true);
+    assert.deepEqual(pubAudit[0].metadata.conflictsOverridden, {
+      total: 8,
+      byType: { overlap_room: 7, overlap_faculty: 1 },
+    });
     await t.pg.close();
   });
 
@@ -568,15 +590,15 @@ describe("D5 routine milestone + D6 version restore", () => {
     await t.pg.close();
   });
 
-  it("D6: a restore is blocked when the entries no longer resolve — an ambiguous faculty short form stops it", async () => {
+  it("D6: an ambiguous teacher initial no longer blocks a restore (2026-12-12)", async () => {
     const a = await mkPublishableUpload("as1", "r1", "o-ai-a");
     await publishRoutineImpl(ADMIN, a, { db, tx });
     const b = await mkPublishableUpload("as1", "r2", "o-ai-a");
     await publishRoutineImpl(ADMIN, b, { db, tx });
     // After both publishes, a second faculty takes the same short
-    // form 'BAH' — v1's entry is now ambiguous (D8), so the restore
-    // must refuse rather than resurrect a routine that no longer
-    // resolves cleanly.
+    // form 'BAH' — v1's entry teacher is now ambiguous (D8). Since
+    // 2026-12-12 that does not block: the restore succeeds with the
+    // teacher simply not linked.
     await t.pg.exec(`
       insert into "user"(id,name,email,"emailVerified") values('fac-2','Dr C','c@e2e-test.example',true);
       insert into faculty_profiles(id,user_id,short_form,approval_status)
@@ -586,19 +608,13 @@ describe("D5 routine milestone + D6 version restore", () => {
       `select id from routine_versions where routine_upload_id = $1`,
       [a],
     );
-    await assert.rejects(
-      restoreRoutineVersionImpl(ADMIN, String(v1[0].id), { db, tx }),
-      /RESTORE_BLOCKED/,
-    );
-    // Nothing changed: v2 is still current, no v3 exists.
+    const restored = await restoreRoutineVersionImpl(ADMIN, String(v1[0].id), { db, tx });
+    assert.equal(restored.versionNo, 3);
+    assert.equal(restored.sourceVersionNo, 1);
     const current = await t.sql.query<{ version_no: number }>(
       `select version_no from routine_versions where academic_session_id = 'as1' and is_current`,
     );
-    assert.equal(current[0].version_no, 2);
-    const count = await t.sql.query<{ n: number }>(
-      `select count(*)::int as n from routine_versions where academic_session_id = 'as1'`,
-    );
-    assert.equal(Number(count[0]?.n), 2);
+    assert.equal(current[0].version_no, 3);
     await t.pg.close();
   });
 

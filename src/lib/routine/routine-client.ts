@@ -57,7 +57,7 @@ export function resolveRoutineConflict(
   return resolveRoutineConflictFn({ data: { entryId, action, newRoom, reason } });
 }
 
-export function publishRoutine(uploadId: string): Promise<{ versionNo: number; entries: number; sessionActivated: boolean; accounting: RoutinePublishAccounting }> {
+export function publishRoutine(uploadId: string): Promise<{ versionNo: number; entries: number; sessionActivated: boolean; accounting: RoutinePublishAccounting; forcePublished: boolean; conflictsOverridden: { total: number; byType: Record<string, number> } }> {
   return publishRoutineFn({ data: { uploadId } });
 }
 

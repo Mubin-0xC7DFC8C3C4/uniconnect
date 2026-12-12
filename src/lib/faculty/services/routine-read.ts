@@ -18,13 +18,29 @@
  *    faculty's classes (this covers entries whose
  *    `faculty_profile_id` is NULL or points elsewhere, e.g. a class
  *    matched before the host profile existed).
+ * 4. The caller's short form (owner flow: faculty classes are the
+ *    routine rows carrying their teacher initial — the Assignments
+ *    UI is removed, so this path must work on its own). The short
+ *    form is the host profile's, falling back to the module
+ *    profile's, normalised upper-case. Entries whose raw
+ *    `faculty_short_form_raw` equals it are the faculty's classes
+ *    ONLY when exactly one approved faculty member holds that short
+ *    form across host + module profiles, and that holder is the
+ *    caller: when two approved faculty share an initial, neither
+ *    claims the raw rows (explicit host-profile / linked-offering
+ *    matches above still work), so a shared initial can never show
+ *    one teacher another teacher's classes.
  *
- * An entry matching either path is returned once (`matchedVia` says
- * which path matched first — host profile wins when both match). A
- * faculty member with no host profile and no linked offerings gets
- * an honest empty result, never another faculty member's classes.
- * Suspended / pending / rejected faculty are refused by step 1,
- * exactly like every other faculty read.
+ * An entry matching any path is returned once (`matchedVia` says
+ * which path matched first — host profile, then linked offering,
+ * then short form). A faculty member with no host profile, no linked
+ * offerings and no claimable short form gets an honest empty result
+ * (with the published versions and their short form, so the page can
+ * say why), never another faculty member's classes. Only the
+ * CURRENT published version is read — unpublished and superseded
+ * entries never appear, and removed entries are excluded. Suspended
+ * / pending / rejected faculty are refused by step 1, exactly like
+ * every other faculty read.
  *
  * VERSION TRACEABILITY (A14 / 0026): each entry carries
  * `routineVersionId` — the 0026 column when set, otherwise the
@@ -66,8 +82,8 @@ export interface FacultyRoutineEntry {
   versionNo: number | null;
   sessionName: string | null;
   publishedAt: string | null;
-  /** Which server-side path matched this entry — host profile first, linked offering second. */
-  matchedVia: "host_profile" | "linked_offering";
+  /** Which server-side path matched this entry — host profile first, linked offering second, raw short form last. */
+  matchedVia: "host_profile" | "linked_offering" | "short_form";
 }
 
 export interface FacultyRoutineVersion {
@@ -80,6 +96,20 @@ export interface FacultyRoutineVersion {
 export interface FacultyRoutine {
   hostFacultyProfileId: string | null;
   linkedOfferingIds: string[];
+  /**
+   * The caller's routine short form (host profile first, module
+   * profile fallback, normalised), or null when none is set — the
+   * page's empty-state copy distinguishes "no short form set" from
+   * "no classes for your short form".
+   */
+  shortForm: string | null;
+  /**
+   * True when the raw short-form path is claimable by the caller
+   * (exactly one approved holder across host + module profiles, and
+   * it is the caller). False when there is no short form or another
+   * approved faculty member shares it.
+   */
+  shortFormClaimed: boolean;
   versions: FacultyRoutineVersion[];
   entries: FacultyRoutineEntry[];
 }
@@ -98,17 +128,25 @@ function toIso(value: unknown): string | null {
   return String(value);
 }
 
+function normalizeShortForm(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toUpperCase();
+  return normalized ? normalized : null;
+}
+
 export async function getMyFacultyRoutine(
   deps: Deps,
   p: Principal | null,
 ): Promise<FacultyRoutine> {
   const { profile } = await requireApprovedFaculty(deps, p);
 
-  const host = await deps.db.get<{ id: string }>(
-    "SELECT id FROM faculty_profiles WHERE user_id = ?",
+  const host = await deps.db.get<{ id: string; short_form: string | null }>(
+    "SELECT id, short_form FROM faculty_profiles WHERE user_id = ?",
     [profile.userId],
   );
   const hostFacultyProfileId = host ? String(host.id) : null;
+  const shortForm =
+    normalizeShortForm(host?.short_form) ?? normalizeShortForm(profile.shortForm);
 
   const linked = await deps.db.all<{ course_offering_id: string }>(
     `SELECT course_offering_id FROM fac_section_courses
@@ -117,8 +155,22 @@ export async function getMyFacultyRoutine(
   );
   const linkedOfferingIds = linked.map((r) => String(r.course_offering_id));
 
-  if (!hostFacultyProfileId && linkedOfferingIds.length === 0) {
-    return { hostFacultyProfileId: null, linkedOfferingIds: [], versions: [], entries: [] };
+  // Raw short-form claim: only when the caller is the SOLE approved
+  // holder of the short form across host + module profiles. A second
+  // approved holder (either table) means the initial is ambiguous —
+  // neither holder claims the raw rows.
+  let shortFormClaimed = false;
+  if (shortForm) {
+    const holders = await deps.db.all<{ user_id: string }>(
+      `SELECT user_id FROM faculty_profiles
+        WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?
+       UNION
+       SELECT user_id FROM fac_faculty_profiles
+        WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?`,
+      [shortForm, shortForm],
+    );
+    shortFormClaimed =
+      holders.length === 1 && String(holders[0].user_id) === profile.userId;
   }
 
   const versionRows = await deps.db.all<VersionRow>(
@@ -145,9 +197,9 @@ export async function getMyFacultyRoutine(
     ]),
   );
 
-  // One query, both match paths, deduped by entry id: an entry that
-  // matches both the host profile and a linked offering is one class,
-  // not two. `matchedVia` is decided in code (host first).
+  // One query, every match path, deduped by entry id: an entry that
+  // matches several paths is one class, not several. `matchedVia` is
+  // decided in code (host, then linked offering, then short form).
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (hostFacultyProfileId) {
@@ -158,17 +210,31 @@ export async function getMyFacultyRoutine(
     conditions.push(`re.course_offering_id IN (${linkedOfferingIds.map(() => "?").join(", ")})`);
     params.push(...linkedOfferingIds);
   }
+  if (shortFormClaimed && shortForm) {
+    conditions.push("upper(btrim(re.faculty_short_form_raw)) = ?");
+    params.push(shortForm);
+  }
+  if (conditions.length === 0 || versions.length === 0) {
+    return {
+      hostFacultyProfileId,
+      linkedOfferingIds,
+      shortForm,
+      shortFormClaimed,
+      versions,
+      entries: [],
+    };
+  }
   const rows = await deps.db.all<Record<string, unknown>>(
     `SELECT re.id, re.day_of_week, re.start_time, re.end_time, re.room,
             re.course_short_form_raw, re.faculty_short_form_raw,
-            re.course_offering_id, re.faculty_profile_id,            re.routine_version_id, re.routine_upload_id,
+            re.course_offering_id, re.faculty_profile_id, re.routine_version_id, re.routine_upload_id,
             b.batch_no, s.name AS section_name,
             c.code AS course_code, c.title AS course_title
        FROM routine_entries re
        LEFT JOIN course_offerings o ON o.id = re.course_offering_id
        LEFT JOIN courses c ON c.id = o.course_id
-       LEFT JOIN batches b ON b.id = re.batch_id
-       LEFT JOIN sections s ON s.id = re.section_id
+       LEFT JOIN batches b ON b.id = coalesce(re.batch_id, o.batch_id)
+       LEFT JOIN sections s ON s.id = coalesce(re.section_id, o.section_id)
       WHERE re.routine_upload_id IN (SELECT routine_upload_id FROM routine_versions WHERE is_current)
         AND re.match_status <> 'removed'
         AND (${conditions.join(" OR ")})
@@ -205,9 +271,12 @@ export async function getMyFacultyRoutine(
       matchedVia:
         hostFacultyProfileId && String(r.faculty_profile_id) === hostFacultyProfileId
           ? "host_profile"
-          : "linked_offering",
+          : r.course_offering_id != null &&
+              linkedOfferingIds.includes(String(r.course_offering_id))
+            ? "linked_offering"
+            : "short_form",
     };
   });
 
-  return { hostFacultyProfileId, linkedOfferingIds, versions, entries };
+  return { hostFacultyProfileId, linkedOfferingIds, shortForm, shortFormClaimed, versions, entries };
 }

@@ -40,10 +40,12 @@ import {
   type RoutineDb,
   type RoutineMatchSummary,
 } from "./match.server.ts";
+import { seedRoutineAcademicStructure } from "./seed.server.ts";
 import { deriveSession } from "../academic/session-from-pdf.ts";
 import { findOrCreateAcademicSession, maybeActivateSession } from "../academic/session.server.ts";
 import {
   conflictTypeSummaries,
+  routineConflictsOverridden,
   summarizeIssueTypes,
   validateRoutineEntries,
   type RoutineIssueTypeSummary,
@@ -72,6 +74,13 @@ export interface RoutineStorage {
 
 export interface RoutineAdminDeps {
   db?: DbPort;
+  /**
+   * The Admin who started this extraction, for the seeding audit
+   * row. `startRoutineExtractionImpl` sets it (the jobs resume path
+   * goes through that function too); a direct `runRoutineExtraction`
+   * call without it falls back to the upload's `uploaded_by`.
+   */
+  actorUserId?: string;
   storage?: RoutineStorage;
   extractRoutine?: (pdfPath: string) => Promise<RoutineExtraction>;
   routineDb?: RoutineDb;
@@ -267,11 +276,41 @@ export async function runRoutineExtraction(
         `update routine_uploads set academic_session_id = $2, updated_at = now() where id = $1`,
         [uploadId, sessionId],
       );
+      // Auto-seed the academic structure the PDF names (owner
+      // directive 2026-12-12): department/program/batches/sections/
+      // courses/offerings are created if missing, so the matcher
+      // below resolves the entries instead of flagging them unknown.
+      // Idempotent — "Try reading again" on an existing upload seeds
+      // whatever is still missing and re-matches. A seeding failure
+      // (one course, or the whole step) must not lose the
+      // extraction: the summary records it and the affected entries
+      // simply stay unmatched for the Admin to see.
+      let seeded: Record<string, unknown>;
+      let seededProgramId: string | null = null;
+      try {
+        const seedSummary = await seedRoutineAcademicStructure(db, {
+          uploadId,
+          actorUserId: deps.actorUserId ?? ((upload.uploaded_by as string | null) ?? null),
+          sessionId,
+          entries: extraction.entries,
+        });
+        seeded = seedSummary as unknown as Record<string, unknown>;
+        seededProgramId = seedSummary.programId;
+      } catch (seedErr) {
+        console.error(
+          `[routine] academic seeding failed for upload ${uploadId}:`,
+          seedErr instanceof Error ? seedErr.message : String(seedErr),
+        );
+        seeded = {
+          error: seedErr instanceof Error ? seedErr.message : "Academic seeding failed.",
+        };
+      }
       const routineDb = deps.routineDb ?? createSqlRoutineDb();
       const { entries, summary } = await matchRoutineEntries(
         extraction.entries,
         routineDb,
         sessionId,
+        { programId: seededProgramId },
       );
       const report = validateRoutineEntries(entries);
       await db.query(`delete from routine_entries where routine_upload_id = $1`, [
@@ -318,6 +357,7 @@ export async function runRoutineExtraction(
             unknownFaculty: summary.unknownFaculty,
             missingBatchSection: summary.missingBatchSection,
             ambiguous: summary.ambiguous,
+            seeded,
             warnings: extraction.warnings,
             validationErrors: report.errors,
             validationWarnings: report.warnings,
@@ -375,7 +415,7 @@ export async function startRoutineExtractionImpl(
   }
   // Fire-and-forget on the long-lived Node server; the row carries the
   // outcome and the UI polls it. The promise never rejects unobserved.
-  void runRoutineExtraction(uploadId, deps).catch((err: unknown) => {
+  void runRoutineExtraction(uploadId, { ...deps, actorUserId: adminUserId }).catch((err: unknown) => {
     console.error(
       `[routine] background extraction failed for upload ${uploadId}:`,
       err instanceof Error ? err.message : String(err),
@@ -426,9 +466,9 @@ export interface RoutinePreview {
    */
   errorTypes: RoutineIssueTypeSummary[];
   /**
-   * The conflict groups (room / faculty / batch overlaps) from the
-   * same re-validation — the preview header shows these, so the header
-   * and the error box below it always agree on the conflict count.
+   * The conflict groups (duplicates + room / faculty overlaps) from
+   * the same re-validation — warnings since 2026-12-12, shown as
+   * badges in the preview header; they never block publishing.
    */
   conflictTypes: RoutineIssueTypeSummary[];
   /**
@@ -517,6 +557,7 @@ export async function getRoutineUploadImpl(
       rawFaculty: e.facultyShortForm,
       page: 1,
       matchStatus: e.matchStatus,
+      matchNotes: e.matchNotes,
     })),
   );
   const versions: RoutinePreview["versions"] = [];
@@ -537,6 +578,9 @@ export async function getRoutineUploadImpl(
     }
   }
   const errorTypes = summarizeIssueTypes(validation.issues);
+  // Conflicts are warnings since 2026-12-12, so the header's
+  // conflict groups come from the warning breakdown.
+  const warningTypes = summarizeIssueTypes(validation.issues, "warning");
   // Completeness accounting over ALL stored rows (live + removed):
   // the invariant total = published + ready + pending + noOffering
   // + removed is checked inside the builder — a row that fits no
@@ -555,7 +599,7 @@ export async function getRoutineUploadImpl(
     validation,
     matchSummary: liveRoutineMatchCounts(entries),
     errorTypes,
-    conflictTypes: conflictTypeSummaries(errorTypes),
+    conflictTypes: conflictTypeSummaries(warningTypes),
     accounting,
     versions,
   };
@@ -564,8 +608,9 @@ export async function getRoutineUploadImpl(
 /**
  * Admin correction of one entry: the raw short forms are re-matched
  * against the academic DB, so a correction can only become `matched`
- * when the course, faculty and batch/section really exist. The
- * correction is audited.
+ * when the course and batch/section really exist. A teacher initial
+ * that is not linked yet does not prevent `matched` (2026-12-12).
+ * The correction is audited.
  */
 export async function correctRoutineEntryImpl(
   adminUserId: string,
@@ -581,7 +626,7 @@ export async function correctRoutineEntryImpl(
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const rows = await db.query(
-    `select re.*, ru.academic_session_id, b.batch_no, s.name as section_name
+    `select re.*, ru.academic_session_id, b.batch_no, b.program_id as batch_program_id, s.name as section_name
      from routine_entries re
      join routine_uploads ru on ru.id = re.routine_upload_id
      left join batches b on b.id = re.batch_id
@@ -620,10 +665,21 @@ export async function correctRoutineEntryImpl(
     page: 1,
   };
   const routineDb = deps.routineDb ?? createSqlRoutineDb();
+  // Batch numbers are unique per program: scope the re-match to the
+  // stored batch's program, or to the seeded BSc CSE program when
+  // the entry's batch never resolved.
+  let programId = (row.batch_program_id as string | null) ?? null;
+  if (!programId) {
+    const prog = await db.query(
+      `select id from programs where upper(btrim(code)) = 'BSC-CSE' limit 1`,
+    );
+    programId = prog[0] ? String(prog[0].id) : null;
+  }
   const { entries } = await matchRoutineEntries(
     [entry],
     routineDb,
     (row.academic_session_id as string | null) ?? null,
+    { programId },
   );
   const matched = entries[0];
   await db.query(
@@ -761,9 +817,12 @@ export async function resolveRoutineConflictImpl(
 
 /**
  * Publish: re-validate from the stored rows and refuse while any
- * error-severity issue remains (that includes the 8 genuine conflicts
- * in the supplied Autumn 2026 routine until Admin resolves them), while
- * any entry is unmatched, or while any entry has no course offering.
+ * error-severity issue remains (invalid time, unknown course,
+ * missing batch/section), while any entry is unmatched, or while
+ * any entry has no course offering. Double-booking conflicts are
+ * warnings (owner ruling 2026-12-12 — the PDF is the official
+ * master copy): they never block, and publishing over them is a
+ * force publish, audited with the conflict counts overridden.
  * On success a new `routine_versions` row becomes the session's current
  * version; the previous current version stays in history.
  *
@@ -785,7 +844,14 @@ export async function publishRoutineImpl(
   adminUserId: string,
   uploadId: string,
   deps: RoutineAdminDeps = {},
-): Promise<{ versionNo: number; entries: number; sessionActivated: boolean; accounting: RoutinePublishAccounting }> {
+): Promise<{
+  versionNo: number;
+  entries: number;
+  sessionActivated: boolean;
+  accounting: RoutinePublishAccounting;
+  forcePublished: boolean;
+  conflictsOverridden: ReturnType<typeof routineConflictsOverridden>;
+}> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const runTx = deps.tx ?? withTransaction;
@@ -908,16 +974,29 @@ export async function publishRoutineImpl(
     // with every ready class moved to published — it still adds up
     // to the same total, including any removed classes.
     const accounting = markRoutinePublished(preview.accounting);
+    // Force publish (2026-12-12): conflicts are warnings, so this
+    // publish may be overriding double-bookings. The audit row
+    // records who published over how many conflicts of which types
+    // (actor + created_at are on the row itself).
+    const conflictsOverridden = routineConflictsOverridden(validation.issues);
+    const forcePublished = conflictsOverridden.total > 0;
     await txDb.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
        values ($1, 'routine.published', null, 'routine_upload', $2, $3::jsonb, now())`,
       [
         adminUserId,
         uploadId,
-        JSON.stringify({ versionNo, entries: liveEntries.length, sessionId: upload.academicSessionId, accounting }),
+        JSON.stringify({
+          versionNo,
+          entries: liveEntries.length,
+          sessionId: upload.academicSessionId,
+          accounting,
+          forcePublished,
+          conflictsOverridden,
+        }),
       ],
     );
-    return { versionNo, entries: liveEntries.length, sessionId: upload.academicSessionId, sessionActivated: activation.activated, accounting };
+    return { versionNo, entries: liveEntries.length, sessionId: upload.academicSessionId, sessionActivated: activation.activated, accounting, forcePublished, conflictsOverridden };
   });
   // Blocked publish (see the NOTE at the guards above): the refusal
   // is audited on the outer connection so it survives, then refused
@@ -958,15 +1037,23 @@ export async function publishRoutineImpl(
       detail: `routine_published version ${result.versionNo}`,
     },
   );
-  return { versionNo: result.versionNo, entries: result.entries, sessionActivated: result.sessionActivated, accounting: result.accounting };
+  return {
+    versionNo: result.versionNo,
+    entries: result.entries,
+    sessionActivated: result.sessionActivated,
+    accounting: result.accounting,
+    forcePublished: result.forcePublished,
+    conflictsOverridden: result.conflictsOverridden,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // D6: restore an archived (non-current) Routine version (Owner Decision
 // Resolution 2026-12-11). Super Admin only. The version's entries are
 // REVALIDATED against the CURRENT academic data first — a course,
-// faculty member, batch/section or offering that no longer resolves
-// blocks the restore, so a restore can never resurrect a routine the
+// batch/section or offering that no longer resolves blocks the
+// restore (a teacher who is not linked yet does not, 2026-12-12),
+// so a restore can never resurrect a routine the
 // academic DB no longer supports. A successful restore creates a NEW
 // version (new publication event, audited as `routine.restored`);
 // history is never rewritten — the superseded versions keep their
@@ -1004,7 +1091,7 @@ export async function restoreRoutineVersionImpl(
     // them (raw short forms + batch/section joins), then re-matched
     // against the CURRENT academic data.
     const rows = await txDb.query(
-      `select re.*, b.batch_no, s.name as section_name
+      `select re.*, b.batch_no, b.program_id as batch_program_id, s.name as section_name
        from routine_entries re
        left join batches b on b.id = re.batch_id
        left join sections s on s.id = re.section_id
@@ -1065,10 +1152,24 @@ export async function restoreRoutineVersionImpl(
     // from inside the transaction deadlocks PGlite (and would see
     // pre-transaction state on Postgres).
     const routineDb = createRoutineDbFromPort(txDb);
-    const { entries: matched, summary } = await matchRoutineEntries(candidates, routineDb, sessionId);
-    // Conflict revalidation on the re-matched set (same validator the
-    // publish guard uses): a restored routine that now double-books
-    // a room or a teacher is refused, not silently published.
+    // Scope batch lookup to the program the stored entries belong
+    // to (batch numbers repeat across programs); fall back to the
+    // seeded BSc CSE program.
+    let restoreProgramId =
+      (rows.find((r) => r.batch_program_id)?.batch_program_id as string | undefined) ?? null;
+    if (!restoreProgramId) {
+      const prog = await txDb.query(
+        `select id from programs where upper(btrim(code)) = 'BSC-CSE' limit 1`,
+      );
+      restoreProgramId = prog[0] ? String(prog[0].id) : null;
+    }
+    const { entries: matched, summary } = await matchRoutineEntries(candidates, routineDb, sessionId, {
+      programId: restoreProgramId,
+    });
+    // Conflict revalidation on the re-matched set (same validator
+    // the publish guard uses): double-bookings are warnings and do
+    // not block a restore either (2026-12-12); restoring over them
+    // is audited with the conflict counts, like a force publish.
     const validation = validateRoutineEntries(matched);
     // Part 3: the restore accounting covers every stored row of the
     // version — the re-matched live rows plus the removed rows that
@@ -1135,6 +1236,8 @@ export async function restoreRoutineVersionImpl(
           unknownCourse: summary.unknownCourse,
           unknownFaculty: summary.unknownFaculty,
           ambiguous: summary.ambiguous,
+          forcePublished: routineConflictsOverridden(validation.issues).total > 0,
+          conflictsOverridden: routineConflictsOverridden(validation.issues),
           accounting: markRoutinePublished(preAccounting),
         }),
       ],

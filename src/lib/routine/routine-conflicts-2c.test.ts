@@ -7,21 +7,24 @@
  * of exactly those 8 conflicts (same rooms, days, slots, courses and
  * faculty short forms as the Phase 1 final update §4), against a
  * throwaway PGlite with the REAL admin implementation:
- * - the replica validates to exactly 8 errors (7 × overlap_room +
- *   1 × overlap_faculty), publishable = false, and publish is
- *   refused (PUBLISH_BLOCKED);
+ * - the replica validates to exactly 8 conflict WARNINGS (7 ×
+ *   overlap_room + 1 × overlap_faculty), publishable = true, and a
+ *   force publish succeeds with the override audited (owner ruling
+ *   2026-12-12: the PDF is the official master copy);
  * - a joint class (same course + room + faculty across sections)
  *   is NOT an overlap — the exemption still applies;
  * - resolving each conflict with the Admin's two actions
  *   (change_room for the room conflicts, delete_entry for the
  *   faculty conflict) clears all 8 errors, after which publish
  *   succeeds and the entries carry the new routine_version_id;
- * - an `unknown_faculty` entry stays flagged and blocks publish
- *   until an Admin corrects its short form to a real faculty
- *   record — short forms are never guessed.
+ * - a legacy `unknown_faculty` entry is a warning, and correcting
+ *   it (even keeping the same unlinked initial) re-matches it to
+ *   `matched` so it publishes with the initial preserved — short
+ *   forms are never guessed and no account is invented.
  *
- * Conflicts are NEVER auto-resolved: the only path to publishable is
- * an explicit Admin action per conflict (audited).
+ * Conflicts are never auto-resolved or hidden: they show as warning
+ * badges, an Admin may still resolve each one explicitly (audited),
+ * and publishing over them is recorded as a force publish.
  * All data is synthetic. No production data.
  */
 import { describe, it, beforeEach } from "node:test";
@@ -173,23 +176,51 @@ async function seedUploadWith(entries: ReplicaEntry[]): Promise<string> {
   return uploadId;
 }
 
-describe("routine conflicts: the 8 known Autumn 2026 conflicts block publish until resolved", () => {
+describe("routine conflicts: the 8 known Autumn 2026 conflicts are warnings; force publish is audited", () => {
   beforeEach(seedCore);
 
-  it("validates to exactly 8 errors (7 room + 1 faculty), publish refused; joint class exempt", async () => {
+  it("validates to exactly 8 warnings (7 room + 1 faculty); force publish succeeds and the override is audited; joint class exempt", async () => {
     const uploadId = await seedUploadWith(CONFLICT_ENTRIES);
     const preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(preview.validation.total, CONFLICT_ENTRIES.length);
-    assert.equal(preview.validation.errors, 8, JSON.stringify(preview.validation.issues, null, 1));
+    assert.equal(preview.validation.errors, 0, JSON.stringify(preview.validation.issues, null, 1));
+    assert.equal(preview.validation.warnings, 8);
     assert.equal(preview.validation.issues.filter((i) => i.type === "overlap_room").length, 7);
     assert.equal(preview.validation.issues.filter((i) => i.type === "overlap_faculty").length, 1);
-    assert.equal(preview.validation.warnings, 0);
-    assert.equal(preview.validation.publishable, false);
-    await assert.rejects(() => publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
+    assert.ok(preview.validation.issues.every((i) => i.severity === "warning"));
+    assert.equal(preview.validation.publishable, true);
+    assert.deepEqual(preview.conflictTypes, [
+      { type: "overlap_room", label: "room conflict", count: 7 },
+      { type: "overlap_faculty", label: "faculty conflict", count: 1 },
+    ]);
+    // Accounting still reconciles every row.
+    assert.equal(preview.accounting.total, CONFLICT_ENTRIES.length);
+    assert.equal(preview.accounting.ready, CONFLICT_ENTRIES.length);
+    assert.equal(preview.accounting.publishable, true);
+
+    const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.versionNo, 1);
+    assert.equal(published.entries, CONFLICT_ENTRIES.length);
+    assert.equal(published.forcePublished, true);
+    assert.deepEqual(published.conflictsOverridden, {
+      total: 8,
+      byType: { overlap_room: 7, overlap_faculty: 1 },
+    });
+    const audit = await t.sql.query<{ actor_user_id: string; metadata: { forcePublished: boolean; conflictsOverridden: { total: number; byType: Record<string, number> } } }>(
+      `select actor_user_id, metadata from audit_logs where action = 'routine.published' and target_id = $1`,
+      [uploadId],
+    );
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].actor_user_id, ADMIN);
+    assert.equal(audit[0].metadata.forcePublished, true);
+    assert.deepEqual(audit[0].metadata.conflictsOverridden, {
+      total: 8,
+      byType: { overlap_room: 7, overlap_faculty: 1 },
+    });
     await t.pg.close();
   });
 
-  it("resolving each conflict (change_room / delete_entry) clears all 8 errors and publish succeeds", async () => {
+  it("resolving each conflict (change_room / delete_entry) clears all 8 warnings and publish is a normal publish", async () => {
     const uploadId = await seedUploadWith(CONFLICT_ENTRIES);
     // Room conflicts: move EVERY entry of the first course in the
     // group to a fresh room (moving one section only would leave its
@@ -214,8 +245,11 @@ describe("routine conflicts: the 8 known Autumn 2026 conflicts block publish unt
     assert.equal(del.action, "delete_entry");
     const preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(preview.validation.errors, 0, JSON.stringify(preview.validation.issues, null, 1));
+    assert.equal(preview.validation.warnings, 0);
     assert.equal(preview.validation.publishable, true);
     const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
+    assert.equal(published.forcePublished, false);
+    assert.deepEqual(published.conflictsOverridden, { total: 0, byType: {} });
     assert.equal(published.versionNo, 1);
     assert.equal(published.entries, CONFLICT_ENTRIES.length - 1, "one entry was deleted");
     const linked = await t.sql.query<{ n: number }>(
@@ -227,10 +261,10 @@ describe("routine conflicts: the 8 known Autumn 2026 conflicts block publish unt
   });
 });
 
-describe("routine matching: unknown faculty stays flagged and blocks publish until corrected", () => {
+describe("routine matching: a teacher not linked yet never blocks publish", () => {
   beforeEach(seedCore);
 
-  it("an unknown short form is never guessed; correcting it to a real faculty record unblocks publish", async () => {
+  it("a legacy unknown_faculty row warns; correcting it (same unlinked initial) re-matches and publishes with the initial preserved", async () => {
     const { uploadId } = await createRoutineUploadImpl(
       ADMIN,
       { filename: "r.pdf", base64: Buffer.from("%PDF-1.4 fake").toString("base64") },
@@ -245,25 +279,39 @@ describe("routine matching: unknown faculty stays flagged and blocks publish unt
               ('u-2','${uploadId}','o-AI-60A',0,'10:30','12:00','503','b60','s60A','fp-sas','AI','SAS','matched',NULL)`,
     );
     let preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
-    assert.equal(preview.validation.issues.filter((i) => i.type === "unknown_faculty").length, 1);
-    assert.equal(preview.validation.publishable, false);
+    const teacherIssue = preview.validation.issues.find((i) => i.type === "unknown_faculty");
+    assert.ok(teacherIssue);
+    assert.equal(teacherIssue.severity, "warning");
+    assert.match(teacherIssue.message, /teacher "ZZZ" not linked yet — this does not block publishing/);
+    assert.equal(preview.validation.errors, 0);
+    assert.equal(preview.validation.publishable, true);
+    assert.equal(preview.matchSummary.unknownFaculty, 1);
+    // The legacy stored status still sits in the accounting's
+    // pending bucket until the row is re-matched (correction here,
+    // or "Try reading again" re-extraction in the UI).
     await assert.rejects(() => publishRoutineImpl(ADMIN, uploadId, { db, tx }), /PUBLISH_BLOCKED/);
-    // Correct the short form to a REAL faculty record (SAS exists in
-    // faculty_profiles) — the matcher re-runs and the entry becomes
-    // matched; a still-unknown value would stay flagged. The matcher
-    // DB must be the test PGlite (the impl's default is the app's
-    // getSql(), which has no tables in a bare test process).
+    // Correct the entry keeping the SAME unlinked initial: the
+    // matcher re-runs and the entry becomes matched with no linked
+    // teacher — no account is invented. The matcher DB must be the
+    // test PGlite (the impl's default is the app's getSql(), which
+    // has no tables in a bare test process).
     const { createSqlRoutineDb } = await import("./match.server.ts");
     const corrected = await correctRoutineEntryImpl(
       ADMIN,
-      { entryId: "u-1", facultyShortForm: "SAS", reason: "2C test: correct short form" },
+      { entryId: "u-1", facultyShortForm: "ZZZ", reason: "2C test: keep unlinked initial" },
       { db, routineDb: createSqlRoutineDb(() => Promise.resolve(t.sql)) },
     );
     assert.equal(corrected.matchStatus, "matched");
     preview = await getRoutineUploadImpl(ADMIN, uploadId, { db });
     assert.equal(preview.validation.publishable, true);
+    assert.equal(preview.accounting.publishable, true);
     const published = await publishRoutineImpl(ADMIN, uploadId, { db, tx });
     assert.equal(published.versionNo, 1);
+    const stored = await t.sql.query<{ faculty_short_form_raw: string; faculty_profile_id: unknown }>(
+      `select faculty_short_form_raw, faculty_profile_id from routine_entries where id = 'u-1'`,
+    );
+    assert.equal(stored[0].faculty_short_form_raw, "ZZZ", "initial preserved");
+    assert.equal(stored[0].faculty_profile_id, null);
     await t.pg.close();
   });
 });

@@ -1044,10 +1044,7 @@ describe("SB-04 results cumulative history (real publish + CGPA flow)", () => {
                ('rr-2','${up1.uploadId}','stu-a','232-115-001','c-238','CSE-238','Microprocessor and Interfacing Lab',1.5,'F','0','regular','sem1','as1',1,95,'matched');
     `);
     assert.equal((await publishResultsImpl("admin-1", up1.uploadId, { db, tx })).published, 2);
-    await assert.rejects(
-      finalizeCgpaImpl("admin-1", { academicSessionId: "as1", semesterId: "sem1" }, { db }),
-      /CGPA_BLOCKED.*grading_scale/,
-    );
+    // Standard 4.00 scale is seeded (0048): finalisation is not blocked.
     await setResultPolicies(db);
     const done1 = await finalizeCgpaImpl("admin-1", { academicSessionId: "as1", semesterId: "sem1" }, { db });
     assert.equal(done1.finalized, 1);
@@ -1165,7 +1162,7 @@ describe("SB-05 admin Control Center (every tab implementation, real backend)", 
     assert.equal(before.counts.studentsPending, 1);
     assert.equal(before.counts.facultyPending, 1);
     assert.equal(before.counts.pendingApprovals, 2);
-    assert.equal(before.policiesMissing.length, 3);
+    assert.equal(before.policiesMissing.length, 0);
     assert.ok(before.warnings.some((w) => w.includes("No routine is currently published")));
     // Students tab: search / filter / detail hit the real backend.
     assert.equal((await listStudentsImpl("admin-1", {}, { db })).total, 2);

@@ -11,8 +11,8 @@
  * from the record's `source_page`), and the publish gate reads the
  * rows.
  *
- * Publish gate (checked in `publishResultsImpl`, in-transaction,
- * AFTER the all-`matched` gate):
+ * Publish gate (checked in `publishResultsImpl`, in-transaction;
+ * pending records no longer block, but this gate still does):
  * - a pair with duplicate (roll, course) keys → BLOCKED;
  * - a pair with unknown course codes → BLOCKED;
  * - a roll appearing in TWO different pairs → BLOCKED (a student

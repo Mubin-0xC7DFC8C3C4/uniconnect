@@ -41,7 +41,9 @@
  * in ONE transaction — never otherwise. That same transaction also
  * re-links preserved academic records from a prior self-deleted
  * account with the same email + student ID (Part F — see
- * `./self-deletion-relink.server.ts`; a no-op for everyone else).
+ * `./self-deletion-relink.server.ts`; a no-op for everyone else)
+ * and auto-links pending result records uploaded before the
+ * student registered (see `../results/auto-link.server.ts`).
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -57,6 +59,7 @@ import {
 import { hashOtpCode, incrementOtpAttemptAtomic } from "../otp.server.ts";
 import { withTransaction, type DbPort } from "./register.server.ts";
 import { relinkPreservedRecordsAfterSelfDeletion } from "./self-deletion-relink.server.ts";
+import { linkPendingResultsForStudent } from "../results/auto-link.server.ts";
 import {
   ACTIVATION_SESSION_INVALID,
   ActivationError,
@@ -508,6 +511,13 @@ export async function verifyActivationOtp(
     // account in this same transaction. A failure here rolls the
     // whole activation back; the OTP stays usable for a retry.
     await relinkPreservedRecordsAfterSelfDeletion(tx, userId);
+    // Result auto-link (owner directive 2026-12-12): pending
+    // `unknown_student` result records carrying this student's ID
+    // (uploaded before they registered) link now that the profile
+    // is active — publishing immediately when their upload is
+    // already published. Same transaction: a failure rolls the
+    // activation back and the OTP stays usable for a retry.
+    await linkPendingResultsForStudent(tx, userId);
     const now = new Date().toISOString();
     await tx.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)

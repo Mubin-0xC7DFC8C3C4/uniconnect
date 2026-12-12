@@ -18,6 +18,7 @@ import {
   finalizeCgpa,
   publishResults,
   rejectReplacement,
+  rematchPendingRecords,
   rematchResultRecord,
   requestReplacement,
   startResultExtraction,
@@ -100,6 +101,7 @@ export function AdminResultsPage() {
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [decisionReasons, setDecisionReasons] = useState<Record<string, string>>({});
   const [publishing, setPublishing] = useState(false);
+  const [rematchingPending, setRematchingPending] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   // CB-2 / 0032: page pairs (with override state) and voiding.
   const [pairs, setPairs] = useState<ResultPairRow[]>([]);
@@ -379,6 +381,27 @@ export function AdminResultsPage() {
     }
   }
 
+  async function handleRematchPending() {
+    if (!selectedId) return;
+    setRematchingPending(true);
+    try {
+      const res = await rematchPendingRecords(selectedId);
+      toast.success(
+        `Re-matched ${res.considered} pending record(s): ${res.matched} now matched` +
+          (res.coursesCreated.length > 0
+            ? `, ${res.coursesCreated.length} course(s) created (${res.coursesCreated.join(", ")})`
+            : "") +
+          `. ${res.unknownStudent} still waiting for student registration, ${res.inconsistent} inconsistent, ${res.invalidCourse} invalid course, ${res.duplicate} duplicate.`,
+      );
+      void loadSkipped();
+      void loadPreview(selectedId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Re-matching pending records failed.");
+    } finally {
+      setRematchingPending(false);
+    }
+  }
+
   async function handlePublish() {
     if (!selectedId) return;
     setPublishing(true);
@@ -399,7 +422,12 @@ export function AdminResultsPage() {
     setFinalizing(true);
     try {
       const res = await finalizeCgpa(preview.upload.academicSessionId, preview.upload.semesterId);
-      toast.success(`CGPA finalised for ${res.finalized} student(s).`);
+      toast.success(
+        `CGPA finalised for ${res.finalized} student(s) on the standard 4.00 scale.` +
+          (res.skippedNoCredit > 0
+            ? ` ${res.skippedNoCredit} record(s) skipped — course credit not set yet (set it in Academic management, then finalise again).`
+            : ""),
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "CGPA finalisation failed.");
     } finally {
@@ -441,7 +469,7 @@ export function AdminResultsPage() {
       <PageHeader
         kicker="Admin · Results"
         title="Result Administration"
-        lede="Upload the official semester Result PDF, review the records, correct uncertain ones, publish, and finalise CGPA. Uncertain records are never published."
+        lede="Upload the official semester Result PDF — courses are created automatically and records match by Student ID. Publish the matched records; students who have not registered yet stay pending and link automatically when they activate. Uncertain records are never published."
       />
 
       {/* Upload */}
@@ -525,6 +553,14 @@ export function AdminResultsPage() {
                     {preview.accounting.voided > 0 ? " — set-aside records stay listed below and are never published." : ""}
                   </p>
                 ) : null}
+                {preview.accounting.pendingNote ? (
+                  <p className="mt-1 type-sm text-muted">{preview.accounting.pendingNote}</p>
+                ) : null}
+                {preview.accounting.blockedReasons.length > 0 ? (
+                  <p className="mt-1 type-sm text-amber-700 dark:text-amber-400">
+                    {preview.accounting.blockedReasons.join(" ")}
+                  </p>
+                ) : null}
                 {jobState === "processing" || jobState === "queued" ? (
                   <div className="mt-3">
                     <div className="h-2 w-full max-w-md overflow-hidden rounded-full bg-sunken">
@@ -543,7 +579,7 @@ export function AdminResultsPage() {
                 {extractError ? <p className="mt-3 type-sm text-danger">The file could not be read. Please try again, or check the file and upload it again.</p> : null}
                 {preview.policiesMissing.length > 0 ? (
                   <p className="mt-3 type-sm text-amber-700 dark:text-amber-400">
-                    CGPA finalisation is blocked — grading policies not configured: {preview.policiesMissing.map((k) => policyLabel(k)).join(", ")}. Configure them in Academic management → Policies.
+                    CGPA cannot be finalised — the configured grading policy is malformed: {preview.policiesMissing.map((k) => policyLabel(k)).join(", ")}. Fix it in Academic management → Policies. (With no policy configured, the standard 4.00 scale is used.)
                   </p>
                 ) : null}
                 <div className="mt-4 rounded-lg border border-line bg-sunken/40 p-4">
@@ -635,18 +671,41 @@ export function AdminResultsPage() {
                   <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Reading again…" : "Try reading again"}</Button>
                 ) : null}
                 <Button
+                  variant="secondary"
                   className="h-9 px-3.5 text-xs"
-                  disabled={publishing || !preview.accounting.publishable || preview.upload.status === "published" || preview.upload.status === "processing" || preview.upload.status === "failed"}
-                  title={!preview.accounting.publishable ? "Correct every non-matched record before publishing" : preview.upload.status === "processing" || preview.upload.status === "failed" ? "Wait for reading to finish before publishing" : undefined}
+                  disabled={rematchingPending || preview.upload.status === "processing" || preview.upload.status === "failed"}
+                  title="Re-run pending records: create missing courses from the PDF, link students who have since registered and activated, and fill resolved ids on inconsistent records. Ambiguous and duplicate records are left for you."
+                  onClick={() => void handleRematchPending()}
+                >
+                  {rematchingPending ? "Re-matching…" : "Re-match pending"}
+                </Button>
+                <Button
+                  className="h-9 px-3.5 text-xs"
+                  disabled={publishing || !preview.accounting.publishable || preview.upload.status === "processing" || preview.upload.status === "failed"}
+                  title={
+                    preview.upload.status === "processing" || preview.upload.status === "failed"
+                      ? "Wait for reading to finish before publishing"
+                      : !preview.accounting.publishable
+                        ? preview.accounting.blockedReasons.join(" ") || "Nothing is ready to publish yet"
+                        : preview.accounting.pendingNote ?? undefined
+                  }
                   onClick={() => void handlePublish()}
                 >
-                  {preview.upload.status === "published" ? "Published" : publishing ? "Publishing…" : "Publish results"}
+                  {publishing
+                    ? "Publishing…"
+                    : preview.upload.status === "published"
+                      ? preview.accounting.ready > 0
+                        ? `Publish ${preview.accounting.ready} newly matched`
+                        : "Published"
+                      : preview.accounting.ready > 0
+                        ? `Publish ${preview.accounting.ready} matched`
+                        : "Publish results"}
                 </Button>
                 <Button
                   variant="secondary"
                   className="h-9 px-3.5 text-xs"
                   disabled={finalizing || preview.upload.status !== "published" || preview.policiesMissing.length > 0}
-                  title={preview.policiesMissing.length > 0 ? "Configure the grading policies first" : preview.upload.status !== "published" ? "Publish the results first" : undefined}
+                  title={preview.policiesMissing.length > 0 ? "Fix the malformed grading policy first" : preview.upload.status !== "published" ? "Publish the results first" : "Calculated on the standard 4.00 scale over courses with known credit"}
                   onClick={() => void handleFinalize()}
                 >
                   {finalizing ? "Finalising…" : "Finalise CGPA"}
@@ -762,7 +821,7 @@ export function AdminResultsPage() {
                 {shownRecords.length === 0
                   ? "No records in this filter."
                   : `Showing ${safeRecordsPage * RECORDS_PER_PAGE + 1}–${Math.min((safeRecordsPage + 1) * RECORDS_PER_PAGE, shownRecords.length)} of ${shownRecords.length} records in this filter.`}{" "}
-                Every ambiguous or unknown record must be corrected before publishing.
+                Pending records stay unpublished: unknown students link automatically when they register and activate; ambiguous, inconsistent and duplicate records need your correction, then publish again to release them.
               </p>
               {recordPages > 1 ? (
                 <div className="flex items-center gap-2">
@@ -804,9 +863,10 @@ export function AdminResultsPage() {
         </div>
         <p className="mt-1 type-xs text-muted">
           Records the PDF could not match to a course. They are kept with
-          their original data and the reason they were skipped — create or
-          link the course in Academic management, then re-match. Nothing
-          here is published, and re-matching never creates a duplicate.
+          their original data and the reason they were skipped. Use
+          “Re-match pending” on the upload to create the missing courses
+          from the PDF and link them, or correct the course code here.
+          Nothing here is published, and re-matching never creates a duplicate.
         </p>
         {skipped.length === 0 ? (
           <p className="mt-3 type-sm text-muted">No skipped records.</p>

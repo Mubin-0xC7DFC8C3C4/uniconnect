@@ -43,7 +43,7 @@ let db: DbPort;
 
 /** Deps carrying the test DB's matcher (the correction flow re-runs the matcher). */
 function matchDeps() {
-  return { db, resultDb: createSqlResultDb(async () => t.sql) };
+  return { db, tx, resultDb: createSqlResultDb(async () => t.sql) };
 }
 
 async function tx<T>(fn: (txDb: DbPort) => Promise<T>): Promise<T> {
@@ -327,8 +327,8 @@ describe("D7 replacement approval", () => {
     ]);
     await publishResultsImpl(ADMIN, up, { db, tx });
     // A second upload carrying the SAME attempt: the matcher parks
-    // it as a duplicate (attempt max+1), so publishing it is blocked
-    // by the all-matched gate — the published result stays live and
+    // it as a duplicate, so it has zero ready records and publishing
+    // is blocked — the published result stays live and
     // unchanged, and the only way to change it is the
     // replacement-approval flow. (The in-transaction D7 guard inside
     // publishResultsImpl is the backstop for the same invariant on
@@ -406,7 +406,10 @@ describe("D4 skipped records + re-match", () => {
   it("bulk re-match recovers what it can and counts the rest as still skipped", async () => {
     const up = await makeUpload([
       { id: "rr-s1", student: "stu-a", raw: "232-115-001", course: null, code: "CSE-999", title: "Unknown Course", grade: "A", point: "3.75", matchStatus: "invalid_course" },
-      { id: "rr-s2", student: "stu-b", raw: "232-115-002", course: null, code: "CSE-998", title: "Still Unknown", grade: "B", point: "3", matchStatus: "invalid_course" },
+      // CSE-99 is not a valid course-code shape, so guarded
+      // auto-create refuses it and it stays skipped. (A well-formed
+      // code with a title would now auto-create and match.)
+      { id: "rr-s2", student: "stu-b", raw: "232-115-002", course: null, code: "CSE-99", title: "Still Unknown", grade: "B", point: "3", matchStatus: "invalid_course" },
     ]);
     await t.pg.exec(
       `insert into courses(id, code, title, short_form, credit) values ('c-999','CSE-999','Unknown Course','UNK',3)`,

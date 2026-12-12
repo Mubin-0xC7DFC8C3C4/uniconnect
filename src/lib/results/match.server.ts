@@ -1,11 +1,16 @@
 /**
  * Result matching (Phase 2 Stage A, design doc §6).
  *
- * Primary key = the UNIQUE Student ID (Roll Number). Never match by name
- * alone. Unknown IDs, duplicates, missing fields, invalid course codes,
- * wrong semester/session, ambiguous extraction, and inconsistent records
- * are all flagged for Admin correction — never silently dropped or
- * guessed.
+ * Primary key = the UNIQUE Student ID (Roll Number) ONLY — matching
+ * by ID alone is the design (the sheet prints no names, and no name
+ * verification step exists or is wanted). Only ACTIVE student
+ * profiles match: a record for a student who has not registered and
+ * activated yet stays `unknown_student` (pending, invisible) and
+ * auto-links when they activate (see `./auto-link.server.ts`).
+ * Unknown IDs, duplicates, missing fields, invalid course codes,
+ * wrong semester/session, ambiguous extraction, and inconsistent
+ * records are all flagged — never silently dropped or guessed, and
+ * never published while flagged.
  *
  * Pure functions over a small `ResultDb` port (implemented by
  * createSqlResultDb over getSql()) so the logic is unit-testable.
@@ -71,9 +76,13 @@ export function createSqlResultDb(
       // normalising to one ID surface as ambiguous instead of
       // silently linking to the first row. (Migration 0040 makes
       // this impossible for new rows, but the matcher must still
-      // refuse to guess on legacy data.)
+      // refuse to guess on legacy data.) ACTIVE profiles only
+      // (owner directive 2026-12-12): a pending/rejected/suspended
+      // profile does not match — the record stays `unknown_student`
+      // and auto-links on activation instead of attaching to an
+      // account that has not completed registration.
       const rows = await query<{ user_id: string }>(
-        `select user_id from student_profiles where replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 order by user_id`,
+        `select user_id from student_profiles where status = 'active' and replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 order by user_id`,
         [normalizeStudentId(studentId)],
       );
       return rows.map((r) => ({ userId: r.user_id }));
@@ -115,17 +124,36 @@ export interface ResultMatchSummary {
 /**
  * Match extracted records.
  *
- * `semesterId`/`academicSessionId` are the Admin-selected targets for
- * this upload. `expectedSemesterName` (e.g. "3rd year 1st term" from the
- * PDF header) is compared against the target semester when supplied: a
- * mismatch flags `wrong_semester` instead of importing results into the
- * wrong semester.
+ * `semesterId`/`academicSessionId` are the targets derived from the
+ * PDF for this upload. `expectedSemesterName` (e.g. "3rd year 1st
+ * term" from the PDF header) is compared against the target semester
+ * when supplied: a mismatch flags `wrong_semester` instead of
+ * importing results into the wrong semester.
+ *
+ * Student and course are resolved INDEPENDENTLY, and each id is
+ * filled whenever exactly one candidate exists — an
+ * `unknown_student` record still carries its course, an
+ * `invalid_course` record still carries its student, and an
+ * `inconsistent` record carries both, so auto-link / re-match /
+ * Admin correction never have to rediscover what was already known.
+ * The LG/GP pair is validated UNCONDITIONALLY (a bad pair is
+ * `inconsistent` even when the student is unknown — it must never
+ * auto-link later just because the student registered).
+ *
+ * Status precedence (highest first):
+ *   missing_field > wrong_semester > inconsistent > ambiguous >
+ *   invalid_course > duplicate > unknown_student > matched
+ * Every applicable problem is named in `matchNotes`; the status is
+ * the highest-precedence one. Only `matched` records may publish —
+ * every other status is pending (held unpublished) until it is
+ * resolved by auto-link, re-match or Admin correction.
  *
  * Retakes: when a matched student already has an attempt for the same
- * course/semester/session, the record is flagged `duplicate` for Admin
- * review — the Admin decides whether it is a retake (new attempt_no)
- * or a true duplicate. The DB unique constraint is the backstop: a
- * retake is NEVER written over attempt 1.
+ * course/semester/session/attempt type, the record is flagged
+ * `duplicate` for Admin review — the Admin decides whether it is a
+ * retake (new attempt_no) or a true duplicate. The DB unique
+ * constraint is the backstop: a retake is NEVER written over
+ * attempt 1.
  */
 export async function matchResultRecords(
   records: ExtractedResultRecord[],
@@ -151,94 +179,120 @@ export async function matchResultRecords(
     inconsistent: 0,
   };
   const out: MatchedResultRecord[] = [];
-  // (student, course, semester, session) keys already matched IN
-  // THIS BATCH. The DB check below only sees rows from earlier
-  // pages/uploads, so two copies of the same student/course on the
-  // same page would both look "matched" and then collide on the
-  // unique index at insert time — a hard extraction failure instead
-  // of a flagged duplicate. The in-batch set closes that gap: the
-  // second copy is flagged `duplicate` for Admin review.
+  // (student, course, semester, session, attempt type) keys already
+  // matched IN THIS BATCH. The DB check below only sees rows from
+  // earlier pages/uploads, so two copies of the same student/course
+  // on the same page would both look "matched" and then collide on
+  // the unique index at insert time — a hard extraction failure
+  // instead of a flagged duplicate. The in-batch set closes that
+  // gap: the second copy is flagged `duplicate` for Admin review.
+  // Only a record that is otherwise matchable claims the key — a
+  // parked inconsistent/ambiguous first copy must not turn a clean
+  // second copy into a duplicate.
   const seenInBatch = new Set<string>();
-  const wrongSemester =
+  const wrongSemester = Boolean(
     opts.expectedSemesterName &&
-    opts.targetSemesterName &&
-    opts.expectedSemesterName.trim().toLowerCase() !== opts.targetSemesterName.trim().toLowerCase();
+      opts.targetSemesterName &&
+      opts.expectedSemesterName.trim().toLowerCase() !==
+        opts.targetSemesterName.trim().toLowerCase(),
+  );
 
   for (const r of records) {
     const notes: string[] = [];
-    let status: ResultMatchStatus = "matched";
+    const problems = new Set<ResultMatchStatus>();
 
-    if (!r.studentIdRaw || !r.courseCodeRaw) {
-      status = "missing_field";
+    const studentIdRaw = (r.studentIdRaw ?? "").trim();
+    const courseCodeRaw = (r.courseCodeRaw ?? "").trim();
+    if (!studentIdRaw || !courseCodeRaw) {
+      problems.add("missing_field");
       notes.push("missing student ID or course code");
     }
-    if (r.letterGrade === null && r.gradePoint === null) {
-      if (status === "matched") status = "inconsistent";
-      notes.push("record has neither a letter grade nor a grade point");
-    }
-    if (r.letterGrade === null && r.gradePoint !== null) {
-      if (status === "matched") status = "inconsistent";
-      notes.push("grade point without a letter grade");
-    }
-    if (r.letterGrade !== null && r.gradePoint === null) {
-      if (status === "matched") status = "inconsistent";
-      notes.push("letter grade without a grade point");
-    }
-    if (r.ambiguous && status === "matched") {
-      status = "ambiguous";
-      notes.push(`low OCR confidence (${r.ocrConfidence ?? "?"}) — verify before publishing`);
-    }
-    if (wrongSemester && status === "matched") {
-      status = "wrong_semester";
+    if (wrongSemester) {
+      problems.add("wrong_semester");
       notes.push(
         `PDF header says "${opts.expectedSemesterName}" but the upload targets "${opts.targetSemesterName}"`,
       );
     }
+    // LG/GP combination, validated unconditionally: the printed pair
+    // must agree with the document scale (A+ 4.00, A 3.75, …, F 0 —
+    // F*(R)/F*(S) both 0). A missing half or a mismatched pair
+    // (e.g. "A" with 2.00) is `inconsistent` — never silently
+    // resolved in favour of the letter or the point, and never
+    // auto-linked later. (The parser reads no printed GPA/CGPA;
+    // CGPA is calculated on the standard 4.00 scale.)
+    if (r.letterGrade === null && r.gradePoint === null) {
+      problems.add("inconsistent");
+      notes.push("record has neither a letter grade nor a grade point");
+    } else if (r.letterGrade === null) {
+      problems.add("inconsistent");
+      notes.push("grade point without a letter grade");
+    } else if (r.gradePoint === null) {
+      problems.add("inconsistent");
+      notes.push("letter grade without a grade point");
+    } else {
+      const pair = validateGradePair(r.letterGrade, Number(r.gradePoint));
+      if (!pair.ok) {
+        problems.add("inconsistent");
+        notes.push(pair.reason ?? "letter grade and grade point do not agree");
+      }
+    }
+    if (r.ambiguous) {
+      problems.add("ambiguous");
+      notes.push(`low OCR confidence (${r.ocrConfidence ?? "?"}) — verify before publishing`);
+    }
 
+    // Student: resolved whenever an ID was printed, whatever else is
+    // wrong with the record. Zero ACTIVE profiles ->
+    // unknown_student (pending until the student registers and
+    // activates); exactly one -> link by ID alone (that is the
+    // design — no name check); two or more -> ambiguous, NEVER
+    // auto-link to the first row.
     let student: { userId: string } | null = null;
-    if (status === "matched" || status === "ambiguous") {
-      const key = normalizeStudentId(r.studentIdRaw);
+    if (studentIdRaw) {
+      const key = normalizeStudentId(studentIdRaw);
       let candidates = studentCache.get(key);
       if (!studentCache.has(key)) {
-        candidates = await db.findStudentsByStudentId(r.studentIdRaw);
+        candidates = await db.findStudentsByStudentId(studentIdRaw);
         studentCache.set(key, candidates);
       }
-      // D2: zero profiles -> unknown_student; exactly one -> link
-      // (after name verification at the identity layer); two or
-      // more -> ambiguous, NEVER auto-link to the first row. The
-      // Admin resolves the duplicate in the review queue.
       if (!candidates || candidates.length === 0) {
-        status = "unknown_student";
-        notes.push(`no student profile with student ID "${r.studentIdRaw}"`);
-      } else if (candidates.length > 1) {
-        status = "ambiguous";
+        problems.add("unknown_student");
         notes.push(
-          `student ID "${r.studentIdRaw}" matches ${candidates.length} student profiles — Admin must resolve the duplicate before linking`,
+          `no active student profile with student ID "${r.studentIdRaw}" — pending until the student registers and activates`,
+        );
+      } else if (candidates.length > 1) {
+        problems.add("ambiguous");
+        notes.push(
+          `student ID "${r.studentIdRaw}" matches ${candidates.length} active student profiles — Admin must resolve the duplicate before linking`,
         );
       } else {
         student = candidates[0];
       }
     }
 
+    // Course: resolved whenever a code was printed, independently of
+    // the student outcome. (Extraction auto-creates the printed
+    // courses before matching, so a miss here is a code the guards
+    // refused — it stays `invalid_course` for the Admin.)
     let course: { id: string; credit: string | null } | null = null;
-    if (student && (status === "matched" || status === "ambiguous")) {
-      const key = r.courseCodeRaw.trim().toUpperCase();
+    if (courseCodeRaw) {
+      const key = courseCodeRaw.toUpperCase();
       course = courseCache.get(key) ?? null;
       if (!courseCache.has(key)) {
-        course = await db.findCourseByCode(r.courseCodeRaw);
+        course = await db.findCourseByCode(courseCodeRaw);
         courseCache.set(key, course);
       }
       if (!course) {
-        status = "invalid_course";
+        problems.add("invalid_course");
         notes.push(`no course with code "${r.courseCodeRaw}"`);
       }
     }
 
-    let attemptNo = 1;
-    if (student && course && status === "matched") {
-      // D1: the existing-attempt check is scoped to the attempt TYPE
-      // as well as the number — a Regular attempt 1 does not block a
-      // Retake attempt 1 (different identity), and vice versa.
+    // Duplicate: only meaningful once both sides resolved. D1: the
+    // existing-attempt check is scoped to the attempt TYPE as well
+    // as the number — a Regular attempt 1 does not block a Retake
+    // attempt 1 (different identity), and vice versa.
+    if (student && course) {
       const exists = await db.existingAttempt(
         student.userId,
         course.id,
@@ -247,46 +301,39 @@ export async function matchResultRecords(
         r.status,
         1,
       );
+      const batchKey = [
+        student.userId,
+        course.id,
+        opts.semesterId ?? "",
+        opts.academicSessionId ?? "",
+        r.status,
+      ].join("::");
       if (exists) {
-        status = "duplicate";
+        problems.add("duplicate");
         notes.push(
           `a ${r.status} result already exists for this student/course/semester/session (attempt 1) — Admin must confirm a retake (new attempt) or request a replacement of the published attempt`,
         );
-      } else {
-        const batchKey = [
-          student.userId,
-          course.id,
-          opts.semesterId ?? "",
-          opts.academicSessionId ?? "",
-          r.status,
-        ].join("::");
-        if (seenInBatch.has(batchKey)) {
-          status = "duplicate";
-          notes.push(
-            "the same student/course appears twice in this upload — Admin must confirm which copy is the retake or reject the duplicate",
-          );
-        } else {
-          seenInBatch.add(batchKey);
-        }
+      } else if (seenInBatch.has(batchKey)) {
+        problems.add("duplicate");
+        notes.push(
+          "the same student/course appears twice in this upload — Admin must confirm which copy is the retake or reject the duplicate",
+        );
+      } else if (problems.size === 0) {
+        seenInBatch.add(batchKey);
       }
     }
 
-    // LG/GP combination: the printed pair must agree with the
-    // document scale (A+ 4.00, A 3.75, …, F 0 — F*(R)/F*(S) both 0).
-    // A mismatched pair (e.g. "A" with 2.00) is `inconsistent` and
-    // blocks publication until Admin corrects it — it is never
-    // silently resolved in favour of the letter or the point.
-    if (
-      status === "matched" &&
-      r.letterGrade !== null &&
-      r.gradePoint !== null
-    ) {
-      const pair = validateGradePair(r.letterGrade, Number(r.gradePoint));
-      if (!pair.ok) {
-        status = "inconsistent";
-        notes.push(pair.reason ?? "letter grade and grade point do not agree");
-      }
-    }
+    const precedence: ResultMatchStatus[] = [
+      "missing_field",
+      "wrong_semester",
+      "inconsistent",
+      "ambiguous",
+      "invalid_course",
+      "duplicate",
+      "unknown_student",
+    ];
+    const status: ResultMatchStatus =
+      precedence.find((s) => problems.has(s)) ?? "matched";
 
     summary[
       status === "matched"
@@ -312,7 +359,7 @@ export async function matchResultRecords(
       studentUserId: student?.userId ?? null,
       courseId: course?.id ?? null,
       credit: course?.credit ?? null,
-      attemptNo,
+      attemptNo: 1,
     });
   }
   return { records: out, summary };

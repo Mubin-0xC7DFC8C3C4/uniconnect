@@ -1054,6 +1054,48 @@ describe("E2E registration/auth (real PGLite + real handlers, SIMULATED provider
       create index if not exists student_self_deletion_cycles_lookup_idx
         on student_self_deletion_cycles (email_normalized, student_id_normalized, created_at desc);
     `);
+    // Automation flow: activation auto-links pending result records
+    // (linkPendingResultsForStudent). The result tables (0014/0017)
+    // are not applied by this harness, so create the minimal shape
+    // the auto-link query reads; empty tables link nothing.
+    await pg.exec(`
+      create table if not exists courses (
+        id text primary key default gen_random_uuid()::text,
+        code text not null unique,
+        title text not null,
+        short_form text unique,
+        credit numeric,
+        type text not null default 'theory',
+        department_id text
+      );
+      create table if not exists result_uploads (
+        id text primary key default gen_random_uuid()::text,
+        status text not null default 'extracted',
+        extraction_summary jsonb
+      );
+      create table if not exists result_records (
+        id text primary key default gen_random_uuid()::text,
+        result_upload_id text references result_uploads (id),
+        student_user_id text,
+        student_id_raw text,
+        course_id text,
+        course_code_raw text,
+        course_title_raw text,
+        credit numeric,
+        letter_grade text,
+        grade_point numeric,
+        status text not null default 'regular',
+        semester_id text,
+        academic_session_id text,
+        attempt_no integer not null default 1,
+        match_status text not null default 'unknown_student',
+        match_notes text,
+        is_published boolean not null default false,
+        is_voided boolean not null default false,
+        published_at timestamptz,
+        created_at timestamptz not null default now()
+      );
+    `);
     resetPasswordResetLimits();
     resetActivationOtpLimits();
     resetReregistrationOtpLimits();

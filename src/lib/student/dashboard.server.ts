@@ -23,6 +23,7 @@ import { getMyCoursesImpl, type MyCourses } from "../catalog/server.ts";
 import { listNotifications, type NotificationRow } from "../notifications.server.ts";
 import { listPublishedImpl, type PublicEventNews } from "../events-news/server.ts";
 import { getMyProfileImpl, type MyProfile } from "./profile.server.ts";
+import { ensureSelfEnrollment } from "../admin/enrollments.server.ts";
 
 export type { DbPort, MyRoutine, MyResults, MyAttendance, MyCourses, NotificationRow, PublicEventNews, MyProfile };
 
@@ -50,6 +51,14 @@ export async function getMyDashboardImpl(
 ): Promise<MyDashboard> {
   const db = await resolveDb(deps);
   await requireActiveStudent(userId, db);
+  // Owner flow: the department + batch + section from sign-up
+  // auto-determines the routine — enrol from the on-file selection
+  // BEFORE composing, so a student approved before the structure /
+  // routine was seeded sees their routine on this very load.
+  // Already-enrolled students are skipped; an unresolved or missing
+  // selection is swallowed (logged) inside and the dashboard renders
+  // its honest empty states.
+  await ensureSelfEnrollment(db, userId);
   const [profile, routine, results, attendance, courses, notifications, noticesRes, eventsRes] =
     await Promise.all([
       getMyProfileImpl(userId, { db }),

@@ -79,8 +79,8 @@ describe("control center overview", () => {
     // Part 4: the overview shows the actor/target names, never raw UUIDs.
     assert.equal(o.recentActivity[0].actorName, "Admin One");
     assert.equal(o.recentActivity[0].targetName, "Test Two");
-    assert.equal(o.policiesMissing.length, 3);
-    assert.ok(o.warnings.some((w) => w.includes("CGPA finalisation is blocked")));
+    assert.equal(o.policiesMissing.length, 0);
+    assert.ok(!o.warnings.some((w) => w.includes("CGPA finalisation is blocked")));
     assert.ok(o.warnings.some((w) => w.includes("No routine is currently published")));
     await t.pg.close();
   });

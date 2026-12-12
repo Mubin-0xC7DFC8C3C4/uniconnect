@@ -7,6 +7,7 @@ import type { Deps } from './context.ts';
 import { mapSectionCourse, requireAdmin, requireApprovedFaculty, requireOwnedSectionCourse } from './guards.ts';
 import type { SectionCourse } from './guards.ts';;
 import { resolveOfferingForNewAssignment, syncFacultyAssignment, upsertHostFacultyProfile } from './linking.ts';
+import { getMyFacultyRoutine, type FacultyRoutineEntry } from './routine-read.ts';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'];
 const present = (c: SectionCourse) => ({
@@ -106,10 +107,70 @@ export async function adminListAssignments(deps: Deps, p: Principal | null) {
   return rows.map((r) => ({ ...present(mapSectionCourse(r)), facultyProfileId: (r as any).faculty_profile_id }));
 }
 
+/**
+ * Routine-derived classes (owner flow): the published routine rows
+ * carrying the faculty member's teacher initial ARE their classes —
+ * the Assignments UI is removed, so the dashboard must not depend on
+ * `fac_section_courses` rows existing. `listMyCourses` and
+ * `weeklyDashboard` therefore UNION the assignment rows with
+ * `getMyFacultyRoutine` entries, deduped in favour of the assignment
+ * row (which carries the workspace link + attendance session).
+ * Routine-only classes have `sectionCourseId: null` — no
+ * `fac_section_courses` row is ever synthesised for them, and the
+ * page links them to the routine instead of a course workspace.
+ */
+const normalizeCourseKey = (code: string | null | undefined) =>
+  (code ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+const batchNoKey = (label: string | number | null | undefined) => {
+  if (label == null) return '';
+  const m = String(label).match(/\d+/);
+  return m ? String(Number(m[0])) : String(label).trim().toUpperCase();
+};
+const sectionKey = (label: string | null | undefined) =>
+  (label ?? '').trim().toUpperCase();
+const routineCourseCode = (e: FacultyRoutineEntry) => e.courseCode ?? e.courseShortForm ?? '';
+const routineCourseTitle = (e: FacultyRoutineEntry) =>
+  e.courseTitle ?? e.courseShortForm ?? e.courseCode ?? '';
+
 export async function listMyCourses(deps: Deps, p: Principal | null) {
   const { profile } = await requireApprovedFaculty(deps, p);
   const rows = await deps.db.all('SELECT * FROM fac_section_courses WHERE faculty_profile_id = ? AND active = true ORDER BY course_code', [profile.id]);
-  return rows.map((r) => present(mapSectionCourse(r)));
+  const assigned = rows.map((r) => {
+    const base = present(mapSectionCourse(r));
+    return {
+      ...base,
+      id: base.id as string | null,
+      maximums: base.maximums as ReturnType<typeof present>['maximums'] | null,
+      sectionCourseId: base.id as string | null,
+      source: 'assignment' as 'assignment' | 'routine',
+    };
+  });
+  const seen = new Set(
+    assigned.map((c) => `${normalizeCourseKey(c.courseCode)}|${batchNoKey(c.batch)}|${sectionKey(c.section)}`),
+  );
+  const routine = await getMyFacultyRoutine(deps, p);
+  const derived: typeof assigned = [];
+  for (const e of routine.entries) {
+    const courseCode = routineCourseCode(e);
+    const batch = e.batchNo == null ? '' : String(e.batchNo);
+    const section = e.section ?? '';
+    const key = `${normalizeCourseKey(courseCode)}|${batchNoKey(e.batchNo)}|${sectionKey(section)}`;
+    if (!courseCode || seen.has(key)) continue;
+    seen.add(key);
+    derived.push({
+      id: null,
+      courseCode,
+      courseTitle: routineCourseTitle(e),
+      batch,
+      section,
+      label: `${batch} — Section ${section} — ${courseCode} — ${routineCourseTitle(e)}`,
+      courseOfferingId: e.courseOfferingId,
+      maximums: null,
+      sectionCourseId: null,
+      source: 'routine',
+    });
+  }
+  return [...assigned, ...derived];
 }
 
 export async function getMyCourse(deps: Deps, p: Principal | null, id: string) {
@@ -118,7 +179,21 @@ export async function getMyCourse(deps: Deps, p: Principal | null, id: string) {
   return { ...present(course), schedule: slots.map((s) => ({ day: DAYS[s.day_of_week], dayOfWeek: s.day_of_week, startTime: s.start_time, endTime: s.end_time, room: s.room })) };
 }
 
-/** Sunday–Thursday timetable for the week containing `date` (defaults to today), only for the caller's own courses. */
+export interface DashboardClass {
+  /** Null for routine-derived classes with no assignment workspace. */
+  sectionCourseId: string | null;
+  courseCode: string;
+  courseTitle: string;
+  batch: string;
+  section: string;
+  startTime: string;
+  endTime: string;
+  room: string | null;
+  sessionStatus: string | null;
+  source: 'assignment' | 'routine';
+}
+
+/** Sunday–Thursday timetable for the week containing `date` (defaults to today), only for the caller's own classes — assignment schedule UNION published-routine classes. */
 export async function weeklyDashboard(deps: Deps, p: Principal | null, query: Record<string, string>) {
   const { profile } = await requireApprovedFaculty(deps, p);
   const today = deps.clock.now().toISOString().slice(0, 10);
@@ -132,16 +207,60 @@ export async function weeklyDashboard(deps: Deps, p: Principal | null, query: Re
     `SELECT s.section_course_id, s.session_date, s.status FROM fac_attendance_sessions s JOIN fac_section_courses c ON c.id = s.section_course_id
       WHERE c.faculty_profile_id = ? AND s.session_date BETWEEN ? AND ?`, [profile.id, dates[0], dates[4]]);
   const sessionMap = new Map(sessions.map((s) => [`${s.section_course_id}|${s.session_date}`, s.status as string]));
+
+  // Assignment classes first; routine classes fill the rest. Dedupe
+  // on day + start + course + batch + section, preferring the
+  // assignment row (workspace link + session status).
+  const classKey = (day: number, startTime: string, course: string, batch: string | number | null, section: string | null) =>
+    `${day}|${startTime}|${normalizeCourseKey(course)}|${batchNoKey(batch)}|${sectionKey(section)}`;
+  const byDay = new Map<number, DashboardClass[]>(DAYS.map((_, i) => [i, []]));
+  const seen = new Set<string>();
+  for (const s of slots) {
+    const day = Number(s.day_of_week);
+    seen.add(classKey(day, s.start_time, s.course_code, s.batch_label, s.section_label));
+    byDay.get(day)?.push({
+      sectionCourseId: String(s.id), courseCode: s.course_code, courseTitle: s.course_title,
+      batch: s.batch_label, section: s.section_label,
+      startTime: s.start_time, endTime: s.end_time, room: s.room,
+      sessionStatus: sessionMap.get(`${s.id}|${dates[day]}`) ?? null,
+      source: 'assignment',
+    });
+  }
+  const routine = await getMyFacultyRoutine(deps, p);
+  for (const e of routine.entries) {
+    const key = classKey(e.dayOfWeek, e.startTime, routineCourseCode(e), e.batchNo, e.section);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    byDay.get(e.dayOfWeek)?.push({
+      sectionCourseId: null,
+      courseCode: routineCourseCode(e),
+      courseTitle: routineCourseTitle(e),
+      batch: e.batchNo == null ? '' : String(e.batchNo),
+      section: e.section ?? '',
+      startTime: e.startTime, endTime: e.endTime, room: e.room,
+      sessionStatus: null,
+      source: 'routine',
+    });
+  }
+  for (const classes of byDay.values()) {
+    classes.sort((a, b) => a.startTime.localeCompare(b.startTime) || a.courseCode.localeCompare(b.courseCode));
+  }
+
   const nowHHMM = deps.clock.now().toISOString().slice(11, 16);
   const days = dates.map((date, i) => ({
     dayOfWeek: i, day: DAYS[i], date, isToday: date === today,
-    classes: slots.filter((s) => s.day_of_week === i).map((s) => ({
-      sectionCourseId: s.id, courseCode: s.course_code, courseTitle: s.course_title, batch: s.batch_label, section: s.section_label,
-      startTime: s.start_time, endTime: s.end_time, room: s.room, sessionStatus: sessionMap.get(`${s.id}|${date}`) ?? null,
-    })),
+    classes: byDay.get(i) ?? [],
   }));
   const todayDay = days.find((d) => d.date === today);
   const todays = (todayDay?.classes ?? []);
   const upcoming = days.flatMap((d) => d.classes.map((c) => ({ ...c, date: d.date, day: d.day }))).filter((c) => c.date > today || (c.date === today && c.startTime > nowHHMM)).slice(0, 5);
-  return { weekStart: start, weekEnd: dates[4], previousWeek: addDays(start, -7), nextWeek: addDays(start, 7), today, days, todaysClasses: todays, upcoming, dowToday: dateToDow(today) };
+  return {
+    weekStart: start, weekEnd: dates[4], previousWeek: addDays(start, -7), nextWeek: addDays(start, 7),
+    today, days, todaysClasses: todays, upcoming, dowToday: dateToDow(today),
+    // Empty-state copy inputs: distinguish "no routine published"
+    // from "no classes for your short form" / "short form not set".
+    routinePublished: routine.versions.length > 0,
+    shortForm: routine.shortForm,
+    shortFormClaimed: routine.shortFormClaimed,
+  };
 }

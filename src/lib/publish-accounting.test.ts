@@ -128,6 +128,9 @@ describe("results publish accounting", () => {
       ...Array.from({ length: 15 }, () => resultRow({ matchStatus: "inconsistent" })),
     ];
     const a = buildResultPublishAccounting(rows);
+    // Counts are unchanged; the publishable logic is new (owner
+    // directive 2026-12-12): pending records never block, but with
+    // zero matched records there is nothing to publish yet.
     assert.equal(a.total, 877);
     assert.equal(a.pendingUnknownStudent, 857);
     assert.equal(a.pendingInvalidCourse, 5);
@@ -135,8 +138,25 @@ describe("results publish accounting", () => {
     assert.equal(a.ready, 0);
     assert.equal(a.publishable, false);
     assert.match(resultsBlockedSummary(a), /877 records in total/);
-    assert.match(resultsBlockedSummary(a), /857 unknown student/);
-    assert.match(resultsBlockedSummary(a), /re-match the skipped records/);
+    assert.match(resultsBlockedSummary(a), /No matched records are ready/);
+    assert.match(a.pendingNote ?? "", /857 unknown student/);
+    assert.match(a.pendingNote ?? "", /link automatically when they register and activate/);
+    assert.match(a.pendingNote ?? "", /re-match the pending records/);
+    // Once some records match (e.g. after re-match pending seeds
+    // the courses and active students link), the same upload
+    // publishes partially — the rest stay pending, unpublished.
+    const partial = buildResultPublishAccounting([
+      ...Array.from({ length: 20 }, () => resultRow()),
+      ...rows.slice(20),
+    ]);
+    assert.equal(partial.total, 877);
+    assert.equal(partial.ready, 20);
+    assert.equal(partial.publishable, true);
+    const done = markResultsPublished(partial);
+    assert.equal(done.published, 20);
+    assert.equal(done.ready, 0);
+    assert.match(resultsPublishedSummary(done), /857 records stay pending and unpublished/);
+    assert.match(resultsPublishedSummary(done), /All 877 records from the file are accounted for/);
   });
 
   it("counts a voided record, never publishes it, and keeps the total", () => {
@@ -183,12 +203,15 @@ describe("results publish accounting", () => {
     assert.match(resultsPublishedSummary(markResultsPublished(clean)), /3 expected course cells were blank/);
   });
 
-  it("markResultsPublished refuses while anything still blocks", () => {
-    const a = buildResultPublishAccounting([resultRow({ matchStatus: "duplicate" })]);
-    assert.throws(() => markResultsPublished(a), /ACCOUNTING_ERROR/);
+  it("markResultsPublished refuses while a real blocker remains (zero ready / pair gate)", () => {
+    const zeroReady = buildResultPublishAccounting([resultRow({ matchStatus: "duplicate" })]);
+    assert.throws(() => markResultsPublished(zeroReady), /ACCOUNTING_ERROR/);
+    const pairBlocked = buildResultPublishAccounting([resultRow()], { pairBlockers: 1 });
+    assert.equal(pairBlocked.publishable, false);
+    assert.throws(() => markResultsPublished(pairBlocked), /ACCOUNTING_ERROR/);
   });
 
-  it("duplicates stay pending until the Admin confirms or replaces them", () => {
+  it("duplicates stay pending (non-blocking) until the Admin confirms or replaces them", () => {
     const a = buildResultPublishAccounting([
       resultRow({ matchStatus: "duplicate" }),
       resultRow({ matchStatus: "duplicate" }),
@@ -196,7 +219,33 @@ describe("results publish accounting", () => {
     ]);
     assert.equal(a.pendingDuplicate, 2);
     assert.equal(a.ready, 1);
-    assert.equal(a.publishable, false);
-    assert.match(resultsBlockedSummary(a), /2 duplicate/);
+    // Partial publish: the matched record publishes, duplicates
+    // stay pending and unpublished.
+    assert.equal(a.publishable, true);
+    assert.match(a.pendingNote ?? "", /2 duplicate/);
+    const done = markResultsPublished(a);
+    assert.equal(done.published, 1);
+    assert.equal(done.pendingDuplicate, 2);
+  });
+
+  it("delta publish: already-published rows plus newly matched ready rows account exactly once", () => {
+    const a = buildResultPublishAccounting([
+      resultRow({ isPublished: true }),
+      resultRow({ isPublished: true }),
+      resultRow(),
+      resultRow({ matchStatus: "unknown_student" }),
+      resultRow({ matchStatus: "ambiguous" }),
+      resultRow({ matchStatus: "inconsistent", isVoided: true }),
+    ]);
+    assert.equal(a.total, 6);
+    assert.equal(a.published, 2);
+    assert.equal(a.ready, 1);
+    assert.equal(a.publishable, true);
+    const done = markResultsPublished(a);
+    assert.equal(done.published, 3);
+    assert.equal(done.ready, 0);
+    assert.equal(done.pendingUnknownStudent, 1);
+    assert.equal(done.pendingAmbiguous, 1);
+    assert.equal(done.voided, 1);
   });
 });

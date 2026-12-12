@@ -113,15 +113,39 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
     };
   }, []);
 
-  const academicConfigured = (academicOptions?.departments.length ?? 0) > 0;
+  // Configured means at least one complete department → programme →
+  // batch → section chain exists (server-computed). A partial seed
+  // (departments but no batches/sections yet) is NOT configured: the
+  // student gets the free-text trio and the "not set up yet" note,
+  // never a dead dropdown. Once seeded, the note disappears and the
+  // dropdowns — from the seeded structure — take over.
+  const academicConfigured = academicOptions?.configured === true;
   // Part 2: the free-text trio is offered exactly when the dropdowns
-  // are not — nothing configured (or the options failed to load, so
-  // the student can still register with their own details).
+  // are not — nothing (completely) configured, or the options failed
+  // to load, so the student can still register with their own details.
   const showFreeTextAcademic =
     (academicOptions !== null || academicOptionsFailed) && !academicConfigured;
+  // Only departments/batches that lead to a complete chain are
+  // offered, so every dropdown path can actually be completed.
+  const departmentOptions = academicConfigured
+    ? academicOptions!.departments.filter((d) =>
+        academicOptions!.programs.some(
+          (p) =>
+            p.departmentId === d.id &&
+            academicOptions!.batches.some(
+              (b) =>
+                b.programId === p.id &&
+                academicOptions!.sections.some((sec) => sec.batchId === b.id),
+            ),
+        ),
+      )
+    : [];
   const batchOptions = academicConfigured
-    ? academicOptions!.batches.filter((b) =>
-        academicOptions!.programs.some((p) => p.id === b.programId && p.departmentId === departmentId),
+    ? academicOptions!.batches.filter(
+        (b) =>
+          academicOptions!.programs.some(
+            (p) => p.id === b.programId && p.departmentId === departmentId,
+          ) && academicOptions!.sections.some((sec) => sec.batchId === b.id),
       )
     : [];
   const sectionOptions = batchId
@@ -584,7 +608,7 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
                     aria-invalid={Boolean(errors.departmentId)}
                   >
                     <option value="">Select your department</option>
-                    {academicOptions!.departments.map((d) => (
+                    {departmentOptions.map((d) => (
                       <option key={d.id} value={d.id}>
                         {d.name}
                       </option>

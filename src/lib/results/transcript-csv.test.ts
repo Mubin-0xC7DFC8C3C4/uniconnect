@@ -54,6 +54,7 @@ function fixture(overrides: Partial<MyResults> = {}): MyResults {
     ],
     overallCgpa: 3.5,
     cgpaBlockedReason: null,
+    cgpaNote: "Calculated on standard 4.00 scale",
     totalCreditsCompleted: 1.5,
     ...overrides,
   };

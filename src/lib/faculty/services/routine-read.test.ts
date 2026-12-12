@@ -226,6 +226,8 @@ async function routineFor(h: Harness, userId: string) {
   return res.json as {
     hostFacultyProfileId: string | null;
     linkedOfferingIds: string[];
+    shortForm: string | null;
+    shortFormClaimed: boolean;
     versions: { id: string; versionNo: number }[];
     entries: RoutineEntryJson[];
   };
@@ -331,5 +333,183 @@ describe("GET /faculty/routine (Phase 2C)", () => {
 
     const anon = await h.call("GET", "/faculty/routine", null);
     assert.equal(anon.status, 401);
+  });
+});
+
+describe("faculty routine short-form match + dashboard union (owner flow)", () => {
+  let h: Harness;
+  let a: { profileId: string; userId: string };
+  let b: { profileId: string; userId: string };
+
+  beforeEach(async () => {
+    h = await makeHarness();
+    a = await h.makeFaculty("Alice Routine");
+    b = await h.makeFaculty("Bob Routine");
+    await h.approve(a.profileId, "ALR");
+    await h.approve(b.profileId, "BOB");
+    await h.assign(a.profileId, "s60a", "A");
+    await seedRoutine(h, await hostIdFor(h, a.userId), await hostIdFor(h, b.userId));
+  });
+
+  it("raw teacher-initial match: unlinked current entries are the faculty member's classes", async () => {
+    const dave = await h.makeFaculty("Dave Routine");
+    await h.approve(dave.profileId, "DAV");
+    await h.pg.exec(
+      `insert into routine_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, status)
+         values ('u-draft','admin-1','draft.pdf','k-draft','as1','extracted');
+       insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, routine_version_id)
+         values
+         -- Dave via RAW initial only (no host link, no offering link), messy case/space.
+         ('e-dav','u-cur','o-dsp-a',1,'09:00','10:30','601','b60','s60a',NULL,'DSP',' dav ','matched','v2'),
+         -- Removed: never shown.
+         ('e-dav-removed','u-cur','o-dsp-a',2,'09:00','10:30','601','b60','s60a',NULL,'DSP','DAV','removed','v2'),
+         -- Unpublished upload (no current version): never shown.
+         ('e-dav-unpub','u-draft','o-dsp-a',3,'09:00','10:30','601','b60','s60a',NULL,'DSP','DAV','matched',NULL),
+         -- Someone else's initial: never shown to Dave.
+         ('e-other','u-cur','o-dsp-a',4,'09:00','10:30','601','b60','s60a',NULL,'DSP','ZZZ','matched','v2')`,
+    );
+    const mine = await routineFor(h, dave.userId);
+    assert.equal(mine.shortForm, "DAV");
+    assert.equal(mine.shortFormClaimed, true);
+    assert.deepEqual(mine.entries.map((e) => e.id), ["e-dav"]);
+    assert.equal(mine.entries[0].matchedVia, "short_form");
+  });
+
+  it("duplicate short-form holders claim nothing via raw; explicit host link still works", async () => {
+    const erin = await h.makeFaculty("Erin Routine");
+    const frank = await h.makeFaculty("Frank Routine");
+    await h.approve(erin.profileId, "ERI");
+    await h.approve(frank.profileId, "FRA");
+    // Both end up holding SAS (host + module) — a shared initial.
+    await h.pg.exec(
+      `update faculty_profiles set short_form = 'SAS' where user_id in ('${erin.userId}','${frank.userId}');
+       update fac_faculty_profiles set short_form = 'SAS' where id in ('${erin.profileId}','${frank.profileId}')`,
+    );
+    const hostErin = await hostIdFor(h, erin.userId);
+    await h.pg.exec(
+      `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, routine_version_id)
+         values
+         ('e-sas-raw','u-cur','o-dsp-a',1,'09:00','10:30','601','b60','s60a',NULL,'DSP','SAS','matched','v2'),
+         ('e-sas-erin','u-cur','o-dsp-a',2,'09:00','10:30','601','b60','s60a','${hostErin}','DSP','SAS','matched','v2')`,
+    );
+    const mineErin = await routineFor(h, erin.userId);
+    assert.equal(mineErin.shortForm, "SAS");
+    assert.equal(mineErin.shortFormClaimed, false, "a shared initial is not claimable");
+    assert.deepEqual(
+      mineErin.entries.map((e) => e.id),
+      ["e-sas-erin"],
+      "Erin sees only her explicitly linked class, not the raw SAS row",
+    );
+    assert.equal(mineErin.entries[0].matchedVia, "host_profile");
+    const mineFrank = await routineFor(h, frank.userId);
+    assert.equal(mineFrank.shortFormClaimed, false);
+    assert.deepEqual(mineFrank.entries, [], "Frank sees neither SAS row");
+  });
+
+  it("dashboard/courses union routine classes, dedupe against assignments, null sectionCourseId", async () => {
+    await h.pg.exec(
+      `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, routine_version_id)
+         values
+         -- Same slot as Alice's assignment schedule (Sun 09:00 AI 60/A): deduped, assignment wins.
+         ('e-dup','u-cur','o-ai-a',0,'09:00','10:30','503','b60','s60a',NULL,'AI','ALR','matched','v2'),
+         -- Routine-only course for Alice (Wed DSP 60/A).
+         ('e-dsp','u-cur','o-dsp-a',3,'11:00','12:30','601','b60','s60a',NULL,'DSP','ALR','matched','v2')`,
+    );
+    const coursesRes = await h.call("GET", "/faculty/courses", a.userId);
+    assert.equal(coursesRes.status, 200, JSON.stringify(coursesRes.json));
+    const courses = coursesRes.json as {
+      id: string | null;
+      sectionCourseId: string | null;
+      courseCode: string;
+      source: string;
+    }[];
+    const ai = courses.filter((c) => c.courseCode.replace(/[^A-Z0-9]/gi, "") === "CSE421");
+    assert.equal(ai.length, 1, "assignment + routine AI 60/A dedupe to one course");
+    assert.ok(ai[0].sectionCourseId, "the assignment row wins the dedupe");
+    assert.equal(ai[0].source, "assignment");
+    const dsp = courses.find((c) => c.courseCode === "CSE-134");
+    assert.ok(dsp, "routine-only DSP course appears");
+    assert.equal(dsp.id, null);
+    assert.equal(dsp.sectionCourseId, null, "no fac_section_courses row is synthesised");
+    assert.equal(dsp.source, "routine");
+    const facRows = await h.pg.query<{ n: number }>(
+      `select count(*)::int as n from fac_section_courses where faculty_profile_id = $1`,
+      [a.profileId],
+    );
+    assert.equal(facRows.rows[0].n, 1, "still only the real assignment row");
+
+    const dashRes = await h.call("GET", "/faculty/dashboard?date=2026-12-13", a.userId);
+    assert.equal(dashRes.status, 200, JSON.stringify(dashRes.json));
+    const dash = dashRes.json as {
+      routinePublished: boolean;
+      shortForm: string | null;
+      days: { classes: { sectionCourseId: string | null; courseCode: string; startTime: string; source: string }[] }[];
+    };
+    assert.equal(dash.routinePublished, true);
+    assert.equal(dash.shortForm, "ALR");
+    const sunday = dash.days[0].classes;
+    assert.equal(sunday.length, 1, "Sun 09:00 AI appears once");
+    assert.ok(sunday[0].sectionCourseId, "assignment row preferred on the dashboard too");
+    const wednesday = dash.days[3].classes;
+    assert.deepEqual(
+      wednesday.map((c) => [c.courseCode, c.sectionCourseId, c.source]),
+      [["CSE-134", null, "routine"]],
+    );
+  });
+
+  it("decideFaculty falls back to the module short form and backfills routine + offering links", async () => {
+    // Routine rows carrying SAS exist BEFORE approval (seeded routine).
+    await h.pg.exec(
+      `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, routine_version_id)
+         values
+         ('e-sas-1','u-cur','o-dsp-a',1,'09:00','10:30','601','b60','s60a',NULL,'DSP','sas','matched','v2'),
+         ('e-sas-removed','u-cur','o-dsp-a',2,'09:00','10:30','601','b60','s60a',NULL,'DSP','SAS','removed','v2')`,
+    );
+    const reg = await h.call("POST", "/faculty/register", null, {
+      fullName: "Sara Short",
+      email: "sara.short@e2e-test.example",
+      password: "CorrectHorse9!",
+      designation: "Lecturer",
+      department: "CSE",
+      shortForm: "sas",
+    });
+    assert.equal(reg.status, 201, JSON.stringify(reg.json));
+    const profileId = (reg.json as { profileId: string }).profileId;
+    // Admin approves WITHOUT typing a short form: the module value wins.
+    const approved = await h.call("POST", `/admin/faculty/${profileId}/approve`, "admin-1", {});
+    assert.equal(approved.status, 200, JSON.stringify(approved.json));
+    const body = approved.json as {
+      shortForm: string | null;
+      backfilledRoutineEntries: number;
+      backfilledOfferings: number;
+    };
+    assert.equal(body.shortForm, "SAS");
+    assert.equal(body.backfilledRoutineEntries, 1, "removed entry is not backfilled");
+    assert.equal(body.backfilledOfferings, 1);
+    const host = await h.pg.query<{ id: string; short_form: string | null }>(
+      `select id, short_form from faculty_profiles where user_id = (select user_id from fac_faculty_profiles where id = $1)`,
+      [profileId],
+    );
+    assert.equal(host.rows[0].short_form, "SAS");
+    const entry = await h.pg.query<{ faculty_profile_id: string | null }>(
+      `select faculty_profile_id from routine_entries where id = 'e-sas-1'`,
+    );
+    assert.equal(entry.rows[0].faculty_profile_id, host.rows[0].id);
+    const removed = await h.pg.query<{ faculty_profile_id: string | null }>(
+      `select faculty_profile_id from routine_entries where id = 'e-sas-removed'`,
+    );
+    assert.equal(removed.rows[0].faculty_profile_id, null);
+    const offering = await h.pg.query<{ faculty_profile_id: string | null }>(
+      `select faculty_profile_id from course_offerings where id = 'o-dsp-a'`,
+    );
+    assert.equal(offering.rows[0].faculty_profile_id, host.rows[0].id);
+    const audit = await h.pg.query<{ metadata: Record<string, unknown> }>(
+      `select metadata from audit_logs where action = 'FACULTY_APPROVED' and target_id = $1`,
+      [profileId],
+    );
+    assert.equal(audit.rows.length, 1);
+    assert.equal(audit.rows[0].metadata.shortForm, "SAS");
+    assert.equal(audit.rows[0].metadata.backfilledRoutineEntries, 1);
+    assert.equal(audit.rows[0].metadata.backfilledOfferings, 1);
   });
 });

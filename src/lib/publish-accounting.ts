@@ -12,8 +12,17 @@
  *
  * The partition is checked by `assertAccountingComplete`, which the
  * publish implementations call before they write anything — a
- * publish that cannot account for every row fails closed instead of
- * publishing a partial set.
+ * publish that cannot account for every row fails closed. For
+ * RESULTS, publishing is partial by design (owner directive
+ * 2026-12-12): only `matched` records publish; every non-matched
+ * record is non-blocking pending — it stays unpublished and
+ * invisible, `unknown_student` records auto-link when the student
+ * registers and activates, and the rest wait for Admin correction.
+ * A later delta publish on the same (already-published) upload
+ * publishes whatever has become matched since. What still blocks a
+ * results publish: page-pair problems, and having zero ready
+ * records. (Routine accounting is unchanged: pending classes still
+ * block.)
  *
  * Buckets, in plain language:
  * - published: already live for students.
@@ -94,6 +103,12 @@ export interface ResultPublishAccounting {
   missingCourseCells: number | null;
   publishable: boolean;
   blockedReasons: string[];
+  /**
+   * Plain-language note about the non-blocking pending records
+   * (they stay unpublished; unknown students auto-link on
+   * activation). Null when nothing is pending. NOT a blocker.
+   */
+  pendingNote: string | null;
 }
 
 export function routinePendingTotal(a: RoutinePublishAccounting): number {
@@ -243,6 +258,7 @@ export function buildResultPublishAccounting(
     missingCourseCells: opts.missingCourseCells ?? null,
     publishable: false,
     blockedReasons: [],
+    pendingNote: null,
   };
   for (const r of rows) {
     // A voided record is never published, even if it was marked
@@ -274,6 +290,10 @@ export function buildResultPublishAccounting(
   assertAccountingComplete(a);
   const pending = resultPendingTotal(a);
   if (pending > 0) {
+    // Pending records do NOT block publishing (owner directive
+    // 2026-12-12): they stay unpublished and invisible. Unknown
+    // students auto-link when they register and activate; the rest
+    // wait for Admin correction / re-match, then a delta publish.
     const parts: string[] = [];
     if (a.pendingUnknownStudent > 0) parts.push(`${a.pendingUnknownStudent} unknown student`);
     if (a.pendingDuplicate > 0) parts.push(`${a.pendingDuplicate} duplicate`);
@@ -282,8 +302,16 @@ export function buildResultPublishAccounting(
     if (a.pendingWrongSemester > 0) parts.push(`${a.pendingWrongSemester} wrong semester`);
     if (a.pendingAmbiguous > 0) parts.push(`${a.pendingAmbiguous} ambiguous`);
     if (a.pendingInconsistent > 0) parts.push(`${a.pendingInconsistent} inconsistent`);
+    a.pendingNote =
+      `${pending} ${plural(pending, "record stays", "records stay")} pending and unpublished (${parts.join(", ")}). ` +
+      `Unknown students link automatically when they register and activate; ` +
+      `correct the rest in the records table below — use the status filter — or re-match the pending records, then publish again to release them.`;
+  }
+  if (a.ready === 0) {
     a.blockedReasons.push(
-      `${pending} ${plural(pending, "record", "records")} still need${pending === 1 ? "s" : ""} review (${parts.join(", ")}). Correct them in the records table below — use the status filter — or re-match the skipped records.`,
+      pending > 0
+        ? "No matched records are ready to publish yet — every record is still pending (see the pending note). Re-match the pending records or correct them first."
+        : "No matched records are ready to publish.",
     );
   }
   if (a.pairBlockers > 0) {
@@ -321,6 +349,13 @@ export function markRoutinePublished(
   return next;
 }
 
+/**
+ * The results accounting after a successful (partial or delta)
+ * publish: every ready record is now published; pending records
+ * stay pending and unpublished — that is a clean success, not a
+ * block. Refuses only while a real blocker remains (pair gate,
+ * zero ready, or an extra reason from the publish path).
+ */
 export function markResultsPublished(
   a: ResultPublishAccounting,
 ): ResultPublishAccounting {
@@ -394,9 +429,15 @@ export function resultsPublishedSummary(a: ResultPublishAccounting): string {
     a.missingCourseCells !== null && a.missingCourseCells > 0
       ? ` ${a.missingCourseCells} expected course cells were blank in the file — no record exists for them, so there was nothing to publish for those cells.`
       : "";
+  const pending = resultPendingTotal(a);
+  const pendingText =
+    pending > 0
+      ? ` ${pending} ${plural(pending, "record stays", "records stay")} pending and unpublished — unknown students will link automatically when they register and activate, and the rest can be corrected or re-matched and released with another publish.`
+      : "";
   return (
     `Published ${a.published} result ${plural(a.published, "record", "records")}. ` +
-    `All ${a.total} records from the file are accounted for (${a.published} published${a.voided > 0 ? `, ${a.voided} set aside` : ""}).` +
+    `All ${a.total} records from the file are accounted for (${a.published} published${pending > 0 ? `, ${pending} pending` : ""}${a.voided > 0 ? `, ${a.voided} set aside` : ""}).` +
+    pendingText +
     voided +
     blank
   );

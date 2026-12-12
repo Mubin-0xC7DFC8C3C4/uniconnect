@@ -19,6 +19,7 @@ import { createTestPglite } from "../test-pglite.ts";
 import type { PGlite } from "@electric-sql/pglite";
 import {
   getAcademicOptions,
+  isAcademicConfigured,
   parseAcademicSelection,
   parsePendingAcademicSelection,
   parsePendingAcademicSelectionInput,
@@ -59,7 +60,13 @@ describe("getAcademicOptions", () => {
       query: async (text, params = []) => (await pg.query(text, params)).rows as Record<string, unknown>[],
     };
     const options = await getAcademicOptions(db);
-    assert.deepEqual(options, { departments: [], programs: [], batches: [], sections: [] });
+    assert.deepEqual(options, {
+      departments: [],
+      programs: [],
+      batches: [],
+      sections: [],
+      configured: false,
+    });
   });
 
   it("returns the configured rows, ordered for the dropdowns", async () => {
@@ -74,6 +81,50 @@ describe("getAcademicOptions", () => {
     assert.equal(options.batches.length, 2);
     assert.equal(options.sections.length, 3);
     assert.equal(options.batches.find((b) => b.id === "b60")?.batchNo, 60);
+    assert.equal(options.configured, true, "a complete chain is configured");
+  });
+
+  it("a partial seed is NOT configured (no dead dropdown)", async () => {
+    const { pg } = await createTestPglite();
+    const db: DbPort = {
+      query: async (text, params = []) => (await pg.query(text, params)).rows as Record<string, unknown>[],
+    };
+    // Departments only.
+    await pg.exec(`insert into departments(id,name,code) values('d1','CSE','CSE')`);
+    assert.equal((await getAcademicOptions(db)).configured, false);
+    // + programme + batch, still no section.
+    await pg.exec(
+      `insert into programs(id,department_id,name,code) values('p1','d1','BSc CSE','BSC-CSE');
+       insert into batches(id,program_id,batch_no,name) values('b60','p1',60,'60th')`,
+    );
+    assert.equal((await getAcademicOptions(db)).configured, false);
+    // Completing the chain flips it — the note disappears.
+    await pg.exec(`insert into sections(id,batch_id,name) values('s60a','b60','A')`);
+    assert.equal((await getAcademicOptions(db)).configured, true);
+  });
+
+  it("isAcademicConfigured requires the whole chain to link up", () => {
+    const base = {
+      departments: [{ id: "d1", name: "CSE", code: "CSE" }],
+      programs: [{ id: "p1", departmentId: "d1", name: "BSc", code: "BSC" }],
+      batches: [{ id: "b60", programId: "p1", batchNo: 60, name: "60th" }],
+      sections: [{ id: "s60a", batchId: "b60", name: "A" }],
+    };
+    assert.equal(isAcademicConfigured(base), true);
+    assert.equal(
+      isAcademicConfigured({ ...base, sections: [{ id: "sx", batchId: "b-nope", name: "A" }] }),
+      false,
+      "a section of an unknown batch completes nothing",
+    );
+    assert.equal(
+      isAcademicConfigured({
+        ...base,
+        programs: [{ id: "p1", departmentId: "d-nope", name: "BSc", code: "BSC" }],
+      }),
+      false,
+      "a programme of an unknown department completes nothing",
+    );
+    assert.equal(isAcademicConfigured({ ...base, sections: [] }), false);
   });
 });
 

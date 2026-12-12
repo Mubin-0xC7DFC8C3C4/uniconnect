@@ -89,6 +89,7 @@ export function ResultsPage() {
                 <dd className="mt-1 type-xl font-semibold tabular-nums text-fg">
                   {data.overallCgpa === null ? "—" : data.overallCgpa.toFixed(2)}
                 </dd>
+                {data.cgpaNote ? <p className="mt-1 type-xs text-muted">{data.cgpaNote}</p> : null}
                 {data.cgpaBlockedReason ? <p className="mt-1 type-xs text-muted">{data.cgpaBlockedReason}</p> : null}
               </div>
             </dl>
@@ -106,7 +107,7 @@ export function ResultsPage() {
                   {sem.sessionName ? <span className="text-muted"> · {sem.sessionName}</span> : null}
                 </h2>
                 <p className="type-sm text-muted">
-                  GPA: <strong className="text-fg tabular-nums">{sem.gpa === null ? "Not finalised" : sem.gpa.toFixed(2)}</strong>
+                  GPA: <strong className="text-fg tabular-nums">{sem.gpa === null ? "—" : sem.gpa.toFixed(2)}</strong>
                   {" · "}Credits completed: <strong className="text-fg tabular-nums">{sem.creditsCompleted}</strong>
                   {sem.finalized ? " · Finalised" : " · Not finalised"}
                 </p>

@@ -423,11 +423,11 @@ describe("GET /faculty/sections/:id/results.xlsx (Phase 2E)", () => {
     }
     const s134 = wb.get("CSE-134")!;
     assert.equal(s134[0][0], "Course Code");
-    assert.deepEqual(s134[1].slice(0, 9), ["CSE-134", "Data Structure Lab", "60", "A", "3rd year 1st term", "Spring 2026", 3, "—", "—"]);
+    assert.deepEqual(s134[1].slice(0, 9), ["CSE-134", "Data Structure Lab", "60", "A", "3rd year 1st term", "Spring 2026", 3, 2, 1]);
     // Distribution columns: A+ A A- B+ B B- C+ C D F*(R) F*(S) F
     assert.deepEqual(s134[1].slice(9), [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0]);
     const s238 = wb.get("CSE-238")!;
-    assert.deepEqual(s238[1].slice(0, 9), ["CSE-238", "'=SUM(A1:A2)", "60", "A", "3rd year 1st term", "Spring 2026", 2, "—", "—"]);
+    assert.deepEqual(s238[1].slice(0, 9), ["CSE-238", "'=SUM(A1:A2)", "60", "A", "3rd year 1st term", "Spring 2026", 2, 2, 0]);
     assert.deepEqual(s238[1].slice(9), [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     // The workbook agrees with GET /faculty/results.
     const res = await h.call("GET", "/faculty/results", a.userId);
@@ -444,7 +444,8 @@ describe("GET /faculty/sections/:id/results.xlsx (Phase 2E)", () => {
       `insert into academic_policies(key, value) values
          ('grading_scale', '{"scale": [{"grade": "A+", "point": 4}, {"grade": "A", "point": 3.75}, {"grade": "A-", "point": 3.5}, {"grade": "B+", "point": 3.25}, {"grade": "B", "point": 3}, {"grade": "F", "point": 0}], "passing_grades": ["A+", "A", "A-", "B+", "B"], "retake": "latest", "max_point": 4}'::jsonb),
          ('pass_mark', '{"minimum_grade": "D"}'::jsonb),
-         ('retake_policy', '{"mode": "latest"}'::jsonb)`,
+         ('retake_policy', '{"mode": "latest"}'::jsonb)
+       on conflict (key) do update set value = excluded.value`,
     );
     const file = await downloadXlsx(h, `/faculty/sections/${courseA134}/results.xlsx`, a.userId);
     const wb = await readWorkbook(file.buffer);
@@ -456,7 +457,7 @@ describe("GET /faculty/sections/:id/results.xlsx (Phase 2E)", () => {
     const file = await downloadXlsx(h, `/faculty/sections/${courseB134}/results.xlsx`, b.userId);
     const wb = await readWorkbook(file.buffer);
     assert.deepEqual([...wb.keys()], ["CSE-134"]);
-    assert.deepEqual(wb.get("CSE-134")![1].slice(0, 9), ["CSE-134", "Data Structure Lab", "60", "B", "3rd year 1st term", "Spring 2026", 2, "—", "—"]);
+    assert.deepEqual(wb.get("CSE-134")![1].slice(0, 9), ["CSE-134", "Data Structure Lab", "60", "B", "3rd year 1st term", "Spring 2026", 2, 2, 0]);
     assert.deepEqual(wb.get("CSE-134")![1].slice(9), [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
   });
 

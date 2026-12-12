@@ -8,8 +8,8 @@
  * - student A sees only A's rows (never B's, never an unpublished
  *   row, never a row matched to another student);
  * - per-row credit is present (1.50 for a 1.5-credit lab);
- * - overall CGPA is null with a blocked reason while the grading
- *   policy is unconfigured (never an invented number).
+ * - overall CGPA is calculated on the standard 4.00 scale with
+ *   the basis note (owner ruling 2026-12-12).
  *
  * All data is synthetic (*.e2e-test.example). No production data.
  */
@@ -85,12 +85,14 @@ describe("getMyResultsImpl (Phase 2D)", () => {
     assert.equal([...idsA].filter((x) => idsB.has(x)).length, 0);
   });
 
-  it("overall CGPA is null with a blocked reason while the grading policy is unconfigured", async () => {
+  it("overall CGPA is calculated on the standard 4.00 scale, labelled as such", async () => {
     const mine = await getMyResultsImpl("stu-a", { db });
-    assert.equal(mine.overallCgpa, null);
-    assert.ok(mine.cgpaBlockedReason, "expected a blocked reason");
-    assert.ok(mine.cgpaBlockedReason.includes("grading policy is not configured"));
-    assert.ok(mine.cgpaBlockedReason.includes("grading_scale"));
+    // A- (3.50 x 1.5) + B+ (3.25 x 1.5) over 3 attempted credits.
+    assert.equal(mine.overallCgpa, 3.38);
+    assert.equal(mine.cgpaBlockedReason, null);
+    assert.equal(mine.cgpaNote, "Calculated on standard 4.00 scale");
+    assert.equal(mine.semesters[0].gpa, 3.38);
+    assert.equal(mine.totalCreditsCompleted, 3);
   });
 });
 

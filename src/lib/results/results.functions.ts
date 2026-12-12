@@ -7,7 +7,7 @@ import { authMiddleware } from "@/lib/auth/middleware";
 import type { ResultPreview, ResultUploadRow } from "./admin.server";
 import type { MyResults } from "./student.server";
 
-export type { ResultPreview, ResultRecordRow, ResultUploadRow, ResultValidation, ReplacementRequestRow, SkippedResultRecordRow } from "./admin.server";
+export type { ResultPreview, ResultRecordRow, ResultUploadRow, ResultValidation, ReplacementRequestRow, SkippedResultRecordRow, RematchPendingSummary } from "./admin.server";
 export type { MyResultRow, MyResultSemester, MyResults } from "./student.server";
 
 function asRecord(data: unknown): Record<string, unknown> {
@@ -248,4 +248,13 @@ export const rejectReplacement = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { rejectReplacementImpl } = await import("./admin.server");
     return rejectReplacementImpl(context.userId, data);
+  });
+
+/** Generalised pending re-match for one upload (admin-only): unknown_student + invalid_course re-resolved with course auto-create; inconsistent ids filled. */
+export const rematchPendingRecords = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ uploadId: asId(asRecord(data).uploadId, "upload id") }))
+  .handler(async ({ data, context }) => {
+    const { rematchPendingRecordsImpl } = await import("./admin.server");
+    return rematchPendingRecordsImpl(context.userId, data);
   });

@@ -7,12 +7,19 @@
  * `is_published = true` for that user are returned, grouped by
  * semester, with the seven-column field order of the official result
  * sheet: serial number, Student ID, Course Code, Course Title, Letter
- * Grade, Grade Point, Status. The overall CGPA is computed live from
- * all published records when the grading policy is configured; when it
- * is not, the CGPA is null with the reason, never an invented number.
+ * Grade, Grade Point, Status. The sheet prints no GPA/CGPA and no
+ * credits, so GPA/CGPA are calculated live on the owner-directed
+ * standard 4.00 scale (2026-12-12) over the effective result per
+ * course, using courses whose credit the Admin has set; the basis
+ * (including any excluded unknown-credit courses) is stated in
+ * `cgpaNote`, never silently invented.
  */
 import type { DbPort } from "../registration/register.server.ts";
-import { computeCgpa, parsePolicies } from "./cgpa.server.ts";
+import {
+  CGPA_STANDARD_SCALE_NOTE,
+  computeCgpa,
+  parsePolicies,
+} from "./cgpa.server.ts";
 import { requireActiveStudent } from "../registration/student-status.server.ts";
 
 export type { DbPort };
@@ -67,7 +74,10 @@ export interface MyResults {
   section: string | null;
   semesters: MyResultSemester[];
   overallCgpa: number | null;
+  /** Legacy field: only set when a configured policy is malformed. */
   cgpaBlockedReason: string | null;
+  /** Basis note, e.g. "Calculated on standard 4.00 scale". */
+  cgpaNote: string | null;
   totalCreditsCompleted: number;
 }
 
@@ -106,13 +116,14 @@ export async function getMyResultsImpl(
     `select rr.student_id_raw, rr.course_code_raw, rr.course_title_raw,
             c.credit, rr.letter_grade, rr.grade_point, rr.status, rr.attempt_no,
             rr.semester_id, sem.name as semester_name, sess.name as session_name,
-            rr.course_id
+            rr.course_id, rr.published_at, rr.created_at
      from result_records rr
      left join courses c on c.id = rr.course_id
      left join semesters sem on sem.id = rr.semester_id
      left join academic_sessions sess on sess.id = rr.academic_session_id
      where rr.student_user_id = $1 and rr.is_published and not rr.is_voided
-     order by sess.year, sess.term, sem.name, rr.course_code_raw`,
+     order by sess.year, sess.term, sem.name, rr.course_code_raw,
+              rr.published_at nulls first, rr.created_at`,
     [userId],
   );
   const cgpaRows = await db.query(
@@ -160,9 +171,14 @@ export async function getMyResultsImpl(
       attemptNo: toNum(r.attempt_no) ?? 1,
     });
   }
-  // Overall CGPA from all published records, when the policy exists.
+  // GPA/CGPA calculated live on the standard 4.00 scale (owner
+  // ruling 2026-12-12): effective result per course (latest
+  // attempt — retake/supplementary updates it), F credit in the
+  // denominator, known-credit courses only with the basis stated.
   let overallCgpa: number | null = null;
   let cgpaBlockedReason: string | null = null;
+  let cgpaNote: string | null = null;
+  let totalCreditsCompleted = 0;
   if (rows.length > 0) {
     const policyRows = await db.query(
       `select key, value from academic_policies where key in ('grading_scale','pass_mark','retake_policy')`,
@@ -170,24 +186,52 @@ export async function getMyResultsImpl(
     const policies = parsePolicies(
       policyRows.map((r) => ({ key: String(r.key), value: r.value as unknown })),
     );
-    if (!policies.gradingScale || policies.missing.length > 0) {
-      cgpaBlockedReason = `Overall CGPA is not finalised — the grading policy is not configured (missing: ${policies.missing.join(", ")}).`;
+    if (!policies.gradingScale) {
+      cgpaBlockedReason =
+        "CGPA could not be calculated — the configured grading policy is malformed. Please contact the Admin.";
     } else {
-      try {
-        const computed = computeCgpa(
-          rows.map((r) => ({
-            studentUserId: userId,
-            courseId: String(r.course_id ?? r.course_code_raw ?? ""),
-            credit: toNum(r.credit) ?? 0,
-            letterGrade: (r.letter_grade as string | null) ?? null,
-            gradePoint: toNum(r.grade_point),
-            attemptNo: toNum(r.attempt_no) ?? 1,
-          })),
-          policies.gradingScale,
-        );
+      const policy = policies.gradingScale;
+      const knownCredit = rows.filter((r) => (toNum(r.credit) ?? 0) > 0);
+      const excludedCourses = new Set(
+        rows
+          .filter((r) => (toNum(r.credit) ?? 0) <= 0)
+          .map((r) => String(r.course_id ?? r.course_code_raw ?? "")),
+      ).size;
+      const toInput = (list: typeof rows) =>
+        list.map((r, i) => ({
+          studentUserId: userId,
+          courseId: String(r.course_id ?? r.course_code_raw ?? ""),
+          credit: toNum(r.credit) ?? 0,
+          letterGrade: (r.letter_grade as string | null) ?? null,
+          gradePoint: toNum(r.grade_point),
+          attemptNo: toNum(r.attempt_no) ?? 1,
+          sequence: i,
+        }));
+      if (knownCredit.length > 0) {
+        const computed = computeCgpa(toInput(knownCredit), policy);
         overallCgpa = computed.cgpa;
-      } catch {
-        cgpaBlockedReason = "Overall CGPA could not be calculated from the published grading policy.";
+        totalCreditsCompleted = computed.creditsCompleted;
+        cgpaNote =
+          CGPA_STANDARD_SCALE_NOTE +
+          (excludedCourses > 0
+            ? ` over courses with known credit; ${excludedCourses} course${excludedCourses === 1 ? "" : "s"} excluded — credit not set yet`
+            : "");
+      } else {
+        cgpaNote =
+          "CGPA will be calculated on the standard 4.00 scale once course credits are set";
+      }
+      // Per-semester GPA on the same basis (live; `finalized` still
+      // reports whether the Admin finalised that semester).
+      for (const sem of bySemester.values()) {
+        const semRows = knownCredit.filter(
+          (r) => ((r.semester_id as string | null) ?? "") === (sem.semesterId ?? ""),
+        );
+        if (semRows.length > 0) {
+          const semComputed = computeCgpa(toInput(semRows), policy);
+          sem.gpa = semComputed.gpa;
+          sem.creditsAttempted = semComputed.creditsAttempted;
+          sem.creditsCompleted = semComputed.creditsCompleted;
+        }
       }
     }
   }
@@ -205,6 +249,7 @@ export async function getMyResultsImpl(
     semesters,
     overallCgpa,
     cgpaBlockedReason,
-    totalCreditsCompleted: semesters.reduce((a, s) => a + s.creditsCompleted, 0),
+    cgpaNote,
+    totalCreditsCompleted,
   };
 }

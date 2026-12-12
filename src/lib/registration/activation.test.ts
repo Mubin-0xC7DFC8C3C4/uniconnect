@@ -503,6 +503,27 @@ class FakeDb {
       return [];
     }
 
+    // ── result auto-link (2026-12-12) ──
+    // The fake seeds no pending result records, so the auto-link
+    // step inside verifyActivationOtp is a no-op here (the real
+    // behaviour is covered by auto-seeding.test.ts against PGLite).
+    if (
+      sql.startsWith("select student_id, status from student_profiles") &&
+      sql.includes("where user_id = $1")
+    ) {
+      const profile = this.profiles.get(String(params[0]));
+      if (!profile) return [];
+      return [
+        {
+          student_id: String(profile.student_id ?? "232-000-000"),
+          status: String(profile.status),
+        },
+      ];
+    }
+    if (sql.includes("from result_records rr") && sql.includes("unknown_student")) {
+      return [];
+    }
+
     // ── audit_logs ──
     if (sql.startsWith("insert into audit_logs")) {
       // The ACTIVATION_COMPLETED audit row (the only audit insert the

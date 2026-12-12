@@ -357,9 +357,12 @@ describe("voided state (0032)", () => {
       null,
     );
     await persistPairRows(db, uploadId, pairing, null);
-    // rr-2 is ambiguous, so the upload is not publishable yet.
+    // rr-2 is ambiguous (pending, non-blocking) but the pair is
+    // misaligned, so the accounting is not publishable yet even
+    // though matched records are ready.
     let preview = await getResultUploadImpl(ADMIN, uploadId, { db });
-    assert.equal(preview.validation.publishable, false);
+    assert.equal(preview.validation.publishable, true);
+    assert.equal(preview.accounting.publishable, false);
     assert.equal(preview.validation.total, 3);
     // Void the ambiguous record (an OCR ghost row).
     const { isVoided } = await voidResultRecordImpl(ADMIN, { recordId: "rr-2", reason: "OCR ghost row, no such student on the sheet" }, { db });

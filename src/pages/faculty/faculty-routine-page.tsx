@@ -12,7 +12,7 @@
  * The data is the server-filtered week for the signed-in faculty
  * member only (`GET /faculty/routine`): the page takes no
  * batch/section/offering parameter and never filters client-side —
- * a faculty member with no assigned classes sees the empty state,
+ * a faculty member with no matching classes sees the empty state,
  * never another faculty member's classes.
  *
  * Routine download is INTENTIONALLY deferred (owner decision A10):
@@ -59,7 +59,7 @@ export function FacultyRoutinePage() {
         <PageHeader
           kicker="Faculty"
           title="Routine"
-          lede="Your assigned classes from the published class routine — one day at a time, in class-time order."
+          lede="Your classes from the published class routine — one day at a time, in class-time order."
         />
 
         {routine.loading && !data ? (
@@ -73,13 +73,20 @@ export function FacultyRoutinePage() {
         ) : !data || data.versions.length === 0 ? (
           <EmptyState
             title="No routine published yet."
-            body="The registrar has not published a class routine for the current session yet. Once published, your assigned classes will appear here."
+            body="The registrar has not published a class routine for the current session yet. Once published, the classes carrying your teacher initial will appear here."
           />
         ) : data.entries.length === 0 ? (
-          <EmptyState
-            title="No assigned classes yet"
-            body="An administrator assigns courses to you. Once assigned and published in the routine, your classes will appear here."
-          />
+          !data.shortForm ? (
+            <EmptyState
+              title="Your routine short form is not set"
+              body="Your classes are matched from the published routine by your teacher initial. Ask the administrator to set your short form, and your classes will appear here."
+            />
+          ) : (
+            <EmptyState
+              title="No classes in the published routine yet"
+              body={`No classes carrying your short form ${data.shortForm} are in the published routine yet. They will appear here once published.`}
+            />
+          )
         ) : (
           <>
             <p className="type-sm text-muted">
@@ -120,7 +127,7 @@ export function FacultyRoutinePage() {
                 body={
                   dow !== null && dow >= 5
                     ? "The academic week runs Sunday to Thursday — Friday and Saturday have no classes."
-                    : "You have no assigned classes on this day."
+                    : "You have no classes on this day."
                 }
               />
             ) : (
@@ -176,7 +183,7 @@ export function FacultyRoutinePage() {
 
             <p className="type-xs text-muted">
               {isAcademicDay(dayIso)
-                ? "Showing your assigned classes for this day only."
+                ? "Showing your classes for this day only."
                 : "Friday and Saturday are outside the academic week."}{" "}
               <button className="underline" onClick={() => void routine.reload()}>
                 Refresh

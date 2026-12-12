@@ -143,7 +143,12 @@ describe("publication guards (Phase 2D)", () => {
     assert.equal(preview.publication.studentsWithIssues, 2);
     assert.equal(preview.publication.duplicateIdentities, 1, "CSE-134 for student A appears twice");
     assert.equal(preview.publication.invalidGrades, 1);
-    assert.equal(preview.validation.publishable, false);
+    // Partial publish: 2 matched records are ready; the duplicate
+    // and inconsistent records stay pending and do not block.
+    assert.equal(preview.validation.publishable, true);
+    assert.equal(preview.accounting.ready, 2);
+    assert.equal(preview.accounting.pendingDuplicate, 1);
+    assert.equal(preview.accounting.pendingInconsistent, 1);
     assert.equal(preview.pairing, null, "uploads extracted before Phase 2D have no pairing report");
     assert.equal(preview.publication.missingCourseCells, null);
     await t.pg.close();

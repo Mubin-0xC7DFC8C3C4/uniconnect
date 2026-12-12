@@ -32,13 +32,17 @@ async function seed(pg: PGlite): Promise<void> {
       ('stu-2','Student Two','two@e2e-test.example', true),
       ('stu-3','Student Three','three@e2e-test.example', true),
       ('stu-4','Student Four','four@e2e-test.example', true),
-      ('stu-5','Student Five','five@e2e-test.example', true);
+      ('stu-5','Student Five','five@e2e-test.example', true),
+      ('stu-6','Student Six','six@e2e-test.example', true),
+      ('stu-7','Student Seven','seven@e2e-test.example', true);
      insert into student_profiles(user_id, full_name, phone, personal_email, student_id, status)
        values ('stu-1','Student One','01000000001','one@e2e-test.example','232-115-001','active'),
               ('stu-2','Student Two','01000000002','two@e2e-test.example','232-115-002','active'),
               ('stu-3','Student Three','01000000003','three@e2e-test.example','232-115-003','suspended'),
               ('stu-4','Student Four','01000000004','four@e2e-test.example','232-115-004','rejected'),
-              ('stu-5','Student Five','01000000005','five@e2e-test.example','232-115-005','pending_review');
+              ('stu-5','Student Five','01000000005','five@e2e-test.example','232-115-005','pending_review'),
+              ('stu-6','Student Six','01000000006','six@e2e-test.example','232-115-006','active'),
+              ('stu-7','Student Seven','01000000007','seven@e2e-test.example','232-115-007','active');
      insert into departments(id, name, code) values ('d1','CSE','CSE');
      insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
      insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th'), ('b61','p1',61,'61st');
@@ -58,7 +62,9 @@ async function seed(pg: PGlite): Promise<void> {
        ('req-2','stu-2','approved', now() - interval '2 days', '{"departmentId":"d1","batchId":"b60","sectionId":"s60a","departmentName":"CSE","batchNo":60,"batchName":"60th","sectionName":"A"}'::jsonb),
        ('req-3','stu-3','approved', now() - interval '2 days', '{}'::jsonb),
        ('req-4','stu-4','rejected', now() - interval '2 days', '{}'::jsonb),
-       ('req-5','stu-5','pending_review', now() - interval '2 days', '{}'::jsonb);
+       ('req-5','stu-5','pending_review', now() - interval '2 days', '{}'::jsonb),
+       ('req-6','stu-6','approved', now() - interval '2 days', '{"departmentName":"CSE","batchNo":60,"sectionName":"A","pending":true}'::jsonb),
+       ('req-7','stu-7','approved', now() - interval '2 days', '{"departmentName":"CSE","batchNo":99,"sectionName":"A","pending":true}'::jsonb);
      insert into enrollments(id, student_user_id, course_offering_id, batch_id, section_id, status)
        values ('e-1','stu-2','o-ai','b60','s60a','enrolled'),
               ('e-2','stu-2','o-dsp','b60','s60a','enrolled')`,
@@ -100,6 +106,30 @@ describe("getAcademicCompletionStatusImpl", () => {
         return true;
       },
     );
+  });
+
+  it("auto-enrols from the pending selection on file — no prompt needed after seeding", async () => {
+    const status = await getAcademicCompletionStatusImpl("stu-6", { db });
+    assert.equal(status.needsCompletion, false);
+    assert.equal(status.enrollmentCount, 2);
+    assert.equal(status.academicSelection?.batchId, "b60");
+    assert.equal(status.pendingSelection, null, "resolved selection replaces the pending shape");
+    const audit = await pg.query<{ n: number }>(
+      `select count(*)::int as n from audit_logs where action = 'enrollment.auto_resolved' and target_user_id = 'stu-6'`,
+    );
+    assert.equal(audit.rows[0].n, 1);
+  });
+
+  it("returns the pending selection when it cannot resolve yet (prompt prefills/names it)", async () => {
+    const status = await getAcademicCompletionStatusImpl("stu-7", { db });
+    assert.equal(status.needsCompletion, true);
+    assert.equal(status.enrollmentCount, 0);
+    assert.equal(status.academicSelection, null);
+    assert.deepEqual(status.pendingSelection, {
+      departmentName: "CSE",
+      batchNo: 99,
+      sectionName: "A",
+    });
   });
 
   it("a pending student gets 403 (ACCOUNT_NOT_ACTIVE)", async () => {

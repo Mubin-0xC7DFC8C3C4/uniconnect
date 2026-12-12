@@ -35,8 +35,9 @@
  *   the gap so Admin can tell "not taken" from "not extracted".
  *
  * A failed parse must not damage previously published results: this
- * module only REPORTS. Publication still goes through the existing
- * all-`matched` gate in `publishResultsImpl`.
+ * module only REPORTS. Publication is partial (only `matched`
+ * records publish) and still goes through the pair gate in
+ * `publishResultsImpl`.
  */
 import {
   REFERENCE_COURSE_CODES,

@@ -6,8 +6,13 @@
  *   faculty short form -> faculty_profiles.short_form
  *   batch + section -> batches + sections
  *
- * Unknown short forms are flagged `unknown_course` / `unknown_faculty`
- * and NEVER guessed. Matching is a pure function over a small `RoutineDb`
+ * An unknown course short form is flagged `unknown_course` and NEVER
+ * guessed. A teacher initial that resolves to no faculty profile (or
+ * to several) does NOT block the entry (owner directive 2026-12-12):
+ * the entry can still be `matched` with `facultyProfileId` null and a
+ * "teacher not linked yet" note — the initial is preserved on the
+ * stored row and linking happens when the faculty account exists.
+ * Matching is a pure function over a small `RoutineDb`
  * port so it is unit-testable without a database; `createSqlRoutineDb`
  * implements the port over `getSql()`.
  */
@@ -44,7 +49,14 @@ export interface RoutineDb {
    * The caller never auto-links an ambiguous short form.
    */
   findFacultyByShortForm(shortForm: string): Promise<{ id: string }[]>;
-  findBatch(batchNo: string): Promise<{ id: string } | null>;
+  /**
+   * Batch numbers are unique per program, not globally. Callers that
+   * know the program (extraction seeds BSc CSE; correction/restore
+   * derive it from the stored batch or the seeded program) pass
+   * `programId` so a same-numbered batch in another program can
+   * never be picked. Omitted = legacy unscoped lookup.
+   */
+  findBatch(batchNo: string, programId?: string | null): Promise<{ id: string } | null>;
   findSection(batchId: string, name: string): Promise<{ id: string } | null>;
   findOffering(courseId: string, sessionId: string | null, batchId: string, sectionId: string): Promise<{ id: string } | null>;
 }
@@ -77,11 +89,15 @@ function buildRoutineDb(
 ): RoutineDb {
   return {
     async findCourseByShortForm(shortForm) {
+      // limit 2: several courses sharing one normalized short form
+      // is ambiguous data — never pick one arbitrarily. The entry
+      // stays unknown_course until an Admin merges/renames them
+      // (seeding reports the same failure by name).
       const rows = await query<{ id: string; code: string }>(
-        `select id, code from courses where upper(btrim(short_form)) = $1 limit 1`,
+        `select id, code from courses where upper(btrim(short_form)) = $1 limit 2`,
         [shortForm.trim().toUpperCase()],
       );
-      return rows[0] ?? null;
+      return rows.length === 1 ? rows[0] : null;
     },
     async findFacultyByShortForm(shortForm) {
       // D8: no `limit 1` — every profile sharing the short form is
@@ -93,10 +109,12 @@ function buildRoutineDb(
       );
       return rows;
     },
-    async findBatch(batchNo) {
+    async findBatch(batchNo, programId) {
       const rows = await query<{ id: string }>(
-        `select id from batches where batch_no = $1 limit 1`,
-        [Number(batchNo)],
+        `select id from batches
+          where batch_no = $1 and ($2::text is null or program_id = $2)
+          limit 1`,
+        [Number(batchNo), programId ?? null],
       );
       return rows[0] ?? null;
     },
@@ -136,10 +154,15 @@ export interface RoutineMatchSummary {
    * failure.)
    */
   unknownCourse: number;
-  /** Entries whose faculty short form did not resolve (see above). */
+  /**
+   * Entries whose teacher initial resolved to no faculty profile
+   * ("teacher not linked yet"). Information only since 2026-12-12:
+   * counted among matched entries too, never a publish blocker.
+   */
   unknownFaculty: number;
   /** Entries whose batch/section did not resolve (see above). */
   missingBatchSection: number;
+  /** Entries whose teacher initial is shared by 2+ profiles. */
   ambiguous: number;
   /**
    * Entries the Admin removed while resolving a conflict (0045).
@@ -162,6 +185,13 @@ export interface RoutineStoredEntryRef {
   facultyProfileId: string | null;
   batchNo: number | null;
   section: string | null;
+  /**
+   * The matcher's stored note. A `matched` entry whose teacher is
+   * not linked yet carries the reason here (no profile vs several
+   * profiles sharing the initial); the stored row has no other
+   * field that tells those apart, so the live counts read it.
+   */
+  matchNotes?: string | null;
 }
 
 /**
@@ -184,17 +214,20 @@ export interface RoutineStoredEntryRef {
  *   FIRST failure and a course failure always wins it, so an
  *   unresolved course is exactly the entries whose primary status
  *   is `unknown_course`.
- * - unknown faculty: the matcher counts a short form that was
- *   supplied and did not resolve; the stored `faculty_profile_id`
- *   is the matcher's faculty id, set exactly when it resolved.
+ * - unknown faculty (teacher not linked yet): counted as
+ *   INFORMATION, including among `matched` entries — an unlinked
+ *   teacher no longer blocks publishing (owner directive
+ *   2026-12-12), but the header still says how many classes have
+ *   no linked teacher. The stored `faculty_profile_id` is set
+ *   exactly when the initial resolved to one profile.
+ * - ambiguous: several faculty profiles share the initial. The
+ *   entry is `matched` with no linked teacher; the stored note is
+ *   what tells it apart from a plain unlinked teacher.
  * - missing batch/section: the matcher counts either reference
  *   unresolved; the stored ids surface as nulls exactly then.
- * A `matched` entry has no unresolved references by definition, so
- * it contributes to no failure category even if its stored
- * `faculty_profile_id` was never populated (rows inserted without
- * going through the matcher). An `ambiguous` entry (D8: several
- * faculty profiles share one short form) counts under `ambiguous`
- * only — its faculty reference is unresolved-but-known, not unknown.
+ * Legacy rows written before 2026-12-12 can still carry the
+ * `unknown_faculty` / `ambiguous` primary statuses; they count the
+ * same way here and convert to `matched` on re-extraction.
  */
 export function liveRoutineMatchCounts(
   entries: RoutineStoredEntryRef[],
@@ -212,17 +245,20 @@ export function liveRoutineMatchCounts(
       removed += 1;
       continue;
     }
-    if (e.matchStatus === "matched") {
-      matched += 1;
-      continue;
-    }
-    if (e.matchStatus === "unknown_course") unknownCourse += 1;
-    // D8: an ambiguous entry is NOT an unknown faculty — the short
-    // form resolved to several profiles, and the entry waits for an
-    // Admin decision rather than a new faculty account.
-    if (e.matchStatus === "ambiguous") ambiguous += 1;
-    if (e.matchStatus !== "ambiguous" && e.facultyShortForm && e.facultyProfileId == null) unknownFaculty += 1;
-    if (e.batchNo == null || e.section == null) missingBatchSection += 1;
+    if (e.matchStatus === "matched") matched += 1;
+    else if (e.matchStatus === "unknown_course") unknownCourse += 1;
+    // Teacher linkage is information, not a blocker: count it for
+    // matched and unmatched entries alike. An ambiguous initial
+    // (several profiles share it — legacy `ambiguous` status, or
+    // the matcher's note on a matched row) is NOT an unknown
+    // faculty: it resolved, just not to one person.
+    const teacherAmbiguous =
+      e.matchStatus === "ambiguous" ||
+      (e.facultyProfileId == null &&
+        (e.matchNotes ?? "").includes("multiple faculty profiles share short form"));
+    if (teacherAmbiguous && e.facultyShortForm) ambiguous += 1;
+    else if (e.facultyShortForm && e.facultyProfileId == null) unknownFaculty += 1;
+    if (e.matchStatus !== "matched" && (e.batchNo == null || e.section == null)) missingBatchSection += 1;
   }
   return {
     total: entries.length,
@@ -238,6 +274,7 @@ export async function matchRoutineEntries(
   entries: RoutineEntry[],
   db: RoutineDb,
   academicSessionId: string | null,
+  opts: { programId?: string | null } = {},
 ): Promise<{ entries: MatchedRoutineEntry[]; summary: RoutineMatchSummary }> {
   const courseCache = new Map<string, { id: string; code: string } | null>();
   const facultyCache = new Map<string, { id: string }[]>();
@@ -271,11 +308,14 @@ export async function matchRoutineEntries(
       notes.push(`unknown course short form "${e.courseShortForm}"`);
     }
 
-    // D8: short-form-first EXACT matching. The lookup returns every
-    // profile sharing the short form: 0 → unknown, 1 → link, 2+ →
-    // ambiguous — never auto-link, never create a faculty account
-    // from the PDF, and no unique constraint on short forms. An
-    // ambiguous entry waits for a named Admin decision (correction).
+    // D8 + owner directive 2026-12-12: short-form-first EXACT
+    // matching. The lookup returns every profile sharing the short
+    // form: 1 → link; 0 or 2+ → the teacher is simply not linked
+    // yet. That NEVER sets the primary status and never blocks
+    // publishing — the class is real whether or not the teacher
+    // has an account — and no faculty account is ever created from
+    // the PDF. The note keeps the reason visible, and the initial
+    // itself is preserved on the stored row.
     let faculty: { id: string } | null = null;
     let facultyMatches: { id: string }[] = [];
     let facultyAmbiguous = false;
@@ -289,19 +329,17 @@ export async function matchRoutineEntries(
       if (facultyMatches.length === 1) {
         faculty = facultyMatches[0];
       } else if (facultyMatches.length === 0) {
-        if (status === "matched") status = "unknown_faculty";
-        notes.push(`unknown faculty short form "${e.facultyShortForm}"`);
+        notes.push(`teacher "${e.facultyShortForm}" not linked yet`);
       } else {
         facultyAmbiguous = true;
-        if (status === "matched") status = "ambiguous";
-        notes.push(`multiple faculty profiles share short form "${e.facultyShortForm}" — an Admin must decide which one teaches this class`);
+        notes.push(`multiple faculty profiles share short form "${e.facultyShortForm}" — teacher not linked yet; an Admin must decide which one teaches this class`);
       }
     }
 
-    const batchKey = e.batchNo;
+    const batchKey = `${opts.programId ?? ""}:${e.batchNo}`;
     let batch = batchCache.get(batchKey);
     if (batch === undefined) {
-      batch = await db.findBatch(e.batchNo);
+      batch = await db.findBatch(e.batchNo, opts.programId ?? null);
       batchCache.set(batchKey, batch);
     }
     let section: { id: string } | null = null;
@@ -336,21 +374,21 @@ export async function matchRoutineEntries(
     }
 
     if (status === "matched" && !offering) {
-      // Course + faculty + batch/section all resolve but there is no
-      // offering row yet: not an error in the PDF, but the entry cannot
-      // be published until Admin creates the offering. Keep it
-      // "matched" on identity and say so in the note.
-      notes.push("matched on course/faculty/batch/section; offering must be created before publishing");
+      // Course + batch/section resolve but there is no offering row
+      // yet: not an error in the PDF, but the entry cannot be
+      // published until the offering exists (extraction seeding
+      // normally creates it). Keep it "matched" on identity and
+      // say so in the note.
+      notes.push("matched on course/batch/section; offering must be created before publishing");
     }
 
-    // The primary status is the FIRST failure (it drives the
-    // validator's one issue per entry and the publish guard). The
-    // summary counts every unresolved reference independently, so
-    // it agrees with the notes below, which list them all.
-    // (D8: the matcher CAN produce an "ambiguous" status — when
-    // several faculty profiles share one short form. The validator
-    // reports it as a warning; the publish guard still blocks the
-    // entry because its status is not "matched".)
+    // The primary status is the FIRST blocking failure (unknown
+    // course, then missing batch/section — it drives the
+    // validator's one issue per entry and the publish guard). An
+    // unlinked or ambiguous teacher is never a primary status. The
+    // summary counts every unresolved reference independently —
+    // unlinked/ambiguous teachers included, as information — so it
+    // agrees with the notes, which list them all.
     if (status === "matched") summary.matched += 1;
     if (!course) summary.unknownCourse += 1;
     if (e.facultyShortForm && facultyMatches.length === 0) summary.unknownFaculty += 1;

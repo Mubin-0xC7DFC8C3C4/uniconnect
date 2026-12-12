@@ -113,9 +113,12 @@ export interface DecideFacultyOptions {
   /**
    * Admin-assigned faculty short form (Q-002 verified-only, Phase 1 final update §6.4):
    * 2–4 letters + optional trailing digit, e.g. SAS. Only used on
-   * APPROVE, for the host `faculty_profiles` row. Blank/absent means
-   * NULL — NEVER auto-derived from a name. A colliding short form
-   * fails the whole decision (the approval rolls back, no email).
+   * APPROVE, for the host `faculty_profiles` row. Blank/absent falls
+   * back to the short form already on the module profile (the value
+   * supplied at sign-up / recorded for the applicant) — NEVER
+   * auto-derived from a name, and NULL when neither exists. A
+   * colliding short form fails the whole decision (the approval
+   * rolls back, no email); the admin then supplies a different one.
    */
   shortForm?: unknown;
 }
@@ -133,13 +136,19 @@ export interface DecideFacultyResult {
    * of the department mapping (§6.4). False on non-APPROVE decisions.
    */
   departmentUnmapped: boolean;
+  /** Effective host short form after APPROVE (admin-supplied, else the module profile's, else a previously set host value); null otherwise. */
+  shortForm: string | null;
+  /** Routine entries whose `faculty_profile_id` was backfilled from the raw short form on APPROVE. */
+  backfilledRoutineEntries: number;
+  /** Course offerings whose `faculty_profile_id` was backfilled from those entries on APPROVE. */
+  backfilledOfferings: number;
 }
 
 export async function decideFaculty(deps: Deps, p: Principal | null, profileId: string, decision: 'APPROVED' | 'REJECTED' | 'SUSPENDED', reasonIn: unknown, opts: DecideFacultyOptions = {}): Promise<DecideFacultyResult> {
   const admin = requireAdmin(deps, p);
   const reason = str(reasonIn, 'Reason', { optional: decision === 'APPROVED', max: 500 }) || null;
   const now = deps.clock.now().toISOString();
-  const { from, hostProfileId, departmentUnmapped } = await deps.db.transaction(async (tx) => {
+  const { from, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings } = await deps.db.transaction(async (tx) => {
     const row: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
     if (!row) throw notFound('Faculty profile not found');
     if (!TRANSITIONS[row.approval_status]?.includes(decision)) throw conflict(`Cannot change status from ${row.approval_status} to ${decision}`);
@@ -174,17 +183,71 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     // row, and no activation email is sent for a rolled-back approval.
     let hostProfileId: string | null = null;
     let departmentUnmapped = false;
+    let shortForm: string | null = null;
+    let backfilledRoutineEntries = 0;
+    let backfilledOfferings = 0;
     if (decision === 'APPROVED') {
+      // Blank admin input falls back to the module profile's short
+      // form (owner flow: the teacher initial is what routine
+      // matching keys by, and the Assignments UI that used to set it
+      // is removed). `resolveShortForm` inside the upsert still
+      // format- and clash-checks the effective value.
+      const suppliedBlank =
+        opts.shortForm === undefined ||
+        opts.shortForm === null ||
+        (typeof opts.shortForm === 'string' && opts.shortForm.trim() === '');
       const host = await upsertHostFacultyProfile(tx, {
         facProfile: row,
         adminUserId: admin.userId,
         approvalStatus: 'APPROVED',
         reviewReason: reason,
-        shortForm: opts.shortForm,
+        shortForm: suppliedBlank ? (row.short_form ?? undefined) : opts.shortForm,
         now,
       });
       hostProfileId = host.id;
       departmentUnmapped = host.departmentUnmapped;
+      shortForm = host.shortForm ? host.shortForm.trim().toUpperCase() : null;
+      if (shortForm) {
+        // Backfill the routine linkage from the raw teacher initial,
+        // in the same transaction: entries still unlinked whose raw
+        // short form matches become this faculty member's, and
+        // offerings those entries point at (still unlinked) follow.
+        // Only when the caller is the SOLE approved holder across
+        // host + module profiles — a shared initial must never be
+        // stamped onto one of its holders (the routine read applies
+        // the same rule to the raw path). Entries already linked to
+        // someone are never stolen; removed entries are untouched.
+        const holders = await tx.all<{ user_id: string }>(
+          `SELECT user_id FROM faculty_profiles
+            WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?
+           UNION
+           SELECT user_id FROM fac_faculty_profiles
+            WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?`,
+          [shortForm, shortForm],
+        );
+        if (holders.length === 1 && String(holders[0].user_id) === String(row.user_id)) {
+          const entries = await tx.run(
+            `UPDATE routine_entries SET faculty_profile_id = ?
+              WHERE faculty_profile_id IS NULL
+                AND upper(btrim(faculty_short_form_raw)) = ?
+                AND match_status <> 'removed'`,
+            [host.id, shortForm],
+          );
+          backfilledRoutineEntries = entries.changes;
+          const offerings = await tx.run(
+            `UPDATE course_offerings SET faculty_profile_id = ?, updated_at = now()
+              WHERE faculty_profile_id IS NULL
+                AND id IN (
+                  SELECT course_offering_id FROM routine_entries
+                   WHERE faculty_profile_id = ?
+                     AND course_offering_id IS NOT NULL
+                     AND match_status <> 'removed'
+                )`,
+            [host.id, host.id],
+          );
+          backfilledOfferings = offerings.changes;
+        }
+      }
       // Reinstatement restores the preserved rows (no-op on a first
       // approval, when no assignments exist yet).
       await tx.run('UPDATE faculty_assignments SET active = true, updated_at = ? WHERE faculty_profile_id = ?', [now, host.id]);
@@ -203,9 +266,9 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     }
     // REJECTED creates no host row (§6.2): a rejected applicant never
     // reaches the host table, so there is nothing to clean up.
-    return { from: row.approval_status as string, userId: row.user_id as string, hostProfileId, departmentUnmapped };
+    return { from: row.approval_status as string, userId: row.user_id as string, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings };
   });
-  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason, hostProfileId, departmentUnmapped } });
+  await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings } });
 
   // First approval only (A9: the welcome email goes out only on the
   // first approval — a reinstatement sends nothing): the approved
@@ -246,7 +309,7 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
       emailSent = sent.emailSent;
     }
   }
-  return { profileId, approvalStatus: decision, emailSent, hostProfileId, departmentUnmapped };
+  return { profileId, approvalStatus: decision, emailSent, hostProfileId, departmentUnmapped, shortForm, backfilledRoutineEntries, backfilledOfferings };
 }
 
 /**

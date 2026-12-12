@@ -10,7 +10,7 @@
  * Stage B wires this page to /faculty/dashboard — see
  * hidden_files/stage-b-integration-notes.md.
  */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
@@ -138,38 +138,51 @@ export function GoogleCard() {
   );
 }
 
+interface DashboardClass {
+  /** Null for routine-derived classes (teacher-initial match, no course workspace). */
+  sectionCourseId: string | null;
+  startTime: string;
+  endTime: string;
+  courseCode: string;
+  courseTitle: string;
+  batch: string;
+  section: string;
+  room: string | null;
+  sessionStatus?: string | null;
+}
+
 interface DashboardData {
   weekStart: string;
   weekEnd: string;
   previousWeek: string;
   nextWeek: string;
-  todaysClasses: {
-    sectionCourseId: string;
-    startTime: string;
-    endTime: string;
-    courseCode: string;
-    batch: string;
-    section: string;
-    room: string;
-    sessionStatus?: string | null;
-  }[];
+  todaysClasses: DashboardClass[];
   upcoming: { day: string; date: string; startTime: string; courseCode: string; batch: string; section: string }[];
   days: {
     date: string;
     day: string;
     isToday: boolean;
-    classes: {
-      sectionCourseId: string;
-      startTime: string;
-      endTime: string;
-      courseCode: string;
-      courseTitle: string;
-      batch: string;
-      section: string;
-      room: string;
-      sessionStatus?: string | null;
-    }[];
+    classes: DashboardClass[];
   }[];
+  routinePublished: boolean;
+  shortForm: string | null;
+}
+
+/** A class card: workspace link when an assignment exists, else a plain card into the routine. */
+function ClassCard({ c, children }: { c: DashboardClass; children: ReactNode }) {
+  const className = "block rounded-md border border-line px-3 py-2 text-sm hover:border-line-strong";
+  if (c.sectionCourseId) {
+    return (
+      <Link to="/faculty/sections/$id" params={{ id: c.sectionCourseId }} className={className}>
+        {children}
+      </Link>
+    );
+  }
+  return (
+    <Link to="/faculty/routine" className={className}>
+      {children}
+    </Link>
+  );
 }
 
 export function FacultyDashboardPage() {
@@ -179,7 +192,10 @@ export function FacultyDashboardPage() {
     [date],
   );
   const courses = useFacultyLoad(
-    () => facultyGet<{ id: string; courseCode: string; courseTitle: string; batch: string; section: string }[]>("/faculty/courses"),
+    () =>
+      facultyGet<
+        { id: string | null; sectionCourseId: string | null; courseCode: string; courseTitle: string; batch: string; section: string }[]
+      >("/faculty/courses"),
     [],
   );
   const d = dash.data;
@@ -191,7 +207,7 @@ export function FacultyDashboardPage() {
         <PageHeader
           kicker="Faculty"
           title="My week"
-          lede={d ? `Sunday ${d.weekStart} – Thursday ${d.weekEnd}` : "Your assigned classes for the week."}
+          lede={d ? `Sunday ${d.weekStart} – Thursday ${d.weekEnd}` : "Your classes for the week."}
         />
         {google === "connected" ? (
           <p className="rounded-md border border-line bg-surface px-4 py-3 text-sm" role="status">
@@ -243,19 +259,15 @@ export function FacultyDashboardPage() {
             ) : (
               <ul className="flex flex-col gap-2">
                 {d.todaysClasses.map((c) => (
-                  <li key={c.sectionCourseId + c.startTime}>
-                    <Link
-                      to="/faculty/sections/$id"
-                      params={{ id: c.sectionCourseId }}
-                      className="block rounded-md border border-line px-3 py-2 text-sm hover:border-line-strong"
-                    >
+                  <li key={(c.sectionCourseId ?? c.courseCode) + c.startTime + c.batch + c.section}>
+                    <ClassCard c={c}>
                       <strong>
                         {c.startTime}–{c.endTime}
                       </strong>{" "}
                       {c.courseCode} · {c.batch} / {c.section}{" "}
-                      <span className="text-muted">Room {c.room}</span>{" "}
+                      {c.room ? <span className="text-muted">Room {c.room}</span> : null}{" "}
                       {c.sessionStatus === "CANCELLED" ? <Badge tone="red">Cancelled</Badge> : null}
-                    </Link>
+                    </ClassCard>
                   </li>
                 ))}
               </ul>
@@ -278,11 +290,9 @@ export function FacultyDashboardPage() {
                     <p className="text-sm text-faint">—</p>
                   ) : (
                     day.classes.map((c) => (
-                      <Link
-                        key={c.sectionCourseId + c.startTime}
-                        to="/faculty/sections/$id"
-                        params={{ id: c.sectionCourseId }}
-                        className="rounded-md border border-line px-3 py-2 text-sm hover:border-line-strong"
+                      <ClassCard
+                        key={(c.sectionCourseId ?? c.courseCode) + c.startTime + c.batch + c.section}
+                        c={c}
                       >
                         <b>{c.courseCode}</b>
                         <span className="block text-muted">{c.courseTitle}</span>
@@ -290,10 +300,11 @@ export function FacultyDashboardPage() {
                           {c.batch} · Sec {c.section}
                         </span>
                         <span className="block">
-                          {c.startTime}–{c.endTime} · {c.room}
+                          {c.startTime}–{c.endTime}
+                          {c.room ? ` · ${c.room}` : ""}
                         </span>
                         {c.sessionStatus === "CANCELLED" ? <em className="text-danger">Cancelled</em> : null}
-                      </Link>
+                      </ClassCard>
                     ))
                   )}
                 </div>
@@ -308,23 +319,50 @@ export function FacultyDashboardPage() {
           ) : courses.error ? (
             <p className="text-sm text-danger">{courses.error}</p>
           ) : !courses.data || courses.data.length === 0 ? (
-            <EmptyState title="No courses assigned yet" body="An administrator assigns courses to you. They will appear here." />
+            d && !d.routinePublished ? (
+              <EmptyState
+                title="No routine published yet"
+                body="Once the class routine is published, the classes carrying your teacher initial will appear here."
+              />
+            ) : d && !d.shortForm ? (
+              <EmptyState
+                title="Your routine short form is not set"
+                body="Your classes are matched from the published routine by your teacher initial. Ask the administrator to set your short form, and your classes will appear here."
+              />
+            ) : (
+              <EmptyState
+                title="No classes in the published routine yet"
+                body={
+                  d?.shortForm
+                    ? `No classes carrying your short form ${d.shortForm} are in the published routine yet. They will appear here once published.`
+                    : "Your classes will appear here once they are in the published routine."
+                }
+              />
+            )
           ) : (
             <div className="grid gap-3 md:grid-cols-3">
-              {courses.data.map((c) => (
-                <Link
-                  key={c.id}
-                  to="/faculty/sections/$id"
-                  params={{ id: c.id }}
-                  className="rounded-md border border-line px-4 py-3 hover:border-line-strong"
-                >
-                  <span className="block text-sm font-semibold">{c.courseCode}</span>
-                  <strong className="block">{c.courseTitle}</strong>
-                  <span className="text-sm text-muted">
-                    {c.batch} — Section {c.section}
-                  </span>
-                </Link>
-              ))}
+              {courses.data.map((c) => {
+                const card = (
+                  <>
+                    <span className="block text-sm font-semibold">{c.courseCode}</span>
+                    <strong className="block">{c.courseTitle}</strong>
+                    <span className="text-sm text-muted">
+                      {c.batch} — Section {c.section}
+                    </span>
+                  </>
+                );
+                const key = (c.id ?? c.courseCode) + c.batch + c.section;
+                const className = "rounded-md border border-line px-4 py-3 hover:border-line-strong";
+                return c.sectionCourseId ? (
+                  <Link key={key} to="/faculty/sections/$id" params={{ id: c.sectionCourseId }} className={className}>
+                    {card}
+                  </Link>
+                ) : (
+                  <Link key={key} to="/faculty/routine" className={className}>
+                    {card}
+                  </Link>
+                );
+              })}
             </div>
           )}
         </section>

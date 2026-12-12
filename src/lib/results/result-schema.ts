@@ -10,9 +10,10 @@
  *
  * The course list and the letter-grade → grade-point scale below are
  * the DOCUMENT's scale (what the printed LG/GP pairs must agree
- * with), not the CGPA policy scale in `academic_policies`: CGPA
- * stays blocked until the institution configures `grading_scale` /
- * `pass_mark` / `retake_policy` (see `cgpa.server.ts`). A future
+ * with). It coincides with the owner-directed standard 4.00 CGPA
+ * scale (2026-12-12, see `cgpa.server.ts`); the sheet itself
+ * prints no GPA/CGPA and no credits, so CGPA is calculated and
+ * labelled as such. A future
  * sheet printed under a different scale must supply its own expected
  * list to the pairing validator instead of this one.
  *

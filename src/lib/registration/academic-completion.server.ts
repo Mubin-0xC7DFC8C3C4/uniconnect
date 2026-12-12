@@ -38,13 +38,20 @@ import { withTransaction } from "./register.server.ts";
 import {
   academicSelectionJson,
   parseAcademicSelection,
+  parsePendingAcademicSelection,
   parseStoredAcademicSelection,
   validateAcademicSelection,
   type AcademicSelection,
   type AcademicSelectionResolved,
+  type PendingAcademicSelection,
 } from "./academic-options.server.ts";
 import { requireActiveStudent } from "./student-status.server.ts";
-import { createEnrollmentsForBatchSection } from "../admin/enrollments.server.ts";
+import {
+  createEnrollmentsForBatchSection,
+  ensureSelfEnrollment,
+} from "../admin/enrollments.server.ts";
+
+export type { PendingAcademicSelection };
 
 /** The stored shape: a resolved selection + its display label. */
 export type StoredAcademicSelection = AcademicSelectionResolved & {
@@ -65,6 +72,15 @@ export interface AcademicCompletionStatus {
   enrollmentCount: number;
   /** The selection already on file, if any (null for pre-0027 rows). */
   academicSelection: StoredAcademicSelection | null;
+  /**
+   * The pending free-text selection on file (collected at sign-up
+   * while nothing was configured), when it has not resolved against
+   * configured rows yet. The prompt prefills its dropdowns by
+   * matching these values once options exist ("CSE · Batch 60 ·
+   * Section A on file — confirm"), and names them in the
+   * not-set-up-yet note while nothing is seeded.
+   */
+  pendingSelection: PendingAcademicSelection | null;
 }
 
 export async function getAcademicCompletionStatusImpl(
@@ -73,6 +89,12 @@ export async function getAcademicCompletionStatusImpl(
 ): Promise<AcademicCompletionStatus> {
   const db = await resolveDb(deps);
   await requireActiveStudent(userId, db);
+  // Owner flow: department + batch + section on file auto-enrols —
+  // a student approved before the structure/routine was seeded is
+  // placed here, on first load after seeding, before the prompt
+  // decides it is needed. Unresolved/no selection is swallowed
+  // inside; the status below then reports the honest remainder.
+  await ensureSelfEnrollment(db, userId);
   const countRows = await db.query(
     `select count(*)::int as n from enrollments where student_user_id = $1`,
     [userId],
@@ -86,10 +108,14 @@ export async function getAcademicCompletionStatusImpl(
   const academicSelection = parseStoredAcademicSelection(
     requestRows[0]?.academic_selection ?? null,
   );
+  const pendingSelection = academicSelection
+    ? null
+    : parsePendingAcademicSelection(requestRows[0]?.academic_selection ?? null);
   return {
     needsCompletion: enrollmentCount === 0,
     enrollmentCount,
     academicSelection,
+    pendingSelection,
   };
 }
 
@@ -159,6 +185,8 @@ export async function submitAcademicCompletionOn(
     studentUserId: userId,
     batchId: resolved.batchId,
     sectionId: resolved.sectionId,
+    // The routine session may still be draft (see enrollments.server).
+    sessionSelection: "current_routine_or_latest",
   });
   await db.query(
     `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)

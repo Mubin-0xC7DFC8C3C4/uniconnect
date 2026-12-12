@@ -159,7 +159,9 @@ describe("sign-up values flow into published routine + results automatically (Pa
     const resultDb: ResultDb = {
       findStudentsByStudentId: async (studentId) => {
         const rows = await pg.query<{ user_id: string }>(
-          `select user_id from student_profiles where replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 order by user_id`,
+          // Active-only, mirroring createSqlResultDb (2026-12-12):
+          // the student above was activated before matching.
+          `select user_id from student_profiles where status = 'active' and replace(replace(upper(btrim(student_id)), '-', ''), ' ', '') = $1 order by user_id`,
           [normalizeStudentId(studentId)],
         );
         return rows.rows.map((r) => ({ userId: r.user_id }));
@@ -290,12 +292,14 @@ describe("sign-up values flow into published routine + results automatically (Pa
       routineDb,
       "as1",
     );
-    assert.equal(summary.matched, 1);
+    assert.equal(summary.matched, 2);
     assert.equal(summary.unknownFaculty, 1);
     assert.equal(entries[0].matchStatus, "matched");
     assert.equal(entries[0].facultyProfileId, "fp-1");
     assert.equal(entries[0].courseOfferingId, "o-ai");
-    assert.equal(entries[1].matchStatus, "unknown_faculty");
+    // Unlinked teacher initial no longer blocks (owner 2026-12-12):
+    // entry matches with the initial preserved as data.
+    assert.equal(entries[1].matchStatus, "matched");
     assert.equal(entries[1].facultyProfileId, null);
   });
 });

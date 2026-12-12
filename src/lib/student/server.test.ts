@@ -25,6 +25,7 @@ const ADMIN = "admin-1";
 const STU_A = "stu-a";
 const STU_B = "stu-b";
 const STU_SUSPENDED = "stu-s";
+const STU_PENDING_SELECTION = "stu-p";
 const NO_PROFILE = "ghost-1";
 
 let t: TestPglite;
@@ -37,11 +38,16 @@ async function seed(): Promise<void> {
       ('${STU_A}','Student A','a@e2e-test.example', true),
       ('${STU_B}','Student B','b@e2e-test.example', true),
       ('${STU_SUSPENDED}','Student S','s@e2e-test.example', true),
-      ('${NO_PROFILE}','Ghost','ghost@e2e-test.example', true);
+      ('${NO_PROFILE}','Ghost','ghost@e2e-test.example', true),
+      ('${STU_PENDING_SELECTION}','Student P','p@e2e-test.example', true);
     insert into student_profiles(user_id, full_name, phone, personal_email, university, department, batch, student_id, status)
       values ('${STU_A}','Student A','01000000001','a@e2e-test.example','Metropolitan University','CSE','60','232-115-001','active'),
              ('${STU_B}','Student B','01000000002','b@e2e-test.example','Metropolitan University','CSE','60','232-115-002','active'),
-             ('${STU_SUSPENDED}','Student S','01000000003','s@e2e-test.example','Metropolitan University','CSE','60','232-115-003','suspended');
+             ('${STU_SUSPENDED}','Student S','01000000003','s@e2e-test.example','Metropolitan University','CSE','60','232-115-003','suspended'),
+             ('${STU_PENDING_SELECTION}','Student P','01000000004','p@e2e-test.example','Metropolitan University','CSE','60','232-115-004','active');
+    insert into verification_requests(id, user_id, status, submitted_at, academic_selection) values
+      ('req-p','${STU_PENDING_SELECTION}','approved', now() - interval '2 days',
+       '{"departmentName":"CSE","batchNo":60,"sectionName":"A","pending":true}'::jsonb);
     insert into departments(id, name, code) values ('d1','Computer Science & Engineering','CSE');
     insert into programs(id, department_id, name, code) values ('p1','d1','BSc CSE','BSC-CSE');
     insert into batches(id, program_id, batch_no, name) values ('b60','p1',60,'60th');
@@ -152,6 +158,19 @@ describe("student dashboard", () => {
     assert.equal(dash.notices[0].title, "Midterm routine published");
     assert.equal(dash.events.length, 1);
     assert.equal(dash.events[0].title, "Programming contest");
+  });
+
+  it("auto-enrols from the sign-up selection on first dashboard load (routine appears)", async () => {
+    await seed();
+    const dash = await getMyDashboardImpl(STU_PENDING_SELECTION, { db });
+    assert.equal(dash.profile.enrolled, true);
+    assert.equal(dash.routine.enrolled, true);
+    assert.equal(dash.routine.entries.length, 1);
+    assert.equal(dash.courses.enrolled, true);
+    const audit = await t.pg.query<{ n: number }>(
+      `select count(*)::int as n from audit_logs where action = 'enrollment.auto_resolved' and target_user_id = '${STU_PENDING_SELECTION}'`,
+    );
+    assert.equal(audit.rows[0].n, 1);
   });
 
   it("a suspended student is refused", async () => {

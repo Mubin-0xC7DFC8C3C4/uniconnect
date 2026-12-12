@@ -20,12 +20,19 @@
  * success.
  *
  * Matching is by UNIQUE Student ID (Roll Number) only — never by name.
- * Ambiguous / unknown / duplicate records are never auto-published:
- * `publishResults` refuses while any stored record is not `matched`.
- * A retake is a NEW `attempt_no` row, never an overwrite; the DB
- * unique index is the backstop. CGPA finalisation is BLOCKED until
- * `grading_scale` + `pass_mark` + `retake_policy` are all configured
- * in `academic_policies` — no values are invented here.
+ * Courses printed on the sheet auto-create (guarded, see
+ * `../academic/course.server.ts`); records match only ACTIVE
+ * students, and a record for a not-yet-registered student stays
+ * pending/invisible and auto-links on activation
+ * (`./auto-link.server.ts`). Publishing is partial + delta: only
+ * `matched` records publish, non-matched records stay pending and
+ * unpublished, and publishing again releases whatever has matched
+ * since. Ambiguous / inconsistent / duplicate records are never
+ * auto-published. A retake is a NEW `attempt_no` row, never an
+ * overwrite; the DB unique index is the backstop. The parser reads
+ * no printed GPA/CGPA; CGPA is calculated on the owner-directed
+ * standard 4.00 scale (2026-12-12, see `cgpa.server.ts`) over
+ * courses whose credit the Admin has set — no credit is invented.
  */
 import { randomUUID } from "node:crypto";
 import { withTransaction } from "../registration/register.server.ts";
@@ -76,6 +83,13 @@ import {
   type ResultPublishAccounting,
 } from "../publish-accounting.ts";
 import { maybeActivateSession } from "../academic/session.server.ts";
+import { findOrCreateCourses } from "../academic/course.server.ts";
+import {
+  rematchPendingResultsForUpload,
+  type RematchPendingSummary,
+} from "./auto-link.server.ts";
+
+export type { RematchPendingSummary };
 
 export type { DbPort };
 
@@ -276,49 +290,51 @@ async function storeMatchedRecords(
   sessionId: string | null,
   pageNo: number,
 ): Promise<void> {
-  // The unique index on (student, course, semester, session, attempt_no)
-  // is NULLS NOT DISTINCT, so two unmatched records (null student and/or
-  // null course) would collide at attempt 1. Park null-keyed records at
-  // distinct attempt numbers (>= 1000), continuing from the highest
-  // attempt already stored for this upload so later pages never
-  // re-use a number; correction resets a record to attempt 1 once it
-  // matches (see correctResultRecordImpl). A parked number is never
-  // published — publish requires status `matched`.
+  // Parking (owner directive 2026-12-12): EVERY non-matched record
+  // is stored at a parked attempt number >= 1001, continuing above
+  // the highest parked number already stored for this upload (so
+  // later pages never re-use a number) and above every attempt of
+  // its own identity. The unique index on (student, course,
+  // semester, session, attempt type, attempt_no) is NULLS NOT
+  // DISTINCT, so two pending records with null keys would collide
+  // at attempt 1 — and a pending record must never occupy attempt 1
+  // either: that slot belongs to the clean record that auto-link /
+  // re-match / correction will produce. A parked number is never
+  // published (publish flips only `matched` records); resolving a
+  // record renumbers it to attempt 1 (or the next free real attempt
+  // for a confirmed retake / duplicate).
   const baseRows = await db.query(
-    `select coalesce(max(attempt_no), 1000)::int as max_no from result_records where result_upload_id = $1`,
+    `select coalesce(max(attempt_no), 1000)::int as max_no from result_records
+      where result_upload_id = $1 and match_status <> 'matched'`,
     [uploadId],
   );
-  let nullKeySeq = Number(baseRows[0]?.max_no ?? 1000);
+  let parkSeq = Math.max(1000, Number(baseRows[0]?.max_no ?? 1000));
   for (const r of records) {
-    if (r.studentUserId === null || r.courseId === null) {
-      nullKeySeq += 1;
-    }
-    // A `duplicate` record cannot be stored at attempt 1: the DB unique
-    // index on (student, course, semester, session, attempt_no) would
-    // collide with the attempt that already exists. Park it at the next
-    // free attempt number with status `duplicate` — it stays unpublished
-    // until Admin confirms it as a retake or corrects it away.
     let attemptNo = r.attemptNo;
-    let matchStatus = r.matchStatus;
     let matchNotes = r.matchNotes;
-    if (r.studentUserId === null || r.courseId === null) {
-      attemptNo = nullKeySeq;
-    } else if (matchStatus === "duplicate") {
-      // D1: the parking scope includes the attempt TYPE — a duplicate
-      // Regular attempt parks after the highest REGULAR attempt, and
-      // a duplicate Retake after the highest RETAKE attempt. A
-      // Regular attempt 1 never blocks a Retake attempt 1.
-      const maxRows = await db.query(
-        `select coalesce(max(attempt_no), 0)::int as max_no from result_records
-          where student_user_id = $1 and course_id = $2
-            and semester_id is not distinct from $3
-            and academic_session_id is not distinct from $4
-            and status = $5`,
-        [r.studentUserId, r.courseId, semesterId, sessionId, r.status],
-      );
-      const maxNo = Number(maxRows[0]?.max_no ?? 0);
-      attemptNo = maxNo + 1;
-      matchNotes = `${matchNotes ?? ""} Stored as attempt ${attemptNo} pending Admin confirmation as a retake.`.trim();
+    if (r.matchStatus !== "matched") {
+      parkSeq += 1;
+      attemptNo = parkSeq;
+      if (r.studentUserId !== null && r.courseId !== null) {
+        // Next-free for this identity too: a parked record from an
+        // earlier upload may already hold a higher number.
+        const maxRows = await db.query(
+          `select coalesce(max(attempt_no), 0)::int as max_no from result_records
+            where student_user_id = $1 and course_id = $2
+              and semester_id is not distinct from $3
+              and academic_session_id is not distinct from $4
+              and status = $5`,
+          [r.studentUserId, r.courseId, semesterId, sessionId, r.status],
+        );
+        const identityMax = Number(maxRows[0]?.max_no ?? 0);
+        if (identityMax >= attemptNo) {
+          attemptNo = identityMax + 1;
+          parkSeq = attemptNo;
+        }
+      }
+      if (r.matchStatus === "duplicate") {
+        matchNotes = `${matchNotes ?? ""} Stored parked pending Admin confirmation as a retake.`.trim();
+      }
     }
     await db.query(
       `insert into result_records
@@ -342,7 +358,7 @@ async function storeMatchedRecords(
         sessionId,
         attemptNo,
         r.ocrConfidence,
-        matchStatus,
+        r.matchStatus,
         matchNotes,
         pageNo,
       ],
@@ -416,13 +432,71 @@ export async function runResultExtraction(
       // per-page course lists in memory so the odd/even pairing +
       // course-schema report can be computed once all pages are in.
       // Nothing here is published — the report lands in
-      // `extraction_summary` for the Admin preview, and publication
-      // still requires every stored record to be `matched`.
+      // `extraction_summary` for the Admin preview. Publication is
+      // partial: only `matched` records publish, the rest stay
+      // pending (unknown students auto-link on activation).
       const allExtracted: ExtractedResultRecord[] = [];
       const coursesByPage: Record<number, string[]> = {};
       coursesByPage[1] = first.courses.map((c) => c.code);
-      const matchAndStore = async (recs: ExtractedResultRecord[], pageNo: number) => {
+      // Course auto-seeding (owner directive 2026-12-12): the
+      // courses printed on each page are find-or-created BEFORE that
+      // page is matched, so records link to real course rows without
+      // anyone pre-creating the academic structure. Guarded (see
+      // course.server.ts): reference-sheet codes/titles are
+      // official-only, other sheets need a printed title, and an
+      // existing course is never overwritten. Creations are audited
+      // per page and accumulated into the extraction summary.
+      const coursesAutoCreated: string[] = [];
+      const uploadedBy = String(upload.uploaded_by ?? "") || null;
+      const seedPageCourses = async (
+        pageCourses: { code: string; title: string }[],
+        pageNo: number,
+      ) => {
+        // Also seed from the records themselves: a page whose header
+        // course list OCR missed a column still carries code+title
+        // on every record of that column.
+        const { created } = await findOrCreateCourses(db, pageCourses, {
+          referenceExamination: isReferenceExamination(
+            header.examination,
+            header.yearTerm,
+          ),
+        });
+        if (created.length > 0) {
+          for (const c of created) {
+            if (!coursesAutoCreated.includes(c.code)) coursesAutoCreated.push(c.code);
+          }
+          await db.query(
+            `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+             values ($1, 'results.courses_auto_created', null, 'result_upload', $2, $3::jsonb, now())`,
+            [
+              uploadedBy,
+              uploadId,
+              JSON.stringify({
+                count: created.length,
+                codes: created.map((c) => c.code),
+                page: pageNo,
+                source: "extraction",
+              }),
+            ],
+          );
+        }
+      };
+      const matchAndStore = async (
+        recs: ExtractedResultRecord[],
+        pageNo: number,
+        pageCourses: { code: string; title: string }[],
+      ) => {
         allExtracted.push(...recs);
+        const seedInputs = [...pageCourses];
+        const seenCodes = new Set(seedInputs.map((c) => c.code.trim().toUpperCase()));
+        for (const r of recs) {
+          const code = (r.courseCodeRaw ?? "").trim().toUpperCase();
+          if (code && !seenCodes.has(code)) {
+            seenCodes.add(code);
+            seedInputs.push({ code: r.courseCodeRaw, title: r.courseTitleRaw });
+          }
+        }
+        await seedPageCourses(seedInputs, pageNo);
         const { records } = await matchResultRecords(recs, resultDb, {
           semesterId,
           academicSessionId: sessionId,
@@ -433,7 +507,7 @@ export async function runResultExtraction(
         recordsSoFar += records.length;
         return records;
       };
-      await matchAndStore(first.records, 1);
+      await matchAndStore(first.records, 1, first.courses);
       await db.query(
         `update result_uploads set extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
         [
@@ -447,6 +521,7 @@ export async function runResultExtraction(
             header,
             courses,
             warnings,
+            coursesAutoCreated,
           }),
         ],
       );
@@ -456,7 +531,7 @@ export async function runResultExtraction(
         coursesByPage[page] = pageRes.courses.map((c) => c.code);
         if (!header.programme && pageRes.header.programme) header = pageRes.header;
         if (courses.length === 0) courses = pageRes.courses;
-        await matchAndStore(pageRes.records, page);
+        await matchAndStore(pageRes.records, page, pageRes.courses);
         await db.query(
           `update result_uploads set extraction_summary = $2::jsonb, updated_at = now() where id = $1`,
           [
@@ -470,6 +545,7 @@ export async function runResultExtraction(
               header,
               courses,
               warnings,
+              coursesAutoCreated,
             }),
           ],
         );
@@ -524,7 +600,11 @@ export async function runResultExtraction(
             warnings,
             byStatus,
             pairing,
-            publishable: recordsSoFar > 0 && (byStatus.matched ?? 0) === recordsSoFar,
+            coursesAutoCreated,
+            // Partial publish: any matched record is publishable
+            // (the pair gate in the preview/publish path is the
+            // authoritative check); pending records never block.
+            publishable: (byStatus.matched ?? 0) > 0,
           }),
         ],
       );
@@ -717,7 +797,10 @@ export async function getResultUploadImpl(
   }
   const liveRecords = records.filter((r) => !r.isVoided);
   validation.total = liveRecords.length;
-  validation.publishable = liveRecords.length > 0 && validation.matched === liveRecords.length;
+  // Partial publish (owner directive 2026-12-12): publishable means
+  // at least one matched record is ready and the pair gate passes
+  // (set from the accounting below) — pending records never block.
+  validation.publishable = false;
   // Publication readiness (Phase 2D): student-level counts the
   // record table alone does not show, plus the pairing report the
   // extraction stored in `extraction_summary` (null for uploads
@@ -765,9 +848,14 @@ export async function getResultUploadImpl(
     [uploadId],
   );
   const policyRows = await db.query(
-    `select key from academic_policies where key in ('grading_scale','pass_mark','retake_policy')`,
+    `select key, value from academic_policies where key in ('grading_scale','pass_mark','retake_policy')`,
   );
-  const have = new Set(policyRows.map((r) => String(r.key)));
+  // Owner ruling 2026-12-12: the standard 4.00 scale is the default
+  // policy, so nothing is "missing" unless a configured policy is
+  // malformed (parsePolicies fails closed only then).
+  const policies = parsePolicies(
+    policyRows.map((r) => ({ key: String(r.key), value: r.value as unknown })),
+  );
   // Part 3: completeness accounting over ALL stored rows (live +
   // voided), with the live pair-gate blockers counted alongside —
   // the invariant total = published + ready + pending + voided is
@@ -784,6 +872,11 @@ export async function getResultUploadImpl(
       missingCourseCells: pairing ? pairing.missingCourseCells : null,
     },
   );
+  // validation.publishable = something is ready; the accounting's
+  // publishable additionally requires the pair gate to pass (the
+  // publish path checks the pair gate itself for the detailed
+  // blocker list + audit).
+  validation.publishable = accounting.ready > 0;
   return {
     upload,
     records,
@@ -797,9 +890,7 @@ export async function getResultUploadImpl(
       publishedBy: (p.published_by as string | null) ?? null,
       isCurrent: p.is_current === true,
     })),
-    policiesMissing: ["grading_scale", "pass_mark", "retake_policy"].filter(
-      (k) => !have.has(k),
-    ),
+    policiesMissing: policies.missing,
   };
 }
 
@@ -929,7 +1020,48 @@ export async function correctResultRecordImpl(
       matchNotes: `${matched.matchNotes ?? ""} Stored as attempt ${attemptNo} pending Admin confirmation as a retake.`.trim(),
     };
   }
+  if (matched.matchStatus !== "matched" && matched.matchStatus !== "duplicate") {
+    // Park every other non-matched outcome at >= 1001 / next-free
+    // (same rule as extraction storage): a corrected record that
+    // now carries both ids must not collide with — or occupy —
+    // attempt 1 while it is still pending.
+    const parkRows = await db.query(
+      `select coalesce(max(attempt_no), 1000)::int as max_no from result_records
+        where result_upload_id = $1 and match_status <> 'matched' and id <> $2`,
+      [String(row.result_upload_id), input.recordId],
+    );
+    let parked = Math.max(1001, (toNum(parkRows[0]?.max_no) ?? 1000) + 1);
+    if (matched.studentUserId && matched.courseId) {
+      const idRows = await db.query(
+        `select coalesce(max(attempt_no), 0)::int as max_no from result_records
+          where student_user_id = $1 and course_id = $2
+            and semester_id is not distinct from $3
+            and academic_session_id is not distinct from $4
+            and status = $5 and id <> $6`,
+        [matched.studentUserId, matched.courseId, semesterId, sessionId, matched.status, input.recordId],
+      );
+      parked = Math.max(parked, (toNum(idRows[0]?.max_no) ?? 0) + 1);
+    }
+    // Keep an already-parked number when it cannot collide.
+    attemptNo = attemptNo >= 1001 && attemptNo >= parked - 1 ? attemptNo : parked;
+    if (attemptNo < 1001) attemptNo = parked;
+  }
   if (input.confirmRetake && matched.matchStatus === "duplicate") {
+    // Confirming a retake renumbers a parked duplicate (>= 1001)
+    // to the next free REAL attempt number for its identity.
+    if (attemptNo >= 1001 && matched.studentUserId && matched.courseId) {
+      const takenRows = await db.query(
+        `select attempt_no from result_records
+          where student_user_id = $1 and course_id = $2
+            and semester_id is not distinct from $3
+            and academic_session_id is not distinct from $4
+            and status = $5 and id <> $6`,
+        [matched.studentUserId, matched.courseId, semesterId, sessionId, matched.status, input.recordId],
+      );
+      const taken = new Set(takenRows.map((r) => toNum(r.attempt_no) ?? 0));
+      attemptNo = 1;
+      while (taken.has(attemptNo)) attemptNo += 1;
+    }
     matched = { ...matched, matchStatus: "matched", attemptNo, matchNotes: `confirmed retake — new attempt ${attemptNo}` };
   }
   const reason = (input.reason ?? "").trim();
@@ -1074,11 +1206,18 @@ export async function voidResultRecordImpl(
 }
 
 /**
- * Publish: refuses while any stored record is not `matched` — ambiguous
- * records (17/52 on page 1 of the supplied PDF) and the record with no
- * letter grade must be corrected or confirmed first. Published records
- * are flagged `is_published`; a new `result_publications` row becomes
- * current for the session+semester. Previous semesters are untouched.
+ * Publish (partial + delta, owner directive 2026-12-12): only
+ * `matched`, unpublished records flip to `is_published`. Every
+ * non-matched record is non-blocking pending — it stays unpublished
+ * and invisible (`unknown_student` auto-links on activation; the
+ * rest wait for Admin correction / re-match). Publishing an
+ * already-published upload again is a DELTA publish releasing
+ * whatever has matched since; `ALREADY_PUBLISHED` is reported only
+ * when nothing is ready. Blockers are exactly: reading still
+ * processing/failed, no derived session/semester, zero ready
+ * records, the page-pair gate, and the D7 same-identity guard. A
+ * new `result_publications` row becomes current for the
+ * session+semester. Previous semesters are untouched.
  *
  * NO SUPERSESSION ON PUBLISH (D1 + D7, Owner Decision Resolution
  * 2026-12-11): publishing a new attempt never demotes an older
@@ -1101,8 +1240,11 @@ export async function voidResultRecordImpl(
  * `FOR UPDATE` + in-transaction status re-check + validation reads
  * on the transaction). A failure anywhere rolls every write back: no
  * partial publication, and a concurrent second publish blocks on the
- * lock, then reports `ALREADY_PUBLISHED`. Notifications still run
- * AFTER the transaction commits, best-effort.
+ * lock, then either delta-publishes newly matched records or
+ * reports `ALREADY_PUBLISHED` when nothing is ready. Notifications
+ * still run AFTER the transaction commits, best-effort (the
+ * notification dedup key is the upload, so a delta publish notifies
+ * newly matched students without re-notifying earlier ones).
  *
  * CGPA staleness on replacement lives in `approveReplacementImpl`
  * (D7): a replacement approval marks the affected student's
@@ -1118,18 +1260,16 @@ export async function publishResultsImpl(
   const runTx = deps.tx ?? withTransaction;
   const result = await runTx(async (txDb) => {
     // Serialize concurrent publishes of the same upload and make the
-    // status check see the committed state: a second publish blocks
-    // on this lock, then finds `published` and reports
-    // ALREADY_PUBLISHED. A missing upload is a 404 here, before any
-    // validation read.
+    // status check see the committed state. A missing upload is a
+    // 404 here, before any validation read. An already-published
+    // upload is NOT refused here: it may delta-publish newly
+    // matched records (checked below, once readiness is known).
     const locked = await txDb.query(
       `select status from result_uploads where id = $1 for update`,
       [uploadId],
     );
     if (!locked[0]) throw new Error("NOT_FOUND: result upload not found.");
-    if (String(locked[0].status) === "published") {
-      throw new Error("ALREADY_PUBLISHED: this upload is already published.");
-    }
+    const alreadyPublished = String(locked[0].status) === "published";
     // Validation reads run on the same transaction, so the guard and
     // the writes see one consistent snapshot (a correction landing
     // mid-publish cannot slip between the check and the flip).
@@ -1174,6 +1314,16 @@ export async function publishResultsImpl(
       return blocked(["No academic session and semester were derived from this result PDF — the reading must determine them from the PDF header before publishing results."]);
     }
     if (!validation.publishable) {
+      // Delta rule: an already-published upload with nothing ready
+      // is ALREADY_PUBLISHED (a plain re-click), not a blocked
+      // publish. With ready records it proceeds below. A pair-gate
+      // block on a published upload with ready records still
+      // reports as blocked, with the accounting.
+      if (alreadyPublished && preview.accounting.ready === 0) {
+        throw new Error(
+          "ALREADY_PUBLISHED: this upload is already published and no newly matched records are ready to release.",
+        );
+      }
       return blocked([]);
     }
     // D7 guard: a record in this upload must never silently replace
@@ -1194,6 +1344,7 @@ export async function publishResultsImpl(
          and old.status = nw.status
          and old.attempt_no = nw.attempt_no
        where nw.result_upload_id = $1 and not nw.is_voided
+         and nw.match_status = 'matched' and not nw.is_published
          and old.is_published and old.result_upload_id <> $1
        limit 1`,
       [uploadId],
@@ -1203,8 +1354,8 @@ export async function publishResultsImpl(
         "This upload contains a record for an attempt that is already published — a published result can only be replaced through the replacement-approval flow (request a replacement for the published record and wait for Super Admin approval).",
       ]);
     }
-    // CB-2 / 0031 pair gate (in-transaction, after the
-    // all-`matched` gate): duplicates / unknowns / a roll split
+    // CB-2 / 0031 pair gate (in-transaction): duplicate keys /
+    // unknown course codes / a roll split
     // across two pairs / a truncated pair without an override all
     // block; a misaligned pair needs a per-pair audited override.
     // Pre-0031 uploads have no pair rows and pass trivially.
@@ -1243,13 +1394,18 @@ export async function publishResultsImpl(
         where academic_session_id = $1 and semester_id is not distinct from $2`,
       [upload.academicSessionId, upload.semesterId, newPublicationId],
     );
-    // 0032: voided records are never published, even if they were
-    // matched before voiding.
-    await txDb.query(
+    // Partial/delta flip: ONLY matched, not-yet-published records
+    // publish. Pending records (unknown student, ambiguous,
+    // inconsistent, duplicate, …) and voided records stay
+    // unpublished and invisible.
+    const flipped = await txDb.query(
       `update result_records set is_published = true, published_at = now(), updated_at = now()
-        where result_upload_id = $1 and not is_voided`,
+        where result_upload_id = $1 and not is_voided
+          and match_status = 'matched' and not is_published
+        returning id`,
       [uploadId],
     );
+    const publishedNow = flipped.length;
     await txDb.query(
       `update result_uploads set status = 'published', published_at = now(), published_by = $2, updated_at = now() where id = $1`,
       [uploadId, adminUserId],
@@ -1260,12 +1416,9 @@ export async function publishResultsImpl(
     // replacement never changes session status, and a publication
     // never deactivates anything.
     const activation = await maybeActivateSession(txDb, upload.academicSessionId);
-    // 0032: the published count is live records only — voided
-    // records are kept for audit but never published.
-    const liveCount = records.filter((r) => !r.isVoided).length;
-    // Part 3: the success accounting is the preview accounting with
-    // every ready record moved to published — it still adds up to
-    // the same total, including any voided records.
+    // The success accounting is the preview accounting with every
+    // ready record moved to published — pending and voided records
+    // stay in their buckets, and the total still adds up.
     const accounting = markResultsPublished(preview.accounting);
     await txDb.query(
       `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
@@ -1274,7 +1427,8 @@ export async function publishResultsImpl(
         adminUserId,
         uploadId,
         JSON.stringify({
-          records: liveCount,
+          records: publishedNow,
+          delta: alreadyPublished,
           sessionId: upload.academicSessionId,
           semesterId: upload.semesterId,
           sessionActivated: activation.activated,
@@ -1293,7 +1447,13 @@ export async function publishResultsImpl(
     const publishedStudentIds = [
       ...new Set(
         records
-          .filter((r) => !r.isVoided && r.studentUserId)
+          .filter(
+            (r) =>
+              !r.isVoided &&
+              !r.isPublished &&
+              r.matchStatus === "matched" &&
+              r.studentUserId,
+          )
           .map((r) => r.studentUserId as string),
       ),
     ];
@@ -1326,7 +1486,7 @@ export async function publishResultsImpl(
       }
     }
     return {
-      published: liveCount,
+      published: publishedNow,
       supersededPairs: [] as { studentUserId: string; courseId: string }[],
       supersededCount: 0,
       staleCgpaCount: staleCgpa,
@@ -1403,17 +1563,21 @@ export async function publishResultsImpl(
 }
 
 /**
- * Finalise CGPA for one session+semester from the PUBLISHED records.
- * BLOCKED until grading_scale + pass_mark + retake_policy are all
- * configured — the error names the missing policies. Failing grades
- * stay in history and do not count as completed credit (the policy's
- * passing grades decide); retakes count per the policy.
+ * Finalise CGPA for one session+semester from the PUBLISHED records
+ * on the owner-directed standard 4.00 scale (2026-12-12; a
+ * configured policy wins, a malformed one fails closed). Effective
+ * result per course = latest attempt (retake/supplementary updates
+ * it, history preserved); F credit stays in the attempted
+ * denominator at 0 points and does not count as completed.
+ * Records whose course credit is not set yet are excluded and
+ * counted (`skippedNoCredit`) — a credit is never invented; the
+ * Admin sets credits in Academic management and re-finalises.
  */
 export async function finalizeCgpaImpl(
   adminUserId: string,
   input: { academicSessionId: string; semesterId: string },
   deps: ResultAdminDeps = {},
-): Promise<{ students: number; finalized: number }> {
+): Promise<{ students: number; finalized: number; skippedNoCredit: number }> {
   const db = await resolveDb(deps);
   await requireAdmin(db, adminUserId);
   const policyRows = await db.query(
@@ -1424,15 +1588,18 @@ export async function finalizeCgpaImpl(
   );
   if (!policies.gradingScale || policies.missing.length > 0) {
     throw new Error(
-      `CGPA_BLOCKED: CGPA finalisation is blocked until the grading policies are configured — missing: ${policies.missing.join(", ")}. Configure them in Academic management before finalising.`,
+      `CGPA_BLOCKED: the configured grading policy is malformed — ${policies.missing.join(", ")}. Fix it in Academic management before finalising.`,
     );
   }
   const rows = await db.query(
-    `select rr.student_user_id, rr.course_id, c.credit, rr.letter_grade, rr.grade_point, rr.attempt_no
+    `select rr.student_user_id, rr.course_id, c.credit, rr.letter_grade, rr.grade_point,
+            rr.attempt_no, rr.status, rr.published_at, rr.created_at
      from result_records rr
      left join courses c on c.id = rr.course_id
      where rr.academic_session_id = $1 and rr.semester_id is not distinct from $2
-       and rr.is_published and rr.student_user_id is not null and rr.course_id is not null`,
+       and rr.is_published and not rr.is_voided
+       and rr.student_user_id is not null and rr.course_id is not null
+     order by rr.published_at nulls first, rr.created_at`,
     [input.academicSessionId, input.semesterId],
   );
   const byStudent = new Map<string, typeof rows>();
@@ -1443,15 +1610,24 @@ export async function finalizeCgpaImpl(
     byStudent.set(key, list);
   }
   let finalized = 0;
+  let skippedNoCredit = 0;
   for (const [studentUserId, list] of byStudent) {
+    // Known-credit records only; sequence = publication order so a
+    // Retake attempt 1 correctly supersedes a Regular attempt 1 as
+    // the effective result (attempt numbers alone cannot order
+    // different attempt types).
+    const known = list.filter((r) => (toNum(r.credit) ?? 0) > 0);
+    skippedNoCredit += list.length - known.length;
+    if (known.length === 0) continue;
     const result = computeCgpa(
-      list.map((r) => ({
+      known.map((r, i) => ({
         studentUserId,
         courseId: String(r.course_id),
         credit: toNum(r.credit) ?? 0,
         letterGrade: (r.letter_grade as string | null) ?? null,
         gradePoint: toNum(r.grade_point),
         attemptNo: toNum(r.attempt_no) ?? 1,
+        sequence: i,
       })),
       policies.gradingScale,
     );
@@ -1486,10 +1662,15 @@ export async function finalizeCgpaImpl(
     [
       adminUserId,
       input.academicSessionId,
-      JSON.stringify({ semesterId: input.semesterId, students: finalized }),
+      JSON.stringify({
+        semesterId: input.semesterId,
+        students: finalized,
+        skippedNoCredit,
+        usingStandardDefaults: policies.usingStandardDefaults,
+      }),
     ],
   );
-  return { students: byStudent.size, finalized };
+  return { students: byStudent.size, finalized, skippedNoCredit };
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,39 +2219,54 @@ export async function rematchResultRecordImpl(
 }
 
 /**
- * Re-match every skipped (`invalid_course`) record of one upload in
- * place. Records whose course still does not exist stay skipped —
- * they are counted, not failed — so a partial recovery never aborts
- * the batch. Reprocessing cannot duplicate a publication: each row
- * is updated in place and the unique identity key is the backstop.
+ * Generalised re-match of one upload's pending records ("Re-match
+ * pending", owner directive 2026-12-12): `unknown_student` +
+ * `invalid_course` records are fully re-resolved in ONE
+ * transaction — courses auto-create from the raw printed
+ * code/title, students match by ID against active profiles, grade
+ * pairs re-validate — and `inconsistent` records get their
+ * resolved ids filled without a status change. This is how an
+ * upload extracted before auto-seeding (e.g. the existing
+ * 877-record upload) seeds itself without re-upload or re-OCR.
+ * Ambiguous / duplicate / wrong-semester / missing-field records
+ * are never touched; corrections and voids are preserved; matched
+ * records on a published upload stay ready for a delta publish.
+ */
+export async function rematchPendingRecordsImpl(
+  adminUserId: string,
+  input: { uploadId: string },
+  deps: ResultAdminDeps = {},
+): Promise<RematchPendingSummary> {
+  const db = await resolveDb(deps);
+  await requireAdmin(db, adminUserId);
+  const upload = await loadUpload(db, input.uploadId);
+  const status = String(upload.status);
+  if (status === "processing" || status === "failed") {
+    throw new Error(
+      `INVALID_STATUS: pending records can only be re-matched after reading has finished (current: ${status}).`,
+    );
+  }
+  const runTx = deps.tx ?? withTransaction;
+  return runTx((txDb) =>
+    rematchPendingResultsForUpload(txDb, input.uploadId, adminUserId),
+  );
+}
+
+/**
+ * Back-compatible bulk re-match entry point (D4): now delegates to
+ * the generalised pending re-match above, so skipped
+ * (`invalid_course`) records recover through the same guarded
+ * course auto-create as every other pending record.
  */
 export async function rematchSkippedRecordsImpl(
   adminUserId: string,
   input: { uploadId: string },
   deps: ResultAdminDeps = {},
 ): Promise<{ rematched: number; matched: number; stillSkipped: number }> {
-  const db = await resolveDb(deps);
-  await requireAdmin(db, adminUserId);
-  const rows = await db.query(
-    `select id from result_records
-      where result_upload_id = $1 and match_status = 'invalid_course'
-        and not is_voided and not is_published`,
-    [input.uploadId],
-  );
-  let matched = 0;
-  let stillSkipped = 0;
-  for (const row of rows) {
-    try {
-      const res = await rematchResultRecordImpl(
-        adminUserId,
-        { recordId: String(row.id) },
-        deps,
-      );
-      if (res.matchStatus === "matched") matched += 1;
-      else stillSkipped += 1;
-    } catch {
-      stillSkipped += 1;
-    }
-  }
-  return { rematched: rows.length, matched, stillSkipped };
+  const summary = await rematchPendingRecordsImpl(adminUserId, input, deps);
+  return {
+    rematched: summary.considered,
+    matched: summary.matched,
+    stillSkipped: summary.considered - summary.matched,
+  };
 }

@@ -78,6 +78,36 @@ export interface AcademicOptions {
   programs: AcademicProgramOption[];
   batches: AcademicBatchOption[];
   sections: AcademicSectionOption[];
+  /**
+   * True only when at least one COMPLETE department → programme →
+   * batch → section chain exists, so the dependent dropdowns can
+   * actually be completed. A partial seed (e.g. departments with no
+   * batches, or batches with no sections) is NOT configured: the
+   * sign-up form and the completion prompt must fall back to the
+   * free-text / "not set up yet" path instead of offering a dead
+   * dropdown that can never submit. Once the structure is seeded the
+   * note disappears and the dropdowns take over.
+   */
+  configured: boolean;
+}
+
+/**
+ * The `configured` predicate over already-read option lists: some
+ * section whose batch's programme belongs to a listed department.
+ * Pure, so the partial-seed cases are unit-testable without a DB.
+ */
+export function isAcademicConfigured(
+  options: Pick<AcademicOptions, "departments" | "programs" | "batches" | "sections">,
+): boolean {
+  const departmentIds = new Set(options.departments.map((d) => d.id));
+  const programDepartment = new Map(options.programs.map((p) => [p.id, p.departmentId]));
+  const batchProgram = new Map(options.batches.map((b) => [b.id, b.programId]));
+  return options.sections.some((section) => {
+    const programId = batchProgram.get(section.batchId);
+    if (!programId) return false;
+    const departmentId = programDepartment.get(programId);
+    return departmentId !== undefined && departmentIds.has(departmentId);
+  });
 }
 
 /**
@@ -124,7 +154,7 @@ export async function getAcademicOptions(
       `select id, batch_id, name from sections order by name`,
     ),
   ]);
-  return {
+  const options = {
     departments: departments.map((d) => ({ id: String(d.id), name: String(d.name), code: String(d.code) })),
     programs: programs.map((p) => ({ id: String(p.id), departmentId: String(p.department_id), name: String(p.name), code: String(p.code) })),
     batches: batches.map((b) => ({
@@ -135,6 +165,7 @@ export async function getAcademicOptions(
     })),
     sections: sections.map((s) => ({ id: String(s.id), batchId: String(s.batch_id), name: String(s.name) })),
   };
+  return { ...options, configured: isAcademicConfigured(options) };
 }
 
 export interface AcademicSelection {

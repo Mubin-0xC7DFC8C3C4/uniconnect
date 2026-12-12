@@ -174,8 +174,8 @@ describe("result matching (synthetic PGLite)", () => {
        insert into courses(id,code,title,short_form,credit) values('c1','CSE-238','Microprocessor and Interfacing Lab','MP Lab','1.5');
        insert into "user"(id,name,email,"emailVerified") values('stu-1','Student One','student1@e2e-test.example',true);
        insert into "user"(id,name,email,"emailVerified") values('admin-1','Test Admin','admin@e2e-test.example',true);
-       insert into student_profiles(user_id,full_name,phone,personal_email,student_id)
-         values('stu-1','Student One','01000000001','student1@e2e-test.example','222-115-068')`,
+       insert into student_profiles(user_id,full_name,phone,personal_email,student_id,status)
+         values('stu-1','Student One','01000000001','student1@e2e-test.example','222-115-068','active')`,
     );
   });
 
@@ -235,16 +235,23 @@ describe("result matching (synthetic PGLite)", () => {
 });
 
 describe("CGPA (synthetic)", () => {
-  it("is blocked without a configured policy; malformed policy fails closed", () => {
+  it("absent policy uses the standard 4.00 scale; malformed configured policy fails closed", () => {
     const empty = parsePolicies([]);
-    assert.deepEqual(empty.missing, ["grading_scale", "pass_mark", "retake_policy"]);
-    assert.equal(empty.gradingScale, null);
-    assert.throws(
-      () => computeCgpa([{ studentUserId: "u", courseId: "c", credit: 3, letterGrade: "A", gradePoint: 3.75, attemptNo: 1 }], empty.gradingScale as never),
-      /not configured/,
+    assert.deepEqual(empty.missing, []);
+    assert.equal(empty.usingStandardDefaults, true);
+    assert.ok(empty.gradingScale);
+    assert.equal(empty.gradingScale.retake, "latest");
+    assert.deepEqual(
+      empty.gradingScale.scale.map((e) => [e.grade, e.point]),
+      [["A+", 4], ["A", 3.75], ["A-", 3.5], ["B+", 3.25], ["B", 3], ["B-", 2.75], ["C+", 2.5], ["C", 2.25], ["D", 2], ["F", 0]],
     );
     const malformed = parsePolicies([{ key: "grading_scale", value: { scale: [] } }]);
+    assert.equal(malformed.gradingScale, null);
     assert.ok(malformed.missing.some((m) => m.startsWith("grading_scale")));
+    assert.throws(
+      () => computeCgpa([{ studentUserId: "u", courseId: "c", credit: 3, letterGrade: "A", gradePoint: 3.75, attemptNo: 1 }], malformed.gradingScale as never),
+      /malformed/,
+    );
   });
 
   it("F counts as attempted credit (0 points) but NOT completed credit", () => {

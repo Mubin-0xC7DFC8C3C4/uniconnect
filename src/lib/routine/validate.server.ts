@@ -7,7 +7,11 @@
  *   - overlaps: same room+day+slot, same batch+day+slot (beyond the
  *     duplicate case), same faculty+day+slot
  *   - invalid times: end <= start, malformed HH:MM
- *   - missing batch/section, unknown course/faculty (from matching)
+ *   - missing batch/section, unknown course (from matching)
+ *   - teacher not linked yet / ambiguous teacher initial: WARNINGS
+ *     only (owner directive 2026-12-12) — they never block
+ *     publishing; the matcher no longer produces those statuses, so
+ *     they only surface on rows stored before the directive
  *   - conflicts: same offering scheduled twice at different rooms/times
  *     is left to the duplicate/overlap checks; a "conflict" issue is
  *     raised when one entry carries two different resolved identities.
@@ -93,8 +97,8 @@ const ISSUE_TYPE_LABELS: Record<RoutineIssue["type"], string> = {
   invalid_time: "invalid time",
   missing_batch_section: "missing batch/section",
   unknown_course: "unknown course",
-  unknown_faculty: "unknown faculty",
-  ambiguous: "ambiguous",
+  unknown_faculty: "teacher not linked yet",
+  ambiguous: "ambiguous teacher",
   unmatched: "needs review",
 };
 
@@ -126,9 +130,9 @@ export function summarizeIssueTypes(
 }
 
 /**
- * The conflict groups (room / faculty / batch overlaps) from an
- * error-type breakdown, so the preview header can show the same
- * conflict numbers as the error box. The header used to show no
+ * The conflict groups (duplicates + room / faculty / batch
+ * overlaps) from an issue-type breakdown, so the preview header can
+ * show the same conflict numbers as the warning badges. The header used to show no
  * conflict count at all — only match counts — so nothing on the page
  * said how many conflicts the error box lists, and the count could
  * only be guessed from the entries (the Autumn 2026 routine has 8
@@ -137,10 +141,33 @@ export function summarizeIssueTypes(
  * the error box renders, so the two can never disagree.
  */
 const CONFLICT_TYPES: RoutineIssue["type"][] = [
+  "duplicate",
   "overlap_room",
   "overlap_faculty",
   "overlap_batch",
 ];
+
+/** Issue types that are double-booking conflicts (warnings since
+ * 2026-12-12 — they never block publishing, but publishing over
+ * them is audited as a force publish). */
+export function isRoutineConflictType(type: RoutineIssue["type"]): boolean {
+  return CONFLICT_TYPES.includes(type);
+}
+
+/** Conflict counts by type, for the force-publish audit metadata. */
+export function routineConflictsOverridden(issues: RoutineIssue[]): {
+  total: number;
+  byType: Partial<Record<RoutineIssue["type"], number>>;
+} {
+  const byType: Partial<Record<RoutineIssue["type"], number>> = {};
+  let total = 0;
+  for (const issue of issues) {
+    if (!isRoutineConflictType(issue.type)) continue;
+    byType[issue.type] = (byType[issue.type] ?? 0) + 1;
+    total += 1;
+  }
+  return { total, byType };
+}
 
 export function conflictTypeSummaries(
   summaries: RoutineIssueTypeSummary[],
@@ -184,10 +211,13 @@ export function validateRoutineEntries(
         entryIndexes: [i],
       });
     } else if (status === "unknown_faculty") {
+      // Legacy stored status (pre-2026-12-12): a teacher who is not
+      // linked yet is a warning, never a publish blocker. The row
+      // converts to `matched` on re-extraction or correction.
       issues.push({
         type: "unknown_faculty",
-        severity: "error",
-        message: `unknown faculty short form "${e.facultyShortForm}" (${describeBatchSection(e)}, ${e.dayName} slot ${e.slotIndex + 1})`,
+        severity: "warning",
+        message: `teacher "${e.facultyShortForm}" not linked yet — this does not block publishing (${describeBatchSection(e)}, ${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     } else if (status === "missing_batch_section") {
@@ -198,16 +228,17 @@ export function validateRoutineEntries(
         entryIndexes: [i],
       });
     } else if (status === "ambiguous") {
-      // D8: the stored match note names the ambiguity (e.g. several
-      // faculty profiles sharing one short form) — surface it so the
-      // Admin sees WHY the entry waits, not just that it is ambiguous.
+      // Legacy stored status (pre-2026-12-12): several faculty
+      // profiles share the teacher initial, so no teacher is linked
+      // — a warning, never a publish blocker. The stored match note
+      // names the ambiguity; surface it so the Admin sees why.
       const note = (e as { matchNotes?: string | null }).matchNotes;
       issues.push({
         type: "ambiguous",
         severity: "warning",
         message: note
-          ? `ambiguous entry for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): ${note}`
-          : `ambiguous extraction for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): "${e.rawCourse}"`,
+          ? `ambiguous teacher for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): ${note} — this does not block publishing`
+          : `ambiguous teacher initial for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1}): "${e.facultyShortForm ?? e.rawCourse}" — this does not block publishing`,
         entryIndexes: [i],
       });
     } else if (status && status !== "matched" && status !== "removed") {
@@ -258,7 +289,10 @@ export function validateRoutineEntries(
     }
   };
 
-  reportGroup(byKey, "duplicate", "error", (idxs) => {
+  // Conflicts are warnings (2026-12-12): the PDF is the official
+  // master copy. Invalid times / unknown course / missing
+  // batch-section above remain errors and still block publishing.
+  reportGroup(byKey, "duplicate", "warning", (idxs) => {
     const e = entries[idxs[0]];
     return `duplicate entry: ${describeBatchSection(e)} appears ${idxs.length}x on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime})`;
   });
@@ -271,7 +305,7 @@ export function validateRoutineEntries(
     const e = entries[indexes[0]];
     issues.push({
       type: "overlap_room",
-      severity: "error",
+      severity: "warning",
       message: `room ${e.room} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm})`).join(", ")}`,
       entryIndexes: indexes,
     });
@@ -286,7 +320,7 @@ export function validateRoutineEntries(
     const e = entries[indexes[0]];
     issues.push({
       type: "overlap_faculty",
-      severity: "error",
+      severity: "warning",
       message: `faculty ${e.facultyShortForm} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm}, ${entries[i].room})`).join(", ")}`,
       entryIndexes: indexes,
     });

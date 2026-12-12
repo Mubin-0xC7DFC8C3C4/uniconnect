@@ -106,15 +106,17 @@ describe("routine extraction against the real PDF", () => {
     // Validation of the real extraction: the SOURCE routine itself
     // double-books rooms/faculty (verified against the printed pages —
     // e.g. Monday slot 3 puts both 58 C+G CG&IP and 59 C+H BIC in room
-    // 503). The validator must surface those 8 conflicts and BLOCK
-    // publication until Admin resolves them; that is the accuracy
-    // control, not an extraction failure.
+    // 503). Owner ruling 2026-12-12: the PDF is the official master
+    // copy, so those 8 conflicts are WARNINGS (badges in the preview)
+    // and never block publishing — publishing over them is an
+    // audited force publish.
     const report = validateRoutineEntries(r.entries);
-    assert.equal(report.errors, 8, JSON.stringify(report.issues, null, 1));
+    assert.equal(report.errors, 0, JSON.stringify(report.issues, null, 1));
+    assert.equal(report.warnings, 8);
     assert.equal(report.issues.filter((i) => i.type === "overlap_room").length, 7);
     assert.equal(report.issues.filter((i) => i.type === "overlap_faculty").length, 1);
-    assert.equal(report.warnings, 0);
-    assert.equal(report.publishable, false);
+    assert.ok(report.issues.every((i) => i.severity === "warning"));
+    assert.equal(report.publishable, true);
   });
 });
 
@@ -191,7 +193,9 @@ describe("routine matching (synthetic PGLite)", () => {
       "as1",
     );
     assert.equal(summary.total, 4);
-    assert.equal(summary.matched, 1);
+    // The unlinked-teacher entry is matched too (2026-12-12): a
+    // teacher with no account yet never blocks the class.
+    assert.equal(summary.matched, 2);
     assert.equal(summary.unknownCourse, 1);
     assert.equal(summary.unknownFaculty, 1);
     assert.equal(summary.missingBatchSection, 1);
@@ -200,7 +204,9 @@ describe("routine matching (synthetic PGLite)", () => {
     assert.equal(entries[0].facultyProfileId, "fp1");
     assert.equal(entries[1].matchStatus, "unknown_course");
     assert.equal(entries[1].courseId, null);
-    assert.equal(entries[2].matchStatus, "unknown_faculty");
+    assert.equal(entries[2].matchStatus, "matched");
+    assert.equal(entries[2].facultyProfileId, null);
+    assert.match(entries[2].matchNotes ?? "", /teacher "ZZZ" not linked yet/);
     assert.equal(entries[3].matchStatus, "missing_batch_section");
   });
 
@@ -233,14 +239,15 @@ describe("routine matching (synthetic PGLite)", () => {
     assert.equal(summary.unknownFaculty, 1);
     assert.equal(summary.missingBatchSection, 1);
     assert.match(entries[0].matchNotes ?? "", /unknown course short form/);
-    assert.match(entries[0].matchNotes ?? "", /unknown faculty short form/);
+    assert.match(entries[0].matchNotes ?? "", /teacher "ZZZ" not linked yet/);
     assert.match(entries[0].matchNotes ?? "", /not found in the academic DB/);
   });
 
-  it("D8: two faculty sharing one short form make the entry ambiguous — never auto-linked, never a new account", async () => {
+  it("D8: two faculty sharing one short form leave the teacher unlinked — never auto-linked, never a new account, never blocking", async () => {
     // Short forms carry NO unique constraint: a second profile may
-    // legitimately share 'BAH'. The matcher must see both and wait
-    // for an Admin decision instead of silently picking one.
+    // legitimately share 'BAH'. The matcher must see both and link
+    // neither instead of silently picking one — but since
+    // 2026-12-12 the entry is still matched and publishable.
     await pg.exec(
       `insert into "user"(id,name,email,"emailVerified") values('fac-2','Dr C','c@e2e-test.example',true);
        insert into faculty_profiles(id,user_id,designation,short_form,approval_status)
@@ -248,11 +255,11 @@ describe("routine matching (synthetic PGLite)", () => {
     );
     const db = createSqlRoutineDb(() => Promise.resolve(sql));
     const { entries, summary } = await matchRoutineEntries([entry()], db, "as1");
-    assert.equal(entries[0].matchStatus, "ambiguous");
+    assert.equal(entries[0].matchStatus, "matched");
     assert.equal(entries[0].facultyProfileId, null);
     assert.match(entries[0].matchNotes ?? "", /multiple faculty profiles share short form "BAH"/);
     assert.equal(summary.total, 1);
-    assert.equal(summary.matched, 0);
+    assert.equal(summary.matched, 1);
     assert.equal(summary.ambiguous, 1);
     assert.equal(summary.unknownFaculty, 0, "ambiguous is not unknown — the short form resolved to several profiles");
   });
@@ -282,6 +289,7 @@ describe("routine matching (synthetic PGLite)", () => {
       facultyProfileId: e.facultyProfileId,
       batchNo: e.batchId ? Number(e.batchNo) : null,
       section: e.sectionId ? e.section : null,
+      matchNotes: e.matchNotes,
     }));
     assert.deepEqual(liveRoutineMatchCounts(stored), summary);
   });
@@ -305,20 +313,27 @@ describe("live routine match counts (from stored rows)", () => {
     });
   });
 
-  it("a matched entry with no stored faculty id still counts as matched only", () => {
-    // Rows inserted without going through the matcher carry a null
-    // faculty_profile_id even when the entry matched; a matched
-    // entry has no unresolved references by definition.
+  it("a matched entry with no linked teacher counts matched + teacher-not-linked (information)", () => {
+    // Since 2026-12-12 an unlinked teacher does not block, but the
+    // header still counts it — including among matched entries.
     const counts = liveRoutineMatchCounts([
-      { matchStatus: "matched", facultyShortForm: "BAH", facultyProfileId: null, batchNo: 60, section: "A" },
+      { matchStatus: "matched", facultyShortForm: "BAH", facultyProfileId: null, batchNo: 60, section: "A", matchNotes: 'teacher "BAH" not linked yet' },
+      {
+        matchStatus: "matched",
+        facultyShortForm: "SRC",
+        facultyProfileId: null,
+        batchNo: 60,
+        section: "B",
+        matchNotes: 'multiple faculty profiles share short form "SRC" — teacher not linked yet; an Admin must decide which one teaches this class',
+      },
     ]);
     assert.deepEqual(counts, {
-      total: 1,
-      matched: 1,
+      total: 2,
+      matched: 2,
       unknownCourse: 0,
-      unknownFaculty: 0,
+      unknownFaculty: 1,
       missingBatchSection: 0,
-      ambiguous: 0,
+      ambiguous: 1,
       removed: 0,
     });
   });
@@ -353,7 +368,7 @@ describe("live routine match counts (from stored rows)", () => {
     assert.equal(counts.missingBatchSection, 1);
   });
 
-  it("D8: an ambiguous entry counts as ambiguous only — never as unknown faculty", () => {
+  it("D8: a legacy ambiguous entry counts as ambiguous only — never as unknown faculty", () => {
     const counts = liveRoutineMatchCounts([
       { matchStatus: "ambiguous", facultyShortForm: "BAH", facultyProfileId: null, batchNo: 60, section: "A" },
     ]);
@@ -370,10 +385,14 @@ describe("live routine match counts (from stored rows)", () => {
 });
 
 describe("routine validation (synthetic)", () => {
-  it("flags duplicates and invalid times; clean data is publishable", () => {
+  it("flags duplicates as warnings and invalid times as errors; clean data is publishable", () => {
+    // Duplicate = same section double-booked: a conflict warning
+    // since 2026-12-12, never a publish blocker.
     const dup = validateRoutineEntries([entry(), entry()]);
     assert.equal(dup.issues.filter((i) => i.type === "duplicate").length, 1);
-    assert.equal(dup.publishable, false);
+    assert.equal(dup.issues.find((i) => i.type === "duplicate")?.severity, "warning");
+    assert.equal(dup.errors, 0);
+    assert.equal(dup.publishable, true);
     const badTime = validateRoutineEntries([entry({ startTime: "10:30", endTime: "09:00" })]);
     assert.equal(badTime.issues.filter((i) => i.type === "invalid_time").length, 1);
     const clean = validateRoutineEntries([entry(), entry({ slotIndex: 1, startTime: "10:30", endTime: "12:00" })]);
@@ -388,12 +407,16 @@ describe("routine validation (synthetic)", () => {
       entry({ batchNo: "61", batchLabel: "61 A", section: "A", courseShortForm: "DSP", room: "503" }),
     ]);
     assert.equal(room.issues.filter((i) => i.type === "overlap_room").length, 1);
+    assert.equal(room.errors, 0);
+    assert.equal(room.publishable, true, "room conflict is a warning");
     // Same faculty, same day/slot, different rooms/courses -> overlap_faculty.
     const fac = validateRoutineEntries([
       entry({ courseShortForm: "AI", room: "503", facultyShortForm: "BAH" }),
       entry({ batchNo: "61", batchLabel: "61 A", section: "A", courseShortForm: "DSP", room: "504", facultyShortForm: "BAH" }),
     ]);
     assert.equal(fac.issues.filter((i) => i.type === "overlap_faculty").length, 1);
+    assert.equal(fac.errors, 0);
+    assert.equal(fac.publishable, true, "teacher conflict is a warning");
     // Joint class: same course+room+faculty, split sections (58 B+I) -> no overlap.
     const joint = validateRoutineEntries([
       entry({ batchLabel: "58 B+I", section: "B" }),
@@ -403,14 +426,29 @@ describe("routine validation (synthetic)", () => {
     assert.equal(joint.publishable, true);
   });
 
-  it("surfaces match flags as issues", () => {
+  it("surfaces match flags as issues — unknown course blocks, unlinked/ambiguous teacher warns", () => {
     const r = validateRoutineEntries([
       { ...entry(), matchStatus: "unknown_course" },
       { ...entry({ slotIndex: 1, startTime: "10:30", endTime: "12:00" }), matchStatus: "unknown_faculty" },
+      { ...entry({ slotIndex: 2, startTime: "12:00", endTime: "13:30" }), matchStatus: "ambiguous" },
     ]);
     assert.equal(r.issues.filter((i) => i.type === "unknown_course").length, 1);
+    assert.equal(r.issues.find((i) => i.type === "unknown_course")?.severity, "error");
     assert.equal(r.issues.filter((i) => i.type === "unknown_faculty").length, 1);
-    assert.equal(r.publishable, false);
+    assert.equal(r.issues.find((i) => i.type === "unknown_faculty")?.severity, "warning");
+    assert.match(r.issues.find((i) => i.type === "unknown_faculty")?.message ?? "", /not linked yet — this does not block publishing/);
+    assert.equal(r.issues.filter((i) => i.type === "ambiguous").length, 1);
+    assert.equal(r.issues.find((i) => i.type === "ambiguous")?.severity, "warning");
+    assert.equal(r.publishable, false, "the unknown course still blocks");
+
+    // Teacher warnings alone never block.
+    const teacherOnly = validateRoutineEntries([
+      { ...entry(), matchStatus: "unknown_faculty" },
+      { ...entry({ slotIndex: 1, startTime: "10:30", endTime: "12:00" }), matchStatus: "ambiguous" },
+    ]);
+    assert.equal(teacherOnly.errors, 0);
+    assert.equal(teacherOnly.warnings, 2);
+    assert.equal(teacherOnly.publishable, true);
   });
 
   it("issue messages never leak the unresolved-<id> key", () => {
@@ -451,20 +489,22 @@ describe("routine validation (synthetic)", () => {
         matchStatus: "matched",
       },
     ]);
-    // 2 unknown-course + 1 room conflict (entries 1, 3 and 4 share
-    // room 503, Sunday slot 1, with different courses).
-    assert.equal(r.errors, 3);
+    // 2 unknown-course errors + 1 room-conflict warning (entries 1,
+    // 3 and 4 share room 503, Sunday slot 1, with different courses).
+    assert.equal(r.errors, 2);
+    assert.equal(r.warnings, 1);
     const byType = summarizeIssueTypes(r.issues);
     assert.deepEqual(byType, [
       { type: "unknown_course", label: "unknown course", count: 2 },
-      { type: "overlap_room", label: "room conflict", count: 1 },
     ]);
     assert.equal(
       byType.reduce((n, t) => n + t.count, 0),
       r.errors,
     );
-    // Warnings are excluded by default.
-    assert.deepEqual(summarizeIssueTypes(r.issues, "warning"), []);
+    // Conflicts live in the warning breakdown.
+    assert.deepEqual(summarizeIssueTypes(r.issues, "warning"), [
+      { type: "overlap_room", label: "room conflict", count: 1 },
+    ]);
   });
 
   it("conflictTypeSummaries keeps only the overlap groups, so the header and the error box agree", () => {
@@ -480,9 +520,10 @@ describe("routine validation (synthetic)", () => {
         matchStatus: "matched",
       },
     ]);
-    // The full breakdown is 2 unknown-course + 1 room conflict; the
-    // header shows only the conflict part, from the same data.
-    assert.deepEqual(conflictTypeSummaries(summarizeIssueTypes(r.issues)), [
+    // The breakdown is 2 unknown-course errors + 1 room-conflict
+    // warning; the header shows only the conflict part, from the
+    // warning breakdown.
+    assert.deepEqual(conflictTypeSummaries(summarizeIssueTypes(r.issues, "warning")), [
       { type: "overlap_room", label: "room conflict", count: 1 },
     ]);
     assert.deepEqual(conflictTypeSummaries([]), []);

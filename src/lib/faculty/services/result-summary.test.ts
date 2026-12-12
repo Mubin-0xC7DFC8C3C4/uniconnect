@@ -299,11 +299,10 @@ describe("GET /faculty/results (Phase 2D)", () => {
     assert.equal([...idsA].filter((id) => idsB.has(id)).length, 0, "no offering may appear in both responses");
   });
 
-  it("pass/fail are null with a blocked reason while the grading policy is unconfigured", async () => {
+  it("pass/fail use the seeded standard 4.00 scale by default", async () => {
     const mine = await resultsFor(h, a.userId);
-    assert.ok(mine.passFailBlockedReason, "expected a blocked reason");
-    assert.ok(mine.passFailBlockedReason.includes("grading policy is not configured"));
-    assert.ok(mine.summaries.every((s) => s.passed === null && s.failed === null));
+    assert.equal(mine.passFailBlockedReason, null);
+    assert.ok(mine.summaries.every((s) => s.passed !== null && s.failed !== null));
     // The distribution still shows from stored grades.
     assert.equal(mine.summaries.find((s) => s.courseCode === "CSE-134")?.distribution["A-"], 1);
   });
@@ -313,7 +312,8 @@ describe("GET /faculty/results (Phase 2D)", () => {
       `insert into academic_policies(key, value) values
          ('grading_scale', '{"scale": [{"grade": "A+", "point": 4}, {"grade": "A", "point": 3.75}, {"grade": "A-", "point": 3.5}, {"grade": "B+", "point": 3.25}, {"grade": "B", "point": 3}, {"grade": "F", "point": 0}], "passing_grades": ["A+", "A", "A-", "B+", "B"], "retake": "latest", "max_point": 4}'::jsonb),
          ('pass_mark', '{"minimum_grade": "D"}'::jsonb),
-         ('retake_policy', '{"mode": "latest"}'::jsonb)`,
+         ('retake_policy', '{"mode": "latest"}'::jsonb)
+       on conflict (key) do update set value = excluded.value`,
     );
     const mine = await resultsFor(h, a.userId);
     assert.equal(mine.passFailBlockedReason, null);

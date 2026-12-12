@@ -13,12 +13,14 @@ import {
   listSkippedResultRecords as listSkippedResultRecordsFn,
   publishResults as publishResultsFn,
   rejectReplacement as rejectReplacementFn,
+  rematchPendingRecords as rematchPendingRecordsFn,
   rematchResultRecord as rematchResultRecordFn,
   rematchSkippedRecords as rematchSkippedRecordsFn,
   requestReplacement as requestReplacementFn,
   startResultExtraction as startResultExtractionFn,
   voidResultRecord as voidResultRecordFn,
   type MyResults,
+  type RematchPendingSummary,
   type ReplacementRequestRow,
   type ResultPreview,
   type ResultUploadRow,
@@ -28,7 +30,7 @@ import { fileToBase64 } from "@/lib/routine/routine-client";
 import type { ResultPairRow } from "@/lib/results/pairing-rows.server";
 import type { ResultPublishAccounting } from "@/lib/publish-accounting";
 
-export type { MyResults, ReplacementRequestRow, ResultPreview, ResultUploadRow, ResultPairRow, SkippedResultRecordRow };
+export type { MyResults, RematchPendingSummary, ReplacementRequestRow, ResultPreview, ResultUploadRow, ResultPairRow, SkippedResultRecordRow };
 export { fileToBase64 };
 
 export function fetchMyResults(): Promise<MyResults> {
@@ -124,7 +126,7 @@ export function publishResults(uploadId: string): Promise<{ published: number; a
 export function finalizeCgpa(
   academicSessionId: string,
   semesterId: string,
-): Promise<{ students: number; finalized: number }> {
+): Promise<{ students: number; finalized: number; skippedNoCredit: number }> {
   return finalizeCgpaFn({ data: { academicSessionId, semesterId } });
 }
 
@@ -141,4 +143,9 @@ export function createPairOverride(pairId: string, reason: string): Promise<{ pa
 /** 0032: void one unpublished result record (reason required). */
 export function voidResultRecord(recordId: string, reason: string): Promise<{ recordId: string; isVoided: true }> {
   return voidResultRecordFn({ data: { recordId, reason } });
+}
+
+/** Generalised pending re-match for one upload (course auto-create included). */
+export function rematchPendingRecords(uploadId: string): Promise<RematchPendingSummary> {
+  return rematchPendingRecordsFn({ data: { uploadId } });
 }

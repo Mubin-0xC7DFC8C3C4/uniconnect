@@ -31,6 +31,26 @@ import {
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"];
 
+/** Plain-language label for an entry's match status. */
+function matchLabel(status: string): string {
+  switch (status) {
+    case "matched":
+      return "matched";
+    case "unknown_course":
+      return "unknown course";
+    case "unknown_faculty":
+      return "teacher not linked yet";
+    case "ambiguous":
+      return "ambiguous teacher";
+    case "missing_batch_section":
+      return "missing batch/section";
+    case "removed":
+      return "removed";
+    default:
+      return status.replaceAll("_", " ");
+  }
+}
+
 function matchBadge(status: string): string {
   switch (status) {
     case "matched":
@@ -48,7 +68,7 @@ function matchBadge(status: string): string {
  * Routine Admin (Phase 2 Stage B): upload a master Routine PDF →
  * background extraction (polled, never blocking the request) → preview
  * as a visual timetable with each entry's match status → Admin
- * correction of unknown/ambiguous entries → validation (the supplied
+ * correction of unknown entries → validation (the supplied
  * Autumn 2026 routine genuinely contains 8 conflicts; publication
  * stays blocked until Admin resolves them) → publish as a new
  * `routine_versions` row. Nothing is auto-published. Extraction runs
@@ -242,7 +262,11 @@ export function AdminRoutinePage() {
     setPublishing(true);
     try {
       const res = await publishRoutine(selectedId);
-      toast.success(routinePublishedSummary(res.accounting, res.versionNo));
+      toast.success(
+        res.forcePublished
+          ? `${routinePublishedSummary(res.accounting, res.versionNo)} Published over ${res.conflictsOverridden.total} conflict warning(s).`
+          : routinePublishedSummary(res.accounting, res.versionNo),
+      );
       void loadUploads();
       void loadPreview(selectedId);
     } catch (err) {
@@ -309,6 +333,13 @@ export function AdminRoutinePage() {
       ? (preview.upload.summary.sessionName as string)
       : null;
   const errorIssues = (preview?.validation.issues ?? []).filter((i) => i.severity === "error");
+  // Double-booking conflicts are warnings (owner ruling
+  // 2026-12-12): shown as badges, never blocking — the Publish
+  // button becomes "Publish Anyway" while any are present.
+  const conflictIssues = (preview?.validation.issues ?? []).filter(
+    (i) => i.type === "duplicate" || i.type.startsWith("overlap_"),
+  );
+  const conflictCount = conflictIssues.length;
   const errorPages = Math.max(1, Math.ceil(errorIssues.length / ERRORS_PER_PAGE));
   const safeErrorsPage = Math.min(errorsPage, errorPages - 1);
   const pageErrorIssues = errorIssues.slice(
@@ -321,15 +352,16 @@ export function AdminRoutinePage() {
       <PageHeader
         kicker="Admin · Routine"
         title="Routine Administration"
-        lede="Upload the master Routine PDF, review the extracted timetable, correct uncertain entries, resolve conflicts, and publish. Nothing is published until every error is resolved."
+        lede="Upload the master Routine PDF, review the timetable, and publish. Courses, batches and sections in the PDF are added automatically; conflicts and teachers not linked yet are warnings and do not block publishing."
       />
 
       {/* Upload */}
       <section className="rounded-xl border border-line bg-surface p-5">
         <h2 className="type-sm font-medium text-fg">Upload a Routine PDF</h2>
         <p className="mt-1 type-xs text-muted">
-          The routine is read from the PDF. If reading fails, the reason is
-          shown here and nothing is saved.
+          The routine is read from the PDF, and the courses, batches and
+          sections it names are added automatically. If reading fails, the
+          reason is shown here and nothing is saved.
         </p>
         <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="block flex-1">
@@ -408,12 +440,24 @@ export function AdminRoutinePage() {
                       always agree on them. No counts before extraction
                       (no entries yet). */}
                   {preview.entries.length > 0
-                    ? ` · ${preview.matchSummary.total} entries · ${preview.matchSummary.matched} matched · ${preview.matchSummary.unknownCourse} unknown course · ${preview.matchSummary.unknownFaculty} unknown faculty · ${preview.matchSummary.missingBatchSection} missing batch/section${preview.matchSummary.removed > 0 ? ` · ${preview.matchSummary.removed} removed` : ""}`
+                    ? ` · ${preview.matchSummary.total} entries · ${preview.matchSummary.matched} matched · ${preview.matchSummary.unknownCourse} unknown course · ${preview.matchSummary.missingBatchSection} missing batch/section${preview.matchSummary.removed > 0 ? ` · ${preview.matchSummary.removed} removed` : ""}`
                     : ""}
                   {preview.conflictTypes.length > 0
                     ? ` · ${preview.conflictTypes.map((t) => `${t.count} ${t.label}`).join(" · ")}`
                     : ""}
                 </p>
+                {preview.entries.length > 0 && (preview.matchSummary.unknownFaculty > 0 || preview.matchSummary.ambiguous > 0) ? (
+                  <p className="mt-1 type-sm text-muted">
+                    {preview.matchSummary.unknownFaculty > 0
+                      ? `${preview.matchSummary.unknownFaculty} ${preview.matchSummary.unknownFaculty === 1 ? "class has a teacher" : "classes have teachers"} not linked yet`
+                      : ""}
+                    {preview.matchSummary.unknownFaculty > 0 && preview.matchSummary.ambiguous > 0 ? " · " : ""}
+                    {preview.matchSummary.ambiguous > 0
+                      ? `${preview.matchSummary.ambiguous} ${preview.matchSummary.ambiguous === 1 ? "class has an ambiguous teacher initial" : "classes have ambiguous teacher initials"}`
+                      : ""}
+                    {" — this does not block publishing."}
+                  </p>
+                ) : null}
                 {jobState === "processing" || jobState === "queued" ? (
                   <div className="mt-3">
                     <div className="h-2 w-full max-w-md overflow-hidden rounded-full bg-sunken">
@@ -433,7 +477,7 @@ export function AdminRoutinePage() {
                   <p className="mt-3 type-sm text-danger">The file could not be read. Please try again, or check the file and upload it again.</p>
                 ) : null}
                 {preview.validation.warnings > 0 ? (
-                  <p className="mt-2 type-sm text-muted">{preview.validation.warnings} warning(s) — ambiguous entries need review but do not block publishing on their own.</p>
+                  <p className="mt-2 type-sm text-muted">{preview.validation.warnings} warning(s) — conflicts and teachers not linked yet need review but do not block publishing.</p>
                 ) : null}
                 {preview.entries.length > 0 ? (
                   <p className="mt-2 type-sm text-muted">
@@ -443,21 +487,53 @@ export function AdminRoutinePage() {
                 ) : null}
               </div>
               <div className="flex flex-wrap gap-2">
-                {isStalled || isFailed ? (
+                {isStalled || isFailed || preview.upload.status === "extracted" ? (
                   <Button variant="secondary" className="h-9 px-3.5 text-xs" disabled={resuming} onClick={() => void handleResumeExtraction(preview.upload.id)}>{resuming ? "Reading again…" : "Try reading again"}</Button>
                 ) : null}
                 <Button
                   className="h-9 px-3.5 text-xs"
                   disabled={publishing || !preview.accounting.publishable || preview.upload.status === "published" || preview.upload.status === "processing" || preview.upload.status === "failed"}
-                  title={!preview.accounting.publishable ? "Resolve all errors before publishing" : preview.upload.status === "processing" || preview.upload.status === "failed" ? "Wait for reading to finish before publishing" : undefined}
+                  title={!preview.accounting.publishable ? "Resolve all errors before publishing" : preview.upload.status === "processing" || preview.upload.status === "failed" ? "Wait for reading to finish before publishing" : conflictCount > 0 ? `Publish over ${conflictCount} conflict warning(s) — recorded in the audit log` : undefined}
                   onClick={() => void handlePublish()}
                 >
-                  {preview.upload.status === "published" ? "Published" : publishing ? "Publishing…" : "Publish routine"}
+                  {preview.upload.status === "published"
+                    ? "Published"
+                    : publishing
+                      ? "Publishing…"
+                      : conflictCount > 0
+                        ? "Publish Anyway"
+                        : "Publish routine"}
                 </Button>
               </div>
             </div>
 
-            {/* Conflicts. Contrast (2026-12-12): rose-800 on rose-50
+            {/* Conflict warning badges: double-bookings in the
+                official master routine never block publishing
+                (owner ruling 2026-12-12). They are listed so the
+                admin sees them, and publishing over them is
+                recorded in the audit log. */}
+            {conflictIssues.length > 0 ? (
+              <div className="mt-5 rounded-xl border border-amber-500/50 bg-amber-50 p-4 dark:bg-amber-950/30">
+                <p className="type-sm font-medium text-amber-800 dark:text-amber-200">
+                  {conflictCount} conflict warning(s) — these do not block publishing.
+                  {preview.conflictTypes.length > 0
+                    ? ` ${preview.conflictTypes.map((t) => `${t.count} ${t.label}`).join(" · ")}.`
+                    : ""}
+                </p>
+                <ul className="mt-3 space-y-2">
+                  {conflictIssues.map((issue, idx) => (
+                    <li key={`conflict-${idx}`} className="flex flex-wrap items-center gap-2 type-sm text-amber-800 dark:text-amber-200">
+                      <span className="inline-block rounded-full border border-amber-500/50 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide dark:bg-amber-900/50">
+                        {issue.type === "duplicate" ? "duplicate" : issue.type === "overlap_room" ? "room conflict" : issue.type === "overlap_faculty" ? "teacher conflict" : "batch conflict"}
+                      </span>
+                      <span>{issue.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            {/* Errors. Contrast (2026-12-12): rose-800 on rose-50
                 (7.3:1) in light, rose-200 on the dark tint (12.6:1) in
                 dark. The old rose-700/rose-400 pair rendered
                 pink-on-pink (1.4:1) when the OS was dark but the app
@@ -530,7 +606,7 @@ export function AdminRoutinePage() {
                 ) : null}
               </div>
             ) : (
-              <p className="mt-4 type-sm text-muted">No errors — this routine is publishable once every entry is matched and has a course offering.</p>
+              <p className="mt-4 type-sm text-muted">No errors — this routine is publishable once every entry is matched and has a course offering. Teachers not linked yet do not block publishing.</p>
             )}
 
             {/* Version history */}
@@ -570,9 +646,9 @@ export function AdminRoutinePage() {
                   <option value="all">All match statuses</option>
                   <option value="matched">Matched</option>
                   <option value="unknown_course">Unknown course</option>
-                  <option value="unknown_faculty">Unknown faculty</option>
+                  <option value="unknown_faculty">Teacher not linked yet</option>
                   <option value="missing_batch_section">Missing batch/section</option>
-                  <option value="ambiguous">Ambiguous</option>
+                  <option value="ambiguous">Ambiguous teacher</option>
                   <option value="removed">Removed</option>
                 </select>
               </div>
@@ -599,7 +675,7 @@ export function AdminRoutinePage() {
                                   <li key={e.id}>
                                     <span className="block font-medium text-fg">{e.batchLabel} · {e.courseShortForm ?? "—"}</span>
                                     <span className="block type-xs text-muted">{e.room ?? "—"} · {e.facultyShortForm ?? "—"}</span>
-                                    <span className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-medium ${matchBadge(e.matchStatus)}`}>{e.matchStatus.replace("_", " ")}</span>
+                                    <span className={`mt-1 inline-block rounded-full border px-2 py-0.5 text-[10px] font-medium ${matchBadge(e.matchStatus)}`}>{matchLabel(e.matchStatus)}</span>
                                   </li>
                                 ))}
                               </ul>
@@ -627,7 +703,7 @@ export function AdminRoutinePage() {
                     <th className="px-4 py-3.5">Batch</th>
                     <th className="px-4 py-3.5">Course</th>
                     <th className="px-4 py-3.5">Room</th>
-                    <th className="px-4 py-3.5">Faculty</th>
+                    <th className="px-4 py-3.5">Teacher</th>
                     <th className="px-4 py-3.5 text-center">Match</th>
                     <th className="px-4 py-3.5 text-right">Actions</th>
                   </tr>
@@ -641,7 +717,7 @@ export function AdminRoutinePage() {
                       <td className="px-4 py-3.5">{e.room ?? "—"}</td>
                       <td className="px-4 py-3.5">{e.facultyShortForm ?? "—"}</td>
                       <td className="px-4 py-3.5 text-center whitespace-nowrap">
-                        <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${matchBadge(e.matchStatus)}`}>{e.matchStatus.replace("_", " ")}</span>
+                        <span className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${matchBadge(e.matchStatus)}`}>{matchLabel(e.matchStatus)}</span>
                       </td>
                       <td className="px-4 py-3.5 text-right whitespace-nowrap">
                         <Button
@@ -719,7 +795,7 @@ export function AdminRoutinePage() {
         open={correcting !== null}
         onOpenChange={(open) => { if (!open) setCorrecting(null); }}
         title="Correct routine entry"
-        description="A correction only takes effect when the course, faculty and batch/section exist."
+        description="A correction takes effect when the course and batch/section exist. A teacher initial that is not linked yet does not block publishing."
       >
         <div className="space-y-4">
           <label className="block"><span className="type-label">Course short form</span>
