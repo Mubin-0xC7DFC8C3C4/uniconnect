@@ -1,38 +1,14 @@
 /**
- * Faculty Settings (Phase 2g, A8 / A9 modified).
+ * Faculty Settings — exactly three items, by design: theme, account
+ * deletion request, sign out.
  *
- * Exactly THREE items — nothing else lives on this page, by design
- * (Phase 1 final update §13.2): theme change, account deletion
- * request, sign out. No profile-management sections, no unrelated
- * settings.
- *
- * 1. THEME — Mechanism A only (`src/lib/theme.ts` + `src/lib/store.ts`:
- *    the shared `uniconnect-demo` store key, `applyTheme`, the
- *    `THEME_BOOT_SCRIPT` in the root, `data-theme`). Choosing Light /
- *    Dark / System calls the store's `setTheme`; the store persists it
- *    and `src/lib/hydrate.tsx` applies it on every change, so the
- *    choice survives reloads. Mechanism B (the dashboard-local
- *    `localStorage "theme"` key in `src/pages/dashboard-page.tsx`) is
- *    NOT copied here — the student dashboard's theme behaviour is
- *    untouched.
- * 2. ACCOUNT DELETION REQUEST — not a direct destructive delete. The
- *    faculty member re-enters their password, types the exact
- *    confirmation phrase, reads the preservation notice, and submits.
- *    The server creates a PENDING request for admin review and
- *    suspends the account immediately (sessions revoked, sign-in
- *    blocked while pending — see `src/lib/faculty/services/deletion.ts`
- *    for the mechanism). Academic history is preserved, never deleted.
- *    The request status (pending / approved / rejected + reason) is
- *    shown here from the request itself.
- * 3. SIGN OUT — the existing `signOut()` helper (`src/lib/auth/client.ts`),
- *    never the raw `authClient.signOut()`. The no-store + pageshow
- *    Back/logout security stays intact (H-13).
- *
- * This page deliberately does NOT use `FacultyGate`: the gate hides
- * its children for any non-APPROVED status, but a SUSPENDED requester
- * must still see their pending deletion request (and a reactivated
- * requester must see a rejection + reason). The page reads
- * `GET /faculty/me` itself and renders by approval state.
+ * Deletion is a request, not an immediate delete: password +
+ * confirmation phrase, then a PENDING request for admin review; the
+ * account is suspended immediately and academic history is
+ * preserved. This page deliberately does NOT use FacultyGate: a
+ * suspended requester must still see their pending request (and a
+ * reactivated requester a rejection + reason), so it reads
+ * GET /faculty/me itself and renders by approval state.
  */
 import { useState, type FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
@@ -45,11 +21,8 @@ import { DELETION_CONFIRMATION_TEXT } from "@/lib/faculty/deletion-constants";
 import type { DeletionRequestView } from "@/lib/faculty/deletion-constants";
 import { errMsg, facultyGet, facultyPost, useFacultyLoad } from "./faculty-api";
 import { ApprovalState } from "./faculty-register-page";
+import { BTN, BTN_DANGER, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
 
-const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
-const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
-const BTN_DANGER = "rounded-md bg-danger px-4 py-2 text-sm font-medium text-white disabled:opacity-50";
-const INPUT = "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
 
 const THEME_OPTIONS = [
   { value: "light", label: "Light", hint: "Light appearance." },
@@ -61,8 +34,8 @@ function ThemeSection() {
   const theme = useAppStore((state) => state.theme);
   const setTheme = useAppStore((state) => state.setTheme);
   return (
-    <section aria-label="Theme" className="rounded-md border border-line bg-surface p-5">
-      <h2 className="mb-1 text-base font-semibold">Theme</h2>
+    <section aria-label="Theme" className={CARD}>
+      <h2 className={`mb-1 ${SECTION_TITLE}`}>Theme</h2>
       <p className="mb-4 text-sm text-muted">
         Applies to UniConnect on this device. Your choice is saved in this browser and kept when you reload.
       </p>
@@ -73,7 +46,7 @@ function ThemeSection() {
             <label
               key={opt.value}
               htmlFor={`settings-theme-${opt.value}`}
-              className={`flex cursor-pointer items-start gap-2 rounded-md border px-3 py-2 text-sm ${
+              className={`flex cursor-pointer items-start gap-2 r-md border px-3 py-2 text-sm transition-ui ${
                 theme === opt.value ? "border-accent bg-sunken" : "border-line"
               }`}
             >
@@ -101,7 +74,7 @@ function ThemeSection() {
 function DeletionStatusCard({ request }: { request: DeletionRequestView }) {
   if (request.status === "pending") {
     return (
-      <div className="rounded-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
+      <div className="r-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
         <p className="font-medium">Deletion request pending review</p>
         <p className="mt-1 text-muted">
           Requested {new Date(request.requestedAt).toLocaleString()}. An administrator will review it. Your
@@ -114,15 +87,15 @@ function DeletionStatusCard({ request }: { request: DeletionRequestView }) {
           </p>
         ) : null}
         <p className="mt-2 text-muted">
-          Your sessions have been revoked on the server. Sign out below to clear this device, or simply close
-          this page — signing in again will stay unavailable while the request is pending.
+          You have been signed out on all devices. You can simply close this page — signing in again
+          will stay unavailable while the request is pending.
         </p>
       </div>
     );
   }
   if (request.status === "rejected") {
     return (
-      <div className="rounded-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
+      <div className="r-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
         <p className="font-medium">Deletion request rejected — your account is active again</p>
         <p className="mt-1 text-muted">
           Reviewed {request.reviewedAt ? new Date(request.reviewedAt).toLocaleString() : "recently"}. You can
@@ -137,7 +110,7 @@ function DeletionStatusCard({ request }: { request: DeletionRequestView }) {
     );
   }
   return (
-    <div className="rounded-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
+    <div className="r-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
       <p className="font-medium">Deletion request approved — your account has been anonymized</p>
       <p className="mt-1 text-muted">
         Reviewed {request.reviewedAt ? new Date(request.reviewedAt).toLocaleString() : "recently"}. Your
@@ -195,8 +168,8 @@ function DeletionSection({
   }
 
   return (
-    <section aria-label="Account deletion" className="rounded-md border border-line bg-surface p-5">
-      <h2 className="mb-1 text-base font-semibold">Account deletion</h2>
+    <section aria-label="Account deletion" className={CARD}>
+      <h2 className={`mb-1 ${SECTION_TITLE}`}>Account deletion</h2>
       <p className="mb-4 text-sm text-muted">
         Request the deletion of your faculty account. This is a request for an administrator to review — it is
         not an immediate delete.
@@ -211,22 +184,21 @@ function DeletionSection({
           {approvalStatus === "APPROVED" ? (
             <form onSubmit={submit} className="flex flex-col gap-3">
               <div
-                className="rounded-md border border-line bg-sunken px-4 py-3 text-sm"
+                className="r-md border border-line bg-sunken px-4 py-3 text-sm"
                 role="note"
                 aria-label="What happens to your data"
               >
                 <p className="font-medium">What happens if the request is approved</p>
                 <ul className="mt-1 list-disc space-y-1 pl-5 text-muted">
                   <li>
-                    Your name, email address, phone number and ID images are removed. Your account is kept
-                    only as an anonymized record, so nothing that references it breaks.
+                    Your name, email address, phone number and ID images are removed.
                   </li>
                   <li>
                     Your teaching history is preserved exactly as it is: attendance records, marks sheets,
                     assigned courses, routines and the audit trail.
                   </li>
                   <li>
-                    Your sessions are revoked and you cannot sign in again. If the request is rejected
+                    You are signed out everywhere and cannot sign in again. If the request is rejected
                     instead, your account is reactivated and you can sign in as before.
                   </li>
                 </ul>
@@ -328,11 +300,10 @@ function SignOutSection() {
   }
 
   return (
-    <section aria-label="Sign out" className="rounded-md border border-line bg-surface p-5">
-      <h2 className="mb-1 text-base font-semibold">Sign out</h2>
+    <section aria-label="Sign out" className={CARD}>
+      <h2 className={`mb-1 ${SECTION_TITLE}`}>Sign out</h2>
       <p className="mb-4 text-sm text-muted">
-        Sign out of UniConnect on this device. Your session is revoked on the server, so the Back button
-        cannot bring a protected page back.
+        Sign out of UniConnect on this device.
       </p>
       {error ? (
         <p className="mb-3 text-sm text-danger" role="alert">
@@ -371,23 +342,9 @@ export function FacultySettingsPage() {
       <PageHeader
         kicker="Faculty"
         title="Settings"
-        lede="Theme, account deletion and sign out — nothing else lives here."
+        lede="Appearance, account deletion and sign out."
       />
 
-      <nav aria-label="Faculty" className="flex flex-wrap gap-2">
-        <Link to="/faculty/dashboard" className={BTN_GHOST}>
-          Dashboard
-        </Link>
-        <Link to="/faculty/attendance" className={BTN_GHOST}>
-          Attendance
-        </Link>
-        <Link to="/faculty/routine" className={BTN_GHOST}>
-          Routine
-        </Link>
-        <Link to="/faculty/results" className={BTN_GHOST}>
-          Result
-        </Link>
-      </nav>
 
       {me.loading && !me.data ? (
         <p className="text-sm text-muted">Loading your settings…</p>

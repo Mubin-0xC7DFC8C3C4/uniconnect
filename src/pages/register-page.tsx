@@ -470,7 +470,7 @@ export function RegisterPage({ reregister = false }: { reregister?: boolean }) {
             {reregister
               ? "Your previous application was not approved. First, verify this email address belongs to you — we will send a 6-digit code to it — then submit a new application with a clear photo of your student ID card."
               : role === "faculty"
-                ? "Register with your details to manage your courses, routines, and classroom workspaces."
+                ? "Register with your details to manage your courses and class routine."
                 : "Enter your details and upload both sides of your student ID card. We verify your student ID card before approving your account. Your images are only used for verification."}
           </p>
 

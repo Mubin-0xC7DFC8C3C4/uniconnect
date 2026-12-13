@@ -9,7 +9,7 @@
  *
  * What approve does is shown on the detail before the admin confirms:
  * the personal data cleared (name, email, phone, ID images, sessions,
- * OTP tokens, Google tokens) and the academic history preserved
+ * OTP tokens, connected-account tokens) and the academic history preserved
  * verbatim (attendance, marks, courses, routines, applications,
  * audit, notifications). What reject does is shown too: the account
  * returns to APPROVED and the faculty member can sign in again.
@@ -39,7 +39,7 @@ import { grantSelfDeletionCycle } from "@/lib/registration/self-deletion-client"
 
 const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
 const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
-const BTN_DANGER = "rounded-md bg-danger px-4 py-2 text-sm font-medium text-white disabled:opacity-50";
+const BTN_DANGER = "rounded-md bg-danger px-4 py-2 text-sm font-medium text-on-danger disabled:opacity-50";
 const INPUT = "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
 
 type Filter = "all" | "pending" | "approved" | "rejected";
@@ -392,7 +392,6 @@ export function AdminDeletionRequestsPage() {
                   <li>{detail.counts.idDocuments} ID image(s) — bytes and rows</li>
                   <li>{detail.counts.sessions} live session(s)</li>
                   <li>{detail.counts.otpCodes} OTP code(s)</li>
-                  {detail.counts.googleConnected ? <li>Google Classroom connection and tokens</li> : null}
                 </ul>
               </div>
 

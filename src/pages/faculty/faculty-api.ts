@@ -1,15 +1,7 @@
 /**
- * Faculty API client (Phase 2 Stage A).
- *
- * Adapted from the Faculty module's frontend/src/lib/api.ts. In
- * UniConnect the browser is authenticated by the host's session cookie,
- * so requests use `credentials: "include"` and no auth header. The
- * module's `x-dev-user` header and demo login are NOT shipped: there is
- * no dev-user concept in UniConnect and demo Classroom data must never
- * appear in production.
- *
- * All calls go to `/api/faculty` (mounted by Stage B — see
- * hidden_files/stage-b-integration-notes.md).
+ * Faculty API client. The browser is authenticated by the session
+ * cookie, so requests use `credentials: "include"` and no auth
+ * header. All calls go to `/api/faculty`.
  */
 import { useCallback, useEffect, useState } from "react";
 

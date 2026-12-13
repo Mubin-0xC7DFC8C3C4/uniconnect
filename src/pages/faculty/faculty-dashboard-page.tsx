@@ -1,142 +1,20 @@
 /**
- * Faculty dashboard (Phase 2 Stage A).
+ * Faculty dashboard — "My week".
  *
- * Adapted from the Faculty module's frontend/src/pages/FacultyPages.tsx
- * (Dashboard, GoogleCard) into UniConnect's layout (PageHeader, Tailwind,
- * sonner). No demo mode: the demo-connect button is NOT shipped, and the
- * Google card shows the real connection state (or the "not configured"
- * message when the owner has not supplied credentials).
- *
- * Stage B wires this page to /faculty/dashboard — see
- * hidden_files/stage-b-integration-notes.md.
+ * Today's classes, the Sunday–Thursday timetable and the faculty
+ * member's courses, all from the published routine (matched by the
+ * name-derived teacher initial) unioned with any assigned course
+ * workspaces. Navigation lives in the faculty shell; this page only
+ * carries the week switcher.
  */
 import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
-import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
 import { FacultyGate } from "./faculty-register-page";
-import {
-  errMsg,
-  facultyGet,
-  facultyPost,
-  fmtDate,
-  useFacultyLoad,
-} from "./faculty-api";
-
-const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
-const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
-
-function Badge({ tone, children }: { tone: "green" | "amber" | "red" | "grey"; children: string }) {
-  const colors: Record<string, string> = {
-    green: "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200",
-    amber: "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200",
-    red: "bg-red-100 text-red-900 dark:bg-red-950 dark:text-red-200",
-    grey: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
-  };
-  return (
-    <span className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${colors[tone]}`}>
-      {children}
-    </span>
-  );
-}
-
-export function GoogleCard() {
-  const status = useFacultyLoad(() => facultyGet<{
-    connected: boolean;
-    status: string;
-    googleEmail: string | null;
-    lastSyncedAt: string | null;
-    lastError: string | null;
-    isDemoConnection: boolean;
-    demoMode: boolean;
-  }>("/google/status"), []);
-  const [busy, setBusy] = useState(false);
-  const s = status.data;
-
-  async function run(fn: () => Promise<void>) {
-    setBusy(true);
-    try {
-      await fn();
-      await status.reload();
-    } catch (e) {
-      toast(errMsg(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="rounded-md border border-line bg-surface p-5">
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-base font-semibold">Google Classroom</h2>
-        {s ? (
-          s.connected ? (
-            <Badge tone="green">Connected</Badge>
-          ) : s.status === "REVOKED" || s.status === "ERROR" ? (
-            <Badge tone="red">Reconnect needed</Badge>
-          ) : (
-            <Badge tone="grey">Not connected</Badge>
-          )
-        ) : null}
-      </div>
-      {status.loading && !s ? (
-        <p className="text-sm text-muted">Checking Google connection…</p>
-      ) : status.error ? (
-        <p className="text-sm text-danger">
-          {status.error}{" "}
-          <button className="underline" onClick={() => void status.reload()}>
-            Retry
-          </button>
-        </p>
-      ) : s ? (
-        <>
-          {s.connected ? (
-            <dl className="mb-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-              <dt className="text-muted">Account</dt>
-              <dd>{s.googleEmail}</dd>
-              <dt className="text-muted">Last synchronized</dt>
-              <dd>{s.lastSyncedAt ? fmtDate(s.lastSyncedAt) : "Never"}</dd>
-            </dl>
-          ) : (
-            <p className="mb-3 text-sm text-muted">
-              {s.lastError ??
-                "Connect your Google account to import coursework and student submissions. UniConnect only requests read-only access."}
-            </p>
-          )}
-          <div className="flex flex-wrap gap-2">
-            <button
-              className={BTN}
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  const r = await facultyPost<{ authUrl: string }>("/google/connect");
-                  window.location.assign(r.authUrl);
-                })
-              }
-            >
-              {s.connected ? "Reconnect Google Classroom" : "Connect Google Classroom"}
-            </button>
-            {(s.connected || s.status !== "NOT_CONNECTED") && (
-              <button
-                className={BTN_GHOST}
-                disabled={busy}
-                onClick={() =>
-                  run(async () => {
-                    await facultyPost("/google/disconnect");
-                    toast("Disconnected");
-                  })
-                }
-              >
-                Disconnect
-              </button>
-            )}
-          </div>
-        </>
-      ) : null}
-    </section>
-  );
-}
+import { Badge, BTN_GHOST, CARD, SECTION_TITLE } from "./faculty-ui";
+import { facultyGet, useFacultyLoad } from "./faculty-api";
+import { formatShortDate } from "@/lib/routine/day-nav";
 
 interface DashboardClass {
   /** Null for routine-derived classes (teacher-initial match, no course workspace). */
@@ -170,7 +48,8 @@ interface DashboardData {
 
 /** A class card: workspace link when an assignment exists, else a plain card into the routine. */
 function ClassCard({ c, children }: { c: DashboardClass; children: ReactNode }) {
-  const className = "block rounded-md border border-line px-3 py-2 text-sm hover:border-line-strong";
+  const className =
+    "block r-md border border-line bg-bg px-3 py-2 text-sm text-fg transition-ui hover:border-line-strong hover:bg-sunken";
   if (c.sectionCourseId) {
     return (
       <Link to="/faculty/sections/$id" params={{ id: c.sectionCourseId }} className={className}>
@@ -199,7 +78,6 @@ export function FacultyDashboardPage() {
     [],
   );
   const d = dash.data;
-  const google = new URLSearchParams(window.location.search).get("google");
 
   return (
     <FacultyGate>
@@ -207,87 +85,74 @@ export function FacultyDashboardPage() {
         <PageHeader
           kicker="Faculty"
           title="My week"
-          lede={d ? `Sunday ${d.weekStart} – Thursday ${d.weekEnd}` : "Your classes for the week."}
+          lede={
+            d
+              ? `Sunday ${formatShortDate(d.weekStart)} – Thursday ${formatShortDate(d.weekEnd)}`
+              : "Your classes for the week."
+          }
+          actions={
+            <>
+              <button className={BTN_GHOST} onClick={() => d && setDate(d.previousWeek)} disabled={!d}>
+                ← Previous week
+              </button>
+              <button className={BTN_GHOST} onClick={() => setDate(undefined)}>
+                This week
+              </button>
+              <button className={BTN_GHOST} onClick={() => d && setDate(d.nextWeek)} disabled={!d}>
+                Next week →
+              </button>
+            </>
+          }
         />
-        {google === "connected" ? (
-          <p className="rounded-md border border-line bg-surface px-4 py-3 text-sm" role="status">
-            Google Classroom connected.
-          </p>
-        ) : null}
-        {google === "failed" ? (
-          <p className="rounded-md border border-line bg-surface px-4 py-3 text-sm text-danger" role="alert">
-            Google connection failed: {new URLSearchParams(window.location.search).get("reason") ?? "unknown reason"}
-          </p>
-        ) : null}
-        <div className="flex flex-wrap gap-2">
-          <button className={BTN_GHOST} onClick={() => d && setDate(d.previousWeek)} disabled={!d}>
-            ← Previous week
-          </button>
-          <button className={BTN_GHOST} onClick={() => setDate(undefined)}>
-            This week
-          </button>
-          <button className={BTN_GHOST} onClick={() => d && setDate(d.nextWeek)} disabled={!d}>
-            Next week →
-          </button>
-          <Link to="/faculty/routine" className={BTN_GHOST}>
-            Routine
-          </Link>
-          <Link to="/faculty/attendance" className={BTN_GHOST}>
-            Attendance
-          </Link>
-          <Link to="/faculty/results" className={BTN_GHOST}>
-            Result
-          </Link>
-          <Link to="/faculty/settings" className={BTN_GHOST}>
-            Settings
-          </Link>
-        </div>
-        <div className="grid gap-6 lg:grid-cols-2">
-          <section className="rounded-md border border-line bg-surface p-5">
-            <h2 className="mb-3 text-base font-semibold">Today’s classes</h2>
-            {dash.loading && !d ? (
-              <p className="text-sm text-muted">Loading…</p>
-            ) : dash.error ? (
-              <p className="text-sm text-danger">
-                {dash.error}{" "}
-                <button className="underline" onClick={() => void dash.reload()}>
-                  Retry
-                </button>
-              </p>
-            ) : !d || d.todaysClasses.length === 0 ? (
-              <EmptyState title="No classes today" body="" />
-            ) : (
-              <ul className="flex flex-col gap-2">
-                {d.todaysClasses.map((c) => (
-                  <li key={(c.sectionCourseId ?? c.courseCode) + c.startTime + c.batch + c.section}>
-                    <ClassCard c={c}>
-                      <strong>
-                        {c.startTime}–{c.endTime}
-                      </strong>{" "}
-                      {c.courseCode} · {c.batch} / {c.section}{" "}
-                      {c.room ? <span className="text-muted">Room {c.room}</span> : null}{" "}
-                      {c.sessionStatus === "CANCELLED" ? <Badge tone="red">Cancelled</Badge> : null}
-                    </ClassCard>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-          <GoogleCard />
-        </div>
-        <section className="rounded-md border border-line bg-surface p-5">
-          <h2 className="mb-3 text-base font-semibold">Timetable</h2>
+        <section className={CARD}>
+          <h2 className={`mb-3 ${SECTION_TITLE}`}>Today’s classes</h2>
+          {dash.loading && !d ? (
+            <p className="text-sm text-muted">Loading…</p>
+          ) : dash.error ? (
+            <p className="text-sm text-danger">
+              {dash.error}{" "}
+              <button className="underline" onClick={() => void dash.reload()}>
+                Retry
+              </button>
+            </p>
+          ) : !d || d.todaysClasses.length === 0 ? (
+            <EmptyState title="No classes today" body="Enjoy the quiet day — your week is below." />
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {d.todaysClasses.map((c) => (
+                <li key={(c.sectionCourseId ?? c.courseCode) + c.startTime + c.batch + c.section}>
+                  <ClassCard c={c}>
+                    <strong>
+                      {c.startTime}–{c.endTime}
+                    </strong>{" "}
+                    {c.courseCode} · {c.batch} / {c.section}{" "}
+                    {c.room ? <span className="text-muted">Room {c.room}</span> : null}{" "}
+                    {c.sessionStatus === "CANCELLED" ? <Badge tone="red">Cancelled</Badge> : null}
+                  </ClassCard>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <section className={CARD}>
+          <h2 className={`mb-3 ${SECTION_TITLE}`}>Timetable</h2>
           {dash.loading && !d ? (
             <p className="text-sm text-muted">Loading…</p>
           ) : d ? (
             <div className="grid gap-3 md:grid-cols-5">
               {d.days.map((day) => (
                 <div key={day.date} className="flex flex-col gap-2">
-                  <div className="text-sm font-semibold">
-                    {day.day} <span className="font-normal text-muted">{day.date.slice(5)}</span>
+                  <div className="text-sm font-semibold text-fg">
+                    {day.day}{" "}
+                    <span className="font-normal text-muted">{formatShortDate(day.date)}</span>
+                    {day.isToday ? (
+                      <span className="ml-2">
+                        <Badge tone="green">Today</Badge>
+                      </span>
+                    ) : null}
                   </div>
                   {day.classes.length === 0 ? (
-                    <p className="text-sm text-faint">—</p>
+                    <p className="text-sm text-faint">No classes</p>
                   ) : (
                     day.classes.map((c) => (
                       <ClassCard
@@ -312,8 +177,8 @@ export function FacultyDashboardPage() {
             </div>
           ) : null}
         </section>
-        <section className="rounded-md border border-line bg-surface p-5">
-          <h2 className="mb-3 text-base font-semibold">My courses</h2>
+        <section className={CARD}>
+          <h2 className={`mb-3 ${SECTION_TITLE}`}>My courses</h2>
           {courses.loading && !courses.data ? (
             <p className="text-sm text-muted">Loading…</p>
           ) : courses.error ? (
@@ -344,15 +209,16 @@ export function FacultyDashboardPage() {
               {courses.data.map((c) => {
                 const card = (
                   <>
-                    <span className="block text-sm font-semibold">{c.courseCode}</span>
-                    <strong className="block">{c.courseTitle}</strong>
+                    <span className="block text-sm font-semibold text-muted">{c.courseCode}</span>
+                    <strong className="block text-fg">{c.courseTitle}</strong>
                     <span className="text-sm text-muted">
                       {c.batch} — Section {c.section}
                     </span>
                   </>
                 );
                 const key = (c.id ?? c.courseCode) + c.batch + c.section;
-                const className = "rounded-md border border-line px-4 py-3 hover:border-line-strong";
+                const className =
+                  "r-md border border-line bg-bg px-4 py-3 transition-ui hover:border-line-strong hover:bg-sunken";
                 return c.sectionCourseId ? (
                   <Link key={key} to="/faculty/sections/$id" params={{ id: c.sectionCourseId }} className={className}>
                     {card}

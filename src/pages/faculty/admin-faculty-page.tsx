@@ -18,7 +18,7 @@ import { errMsg, facultyGet, facultyPost, fmtDate, useFacultyLoad } from "./facu
 
 const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
 const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
-const BTN_DANGER = "rounded-md bg-danger px-4 py-2 text-sm font-medium text-white disabled:opacity-50";
+const BTN_DANGER = "rounded-md bg-danger px-4 py-2 text-sm font-medium text-on-danger disabled:opacity-50";
 const INPUT = "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
 
 interface FacultyRow {

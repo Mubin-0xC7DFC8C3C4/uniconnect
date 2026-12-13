@@ -1,5 +1,6 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { FacultyDashboardPage } from "@/pages/faculty/faculty-dashboard-page";
+import { FacultyShell } from "@/components/faculty/faculty-shell";
 import { getFacultyGate } from "@/lib/faculty/route-gate.functions";
 import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 
@@ -20,5 +21,13 @@ export const Route = createFileRoute("/faculty/dashboard")({
     if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "My week · Faculty · UniConnect" }] }),
-  component: FacultyDashboardPage,
+  component: FacultyDashboardRoutePage,
 });
+
+function FacultyDashboardRoutePage() {
+  return (
+    <FacultyShell>
+      <FacultyDashboardPage />
+    </FacultyShell>
+  );
+}

@@ -45,12 +45,15 @@
   --border-strong: #C8C5BC;
   --text: #14140F;
   --text-muted: #5B5951;
-  --text-faint: #8A877D;
+  /* Faint is still essential text (kickers, labels): #6F6C62 clears
+     WCAG AA 4.5:1 on bg/surface/sunken (was #8A877D at 3.5:1). */
+  --text-faint: #6F6C62;
   --accent: #1B4D3E;
   --accent-hover: #143A2E;
   --accent-contrast: #FFFFFF;
   --focus: #2F6FED;
   --danger: #B3261E;
+  --danger-contrast: #FFFFFF;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -88,10 +91,16 @@
     --border-strong: #3A3A34;
     --text: #F5F4F0;
     --text-muted: #A9A69C;
-    --text-faint: #726F67;
+    /* AA on dark bg/surface (was #726F67 at 3.6:1). */
+    --text-faint: #8F8C82;
     --accent: #4FD1A5;
     --accent-hover: #66E0B8;
     --accent-contrast: #0E0E0C;
+    /* Danger needs a dark value: the light #B3261E is 2.75:1 on the
+       dark surface (unreadable error text). #F28B82 is 7.5:1; button
+       text on it uses --danger-contrast, never white. */
+    --danger: #F28B82;
+    --danger-contrast: #2B0A08;
     --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
     --shadow-2: 0 8px 24px rgb(0 0 0 / 0.5);
   }
@@ -108,10 +117,12 @@
   --border-strong: #3A3A34;
   --text: #F5F4F0;
   --text-muted: #A9A69C;
-  --text-faint: #726F67;
+  --text-faint: #8F8C82;
   --accent: #4FD1A5;
   --accent-hover: #66E0B8;
   --accent-contrast: #0E0E0C;
+  --danger: #F28B82;
+  --danger-contrast: #2B0A08;
   --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
   --shadow-2: 0 8px 24px rgb(0 0 0 / 0.5);
 }

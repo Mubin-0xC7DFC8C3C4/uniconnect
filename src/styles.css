@@ -34,6 +34,7 @@
   --color-on-accent: var(--accent-contrast);
   --color-focus: var(--focus);
   --color-danger: var(--danger);
+  --color-on-danger: var(--danger-contrast);
 }
 
 @utility type-xs {

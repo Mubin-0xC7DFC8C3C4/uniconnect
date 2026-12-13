@@ -1,5 +1,6 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { FacultyWorkspacePage } from "@/pages/faculty/faculty-workspace-page";
+import { FacultyShell } from "@/components/faculty/faculty-shell";
 import { getFacultyGate } from "@/lib/faculty/route-gate.functions";
 import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 
@@ -24,5 +25,9 @@ export const Route = createFileRoute("/faculty/sections/$id")({
 
 function FacultyWorkspaceRoute() {
   const { id } = Route.useParams();
-  return <FacultyWorkspacePage sectionId={id} />;
+  return (
+    <FacultyShell>
+      <FacultyWorkspacePage sectionId={id} />
+    </FacultyShell>
+  );
 }

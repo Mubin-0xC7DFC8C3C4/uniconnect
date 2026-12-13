@@ -29,14 +29,11 @@ import { useMemo, useState } from "react";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { errMsg, facultyDownload, facultyGet, useFacultyLoad } from "./faculty-api";
+import { BTN_GHOST, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
 import { FacultyGate } from "./faculty-register-page";
 import type { FacultyResults } from "@/lib/faculty/services/result-summary";
 import { GRADE_DISTRIBUTION_ORDER } from "@/lib/results/result-schema";
 
-const BTN_GHOST =
-  "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
-const INPUT =
-  "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
 
 export function FacultyResultsPage() {
   const results = useFacultyLoad(
@@ -126,8 +123,8 @@ export function FacultyResultsPage() {
 
         {results.loading && !data ? (
           <div className="flex flex-col gap-3" aria-label="Loading your results">
-            <div className="h-10 animate-pulse rounded-md bg-surface" />
-            <div className="h-24 animate-pulse rounded-md bg-surface" />
+            <div className="h-10 animate-pulse r-md bg-surface" />
+            <div className="h-24 animate-pulse r-md bg-surface" />
             <p className="text-sm text-muted">Loading your results…</p>
           </div>
         ) : results.error ? (
@@ -139,7 +136,7 @@ export function FacultyResultsPage() {
           />
         ) : (
           <>
-            <section className="rounded-md border border-line bg-surface p-5">
+            <section className={CARD}>
               <div className="grid gap-3 md:grid-cols-2">
                 <label className="block text-sm font-medium">
                   Batch
@@ -181,7 +178,7 @@ export function FacultyResultsPage() {
             </section>
 
             {data?.passFailBlockedReason ? (
-              <p className="rounded-md border border-line bg-surface px-4 py-3 text-sm text-muted" role="status">
+              <p className="r-md border border-line bg-sunken px-4 py-3 text-sm text-muted" role="status">
                 {data.passFailBlockedReason}
               </p>
             ) : null}
@@ -198,17 +195,17 @@ export function FacultyResultsPage() {
               />
             ) : (
               <>
-                <h2 className="text-base font-semibold">
+                <h2 className={SECTION_TITLE}>
                   Batch {batch} ({section})
                 </h2>
                 <div className="flex flex-col gap-4">
                   {shown.map((s) => (
                     <article
                       key={s.offeringId}
-                      className="rounded-md border border-line bg-surface p-5"
+                      className={CARD}
                     >
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <h3 className="text-base font-semibold">
+                        <h3 className={SECTION_TITLE}>
                           {s.courseTitle ?? s.courseCode ?? "—"}
                           {s.courseCode ? (
                             <span className="ml-2 text-sm font-normal text-muted">
@@ -248,11 +245,6 @@ export function FacultyResultsPage() {
                           </dd>
                         </div>
                       </dl>
-                      {s.passed === null ? (
-                        <p className="mt-2 text-xs text-muted">
-                          Pass/fail unavailable — the grading policy is not configured.
-                        </p>
-                      ) : null}
                       <div className="mt-4">
                         <h4 className="text-xs font-semibold uppercase tracking-wider text-muted">
                           Grade distribution
@@ -263,7 +255,7 @@ export function FacultyResultsPage() {
                           ).map((g) => (
                             <li
                               key={g}
-                              className="flex items-baseline justify-between gap-2 rounded-md border border-line px-3 py-2"
+                              className="flex items-baseline justify-between gap-2 r-md border border-line bg-bg px-3 py-2"
                             >
                               <span className="font-medium">{g}</span>
                               <span className="tabular-nums">{s.distribution[g]}</span>

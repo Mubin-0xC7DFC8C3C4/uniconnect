@@ -181,10 +181,10 @@ export async function getMyFacultyResults(
     policies.gradingScale && policies.missing.length === 0
       ? new Set(policies.gradingScale.passingGrades.map((g) => g.toUpperCase()))
       : null;
+  // Plain language only: faculty cannot configure grading policy,
+  // so the page states the fact without internal detail.
   const passFailBlockedReason =
-    passing === null
-      ? `Pass/fail is unavailable — the grading policy is not configured (missing: ${policies.missing.join(", ")}). Configure it in Academic management before pass/fail counts can be shown.`
-      : null;
+    passing === null ? "Pass and fail counts are not available yet." : null;
 
   const placeholders = offeringIds.map(() => "?").join(", ");
   const offerings = await deps.db.all<OfferingRow>(

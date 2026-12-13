@@ -24,6 +24,7 @@ import { useMemo, useState } from "react";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { errMsg, facultyGet, useFacultyLoad } from "./faculty-api";
+import { BTN, BTN_GHOST } from "./faculty-ui";
 import { FacultyGate } from "./faculty-register-page";
 import {
   dayOfWeek,
@@ -35,8 +36,6 @@ import {
 } from "@/lib/routine/day-nav";
 import type { FacultyRoutine } from "@/lib/faculty/services/routine-read";
 
-const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
-const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
 
 export function FacultyRoutinePage() {
   const routine = useFacultyLoad(() => facultyGet<FacultyRoutine>("/faculty/routine"), []);
@@ -64,8 +63,8 @@ export function FacultyRoutinePage() {
 
         {routine.loading && !data ? (
           <div className="flex flex-col gap-3" aria-label="Loading your routine">
-            <div className="h-10 animate-pulse rounded-md bg-surface" />
-            <div className="h-24 animate-pulse rounded-md bg-surface" />
+            <div className="h-10 animate-pulse r-md bg-surface" />
+            <div className="h-24 animate-pulse r-md bg-surface" />
             <p className="text-sm text-muted">Loading your routine…</p>
           </div>
         ) : routine.error ? (
@@ -93,7 +92,7 @@ export function FacultyRoutinePage() {
               {data.versions
                 .map(
                   (v) =>
-                    `${v.sessionName ?? "Current session"} · Routine version ${v.versionNo}${v.publishedAt ? ` · published ${formatShortDate(v.publishedAt)}` : ""}`,
+                    `${v.sessionName ?? "Current session"}${v.publishedAt ? ` · published ${formatShortDate(v.publishedAt)}` : ""}`,
                 )
                 .join(" · ")}
             </p>
@@ -141,7 +140,7 @@ export function FacultyRoutinePage() {
                 {todays.map((e) => (
                   <article
                     key={e.id}
-                    className="grid grid-cols-2 gap-3 rounded-md border border-line bg-surface px-4 py-3 text-sm md:grid-cols-[1fr_1fr_1fr_2fr]"
+                    className="grid grid-cols-2 gap-3 r-lg border border-line bg-surface px-4 py-3 text-sm md:grid-cols-[1fr_1fr_1fr_2fr]"
                   >
                     <div>
                       <span className="block text-xs font-semibold uppercase tracking-wider text-muted md:hidden">

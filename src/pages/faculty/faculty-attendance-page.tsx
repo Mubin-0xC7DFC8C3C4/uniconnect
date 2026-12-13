@@ -10,7 +10,7 @@
  * The marking detail is NOT rebuilt here: it reuses the section
  * workspace Attendance tab (`/faculty/sections/:id?tab=attendance`),
  * which already has the roster table, full-roster save, cancel /
- * reopen, and the marks-sheet auto-sync. "Mark attendance" and each
+ * reopen. "Mark attendance" and each
  * history row's "Update" / "Reopen…" link there, with the session
  * date preselected. The history below always re-reads from the same
  * `GET …/attendance/history` query, so a save in the workspace shows
@@ -28,10 +28,8 @@ import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
 import { FacultyGate } from "./faculty-register-page";
 import { errMsg, facultyDownload, facultyGet, useFacultyLoad } from "./faculty-api";
+import { BTN, BTN_GHOST, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
 
-const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
-const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
-const INPUT = "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
 
 interface AssignedCourse {
   /** Null for routine-derived classes, which have no attendance workspace yet. */
@@ -111,8 +109,8 @@ export function FacultyAttendancePage() {
 
         {courses.loading && !courses.data ? (
           <div className="flex flex-col gap-3" aria-label="Loading your classes">
-            <div className="h-10 animate-pulse rounded-md bg-surface" />
-            <div className="h-10 w-2/3 animate-pulse rounded-md bg-surface" />
+            <div className="h-10 animate-pulse r-md bg-surface" />
+            <div className="h-10 w-2/3 animate-pulse r-md bg-surface" />
             <p className="text-sm text-muted">Loading your classes…</p>
           </div>
         ) : courses.error ? (
@@ -127,7 +125,7 @@ export function FacultyAttendancePage() {
           />
         ) : (
           <>
-            <section className="rounded-md border border-line bg-surface p-5">
+            <section className={CARD}>
               <div className="grid gap-3 md:grid-cols-3">
                 <label className="block text-sm font-medium">
                   Batch
@@ -205,9 +203,9 @@ export function FacultyAttendancePage() {
             </section>
 
             {selected ? (
-              <section className="rounded-md border border-line bg-surface p-5">
+              <section className={CARD}>
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-base font-semibold">
+                  <h2 className={SECTION_TITLE}>
                     Attendance history — {selected.courseCode} · {selected.batch} · Section {selected.section}
                   </h2>
                   <div className="flex flex-col items-end gap-1">
@@ -277,7 +275,7 @@ export function FacultyAttendancePage() {
                             <td className="py-2 pr-2">
                               {s.status === "CANCELLED" ? (
                                 <span className="text-danger">
-                                  CANCELLED{s.cancelReason ? ` (${s.cancelReason})` : ""}
+                                  Cancelled{s.cancelReason ? ` (${s.cancelReason})` : ""}
                                 </span>
                               ) : (
                                 "Held"

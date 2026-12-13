@@ -1,19 +1,10 @@
 /**
- * Faculty registration + approval gate (Phase 2 Stage A).
+ * Faculty registration + approval gate.
  *
- * Adapted from the Faculty module's frontend/src/pages/FacultyPages.tsx
- * (FacultyRegister, ApprovalState) into UniConnect's layout (PageHeader,
- * Tailwind, sonner). No demo mode, no dev-user header.
- *
- * FacultyGate reproduces the module's gate: it calls GET /faculty/me and
- * shows the ApprovalState unless the profile is APPROVED. Stage B wires
- * these pages to routes (/faculty/register, /faculty/*) — see
- * hidden_files/stage-b-integration-notes.md.
- *
- * NOTE (open item): a newly registered faculty user is created with
- * emailVerified=false, so Better Auth denies sign-in until the faculty
- * email is verified. Stage B must wire a verification/activation step
- * for faculty before an approved faculty member can sign in.
+ * FacultyGate calls GET /faculty/me and shows the ApprovalState
+ * unless the profile is APPROVED. Registration itself is public:
+ * the applicant cannot sign in until an administrator approves the
+ * application and the activation OTP verifies their email.
  */
 import { type FormEvent, type ReactNode, useState } from "react";
 import { Link } from "@tanstack/react-router";
@@ -21,13 +12,8 @@ import { toast } from "sonner";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState } from "@/components/empty-state";
 import { errMsg, facultyGet, facultyPost, useFacultyLoad } from "./faculty-api";
+import { BTN, CARD, INPUT, LABEL } from "./faculty-ui";
 
-const INPUT =
-  "w-full rounded-md border border-line bg-bg px-3 py-2 text-sm outline-none focus:border-accent";
-const LABEL = "flex flex-col gap-1 text-sm font-medium";
-const BTN =
-  "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
-const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
 
 export function ApprovalState({ status, name }: { status: string; name?: string }) {
   const copy: Record<string, [string, string]> = {
@@ -51,10 +37,7 @@ export function ApprovalState({ status, name }: { status: string; name?: string 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader kicker="Faculty" title={title} lede={body} />
-      {name ? <p className="text-sm text-muted">{name}</p> : null}
-      <p className="text-sm">
-        Status: <strong>{status}</strong>
-      </p>
+      {name ? <p className="text-sm text-muted">Application for {name}</p> : null}
     </div>
   );
 }
@@ -139,19 +122,19 @@ export function FacultyRegisterPage() {
         title="Faculty sign-up"
         lede="Register with your email. An administrator reviews every application."
       />
-      <form onSubmit={submit} className="flex max-w-xl flex-col gap-4" noValidate>
+      <form onSubmit={submit} className={`flex max-w-xl flex-col gap-4 ${CARD}`} noValidate>
         <label className={LABEL}>
           Full name
           <input name="fullName" required autoComplete="name" className={INPUT} />
         </label>
         <label className={LABEL}>
-          Institutional email
+          Email
           <input
             name="email"
             type="email"
             required
             autoComplete="email"
-            placeholder="name@university.example"
+            placeholder="you@example.com"
             className={INPUT}
           />
         </label>

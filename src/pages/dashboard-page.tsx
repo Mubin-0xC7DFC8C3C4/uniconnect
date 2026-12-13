@@ -444,7 +444,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
       section: "Connected Apps",
       tabId: "apps",
       title: "Connected Apps — none connected",
-      description: "Google Calendar, GitHub Student and the University LMS are not wired up yet",
+      description: "No external apps are connected to your account",
     },
     {
       id: "s-data",
@@ -1244,15 +1244,12 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                 {/* 6. CONNECTED APPS TAB */}
                 {!normalizedQuery && activeSettingsTab === "apps" ? (
                   <div className="mt-5 space-y-5">
-                    {/* The Google Calendar / GitHub Student / LMS
-                        toggles were removed 2026-11-28 — they defaulted
-                        to "Connected" with no integration behind them.
-                        The .ics export went with them: it was built
-                        from the sample timetable, which no longer
-                        exists as a routine. */}
+                    {/* No external app connections exist; this tab
+                        states that plainly instead of showing fake
+                        "Connected" toggles. */}
                     <EmptyState
                       title="No apps connected."
-                      body="Google Calendar, GitHub Student, and the University LMS are not connected — no integration exists yet. Nothing here syncs your schedule anywhere."
+                      body="No external apps are connected to your account."
                     />
                   </div>
                 ) : null}
@@ -1660,7 +1657,7 @@ function StudentSelfDeletionSection() {
               <button
                 type="submit"
                 disabled={busy}
-                className="inline-flex h-9 items-center rounded-full bg-danger px-4 type-xs font-medium text-white transition-ui disabled:opacity-50"
+                className="inline-flex h-9 items-center rounded-full bg-danger px-4 type-xs font-medium text-on-danger transition-ui disabled:opacity-50"
               >
                 {busy ? "Deleting…" : "Delete my account"}
               </button>
