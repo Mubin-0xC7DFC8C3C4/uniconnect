@@ -30,8 +30,10 @@
  *   profile at all (e.g. an OAuth-only account) -> `/register`. An admin
  *   is NOT admitted to the student area at all: admins must not open or
  *   navigate to any student's personal portal/dashboard, and must not
- *   impersonate students. An admin hitting a student route -> `/admin`
- *   (the "admin" decision). The one exception is an admin who is ALSO an
+ *   impersonate students. An admin hitting a student route gets the
+ *   "admin" decision, which the redirect mapper sends to the landing
+ *   page `/` (owner directive 2026-12-13: a wrong-role session on a
+ *   protected page lands on `/`, never on another area's dashboard). The one exception is an admin who is ALSO an
  *   active student (impossible through registration — it has no role
  *   field — and the bootstrap refuses to promote an existing student);
  *   such a user is admitted as a student.
@@ -72,16 +74,27 @@ export type SessionGate = {
   /**
    * True when auth is on, the visitor is NOT signed in, but a session
    * credential was still presented (the session-token cookie was sent
-   * with a non-empty value, or a bearer token was forwarded) and it no
-   * longer resolves to a user — i.e. the session genuinely expired (or
-   * was revoked). False/absent when no credential was presented at
-   * all: never signed in, or deliberately signed out (logout clears
-   * the cookie), so the "session expired" notice must NOT be shown
-   * (owner directive 2026-12-12). Set by `getSessionGateImpl`; the
+   * with a non-empty value, or a bearer token was forwarded) and the
+   * session row it names still exists but has expired — the session
+   * genuinely expired while the account exists. False/absent when no
+   * credential was presented at all: never signed in, or deliberately
+   * signed out (logout clears the cookie), so the "session expired"
+   * notice must NOT be shown (owner directive 2026-12-12). The
    * redirect mappers use it to choose between the plain login page
    * and the `?session=expired` notice.
    */
   sessionExpired?: boolean;
+  /**
+   * True when a session credential was presented but the session row
+   * it names no longer exists — the account was deleted/anonymised
+   * (deletion revokes every session row) or the session was revoked.
+   * A protected page refreshed or restored in this state goes
+   * straight to the landing page, plain, with no notice that could
+   * reveal account state (owner directive 2026-12-13). Distinct
+   * from `sessionExpired`: there the row survives, only its expiry
+   * passed, and the expired notice is shown.
+   */
+  sessionGone?: boolean;
   /** True when auth is disabled while a real database is configured. */
   authMisconfigured?: boolean;
 };
@@ -122,7 +135,8 @@ export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
   }
   // Student area: an admin is NOT admitted. Admins must not open or
   // navigate to any student's personal portal/dashboard, and must not
-  // impersonate students — the admin goes back to /admin. (An admin who
+  // impersonate students — the redirect mapper sends the admin to
+  // the landing page. (An admin who
   // is also an active student is admitted as a student; that combination
   // cannot arise through registration or bootstrap.)
   if (gate.isAdmin && gate.studentStatus !== "active") return "admin";

@@ -50,6 +50,50 @@ export function hasSessionExpiredNotice(search: string): boolean {
 // reveal account state. A later sign-in attempt with the deleted
 // credentials gets only the generic incorrect-credentials error.
 
+/** How a presented-but-unresolved session credential classifies. */
+export type PresentedSessionState = "none" | "expired" | "gone";
+
+/**
+ * Classify by the session row the presented credential names
+ * (owner directive 2026-12-13): no row → `gone` (account
+ * deleted/anonymised — deletion revokes every session row — or
+ * session revoked); row survives but expiry passed → `expired`
+ * (genuine expiry, notice shown); row still live but the session
+ * did not resolve (e.g. a tampered signature) → `gone`, the
+ * no-disclosure outcome.
+ */
+export function classifySessionRow(
+  row: { expiresAt: unknown } | null,
+  now: Date = new Date(),
+): Exclude<PresentedSessionState, "none"> {
+  if (!row) return "gone";
+  const expiry =
+    row.expiresAt instanceof Date
+      ? row.expiresAt
+      : new Date(String(row.expiresAt));
+  return expiry.getTime() <= now.getTime() ? "expired" : "gone";
+}
+
+/**
+ * The raw session token inside a Better Auth session-token cookie
+ * value (`token.signature`, possibly URL-encoded), or null when
+ * the value names no token.
+ */
+export function sessionTokenFromCookieValue(
+  value: string | null | undefined,
+): string | null {
+  if (!value || value.trim() === "") return null;
+  let decoded = value.trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // Keep the raw value — a malformed encoding simply will not
+    // match any session row and classifies as gone.
+  }
+  const token = decoded.split(".")[0]?.trim();
+  return token ? token : null;
+}
+
 /** Paths anyone may visit without a session (landing, auth, registration). */
 const PUBLIC_PATHS = new Set([
   "/",
@@ -69,17 +113,25 @@ const PUBLIC_PATHS = new Set([
  * when the session genuinely expired (`sessionExpired`), otherwise the
  * plain login page with no notice (a deliberate logout clears the
  * session cookie, so a restore after logout is never "expired") — or
- * null when the restored page is public and needs no redirect. Fail
+ * null when the restored page is public and needs no redirect. A
+ * presented credential whose session row is gone (`sessionGone` —
+ * account deleted/revoked) goes to the plain landing page instead,
+ * with no account-state notice (owner directive 2026-12-13). Fail
  * closed: any path that is not explicitly public is treated as
  * protected (a restored 404 is sent to login rather than trusted).
+ *
+ * The provider's revalidation uses `bfcacheRedirectForPath`
+ * (`./gate-redirects.ts`), which also covers signed-in wrong-role
+ * restores; this helper remains the signed-out mapping it shares.
  */
 export function loginRedirectForPath(
   pathname: string,
-  sessionExpired = false,
+  flags: { sessionExpired?: boolean; sessionGone?: boolean } = {},
 ): string | null {
   if (PUBLIC_PATHS.has(pathname)) return null;
+  if (flags.sessionGone) return "/";
   if (pathname === "/admin" || pathname.startsWith("/admin/")) {
-    return sessionExpired ? SESSION_EXPIRED_ADMIN_LOGIN_HREF : "/admin/login";
+    return flags.sessionExpired ? SESSION_EXPIRED_ADMIN_LOGIN_HREF : "/admin/login";
   }
-  return sessionExpired ? SESSION_EXPIRED_LOGIN_HREF : "/login";
+  return flags.sessionExpired ? SESSION_EXPIRED_LOGIN_HREF : "/login";
 }

@@ -6,7 +6,9 @@ import type { Deps } from './context.ts';
 import { mapProfile, requireAdmin, getLiveFacultyProfileRow } from './guards.ts';
 import { sendFacultyActivationEmail, sendFacultyRejectionEmail } from '../activation.server.ts';
 import { upsertHostFacultyProfile } from './linking.ts';
-import { deriveShortFormFromName } from '../short-form.ts';
+import { deriveShortFormFromName, claimableInitials, shortFormCandidates } from '../short-form.ts';
+import { loadApprovedFaculty, type ApprovedFaculty } from '../approved-faculty.ts';
+import { syncFacultyWorkspaces, workspaceSyncPortFromModuleDb } from './workspace-sync.ts';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -78,49 +80,42 @@ async function withUsers(deps: Deps, rows: any[]) {
 }
 
 /**
- * Approved-holder count per short form (host + module profiles,
- * one count per user). A short form with 2+ approved holders is a
- * duplicate: neither holder claims the routine classes (sole-holder
- * guard) until the admin edits one — the list/detail surface it so
- * the fix is easy (owner directive 2026-12-12).
+ * Other APPROVED faculty who could claim any of this person's
+ * candidate initials (variant matching, 2026-12-13). A shared
+ * candidate means those routine classes are claimed by neither
+ * holder (sole-holder guard) until the admin edits one short
+ * form — the list/detail surface the count so the fix is easy
+ * (owner directive 2026-12-12).
  */
-async function approvedShortFormHolders(
-  deps: Deps,
-): Promise<Map<string, number>> {
-  const rows = await deps.db.all(
-    `SELECT sf, count(*)::int AS holders FROM (
-       SELECT DISTINCT user_id, upper(btrim(short_form)) AS sf
-         FROM faculty_profiles
-        WHERE approval_status = 'APPROVED' AND btrim(coalesce(short_form, '')) <> ''
-       UNION
-       SELECT DISTINCT user_id, upper(btrim(short_form)) AS sf
-         FROM fac_faculty_profiles
-        WHERE approval_status = 'APPROVED' AND btrim(coalesce(short_form, '')) <> ''
-     ) holders GROUP BY sf`,
-  );
-  return new Map(rows.map((r: any) => [String(r.sf), Number(r.holders)]));
-}
-
-/** Other approved faculty holding this row's short form (0 = sole holder / none). */
-function shortFormSharedBy(
-  holders: Map<string, number>,
-  row: any,
+function countShortFormSharers(
+  approved: ApprovedFaculty[],
+  userId: string,
+  fullName: string | null,
+  storedShortForm: string | null,
 ): number {
-  const sf = typeof row.short_form === 'string' ? row.short_form.trim().toUpperCase() : '';
-  if (!sf) return 0;
-  const total = holders.get(sf) ?? 0;
-  return Math.max(0, total - (row.approval_status === 'APPROVED' ? 1 : 0));
+  const mine = new Set(shortFormCandidates(fullName, storedShortForm));
+  if (mine.size === 0) return 0;
+  return approved.filter(
+    (faculty) =>
+      faculty.userId !== userId &&
+      faculty.candidates.some((candidate) => mine.has(candidate)),
+  ).length;
 }
 
 export async function listFaculty(deps: Deps, p: Principal | null, status?: string) {
   requireAdmin(deps, p);
   const where = status ? 'WHERE approval_status = ?' : '';
   const rows = await deps.db.all(`SELECT * FROM fac_faculty_profiles ${where} ORDER BY created_at DESC`, status ? [oneOf(status, ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'] as const, 'status')] : []);
-  const holders = await approvedShortFormHolders(deps);
+  const approved = await loadApprovedFaculty((text) => deps.db.all(text));
   const withNames = await withUsers(deps, rows);
   return withNames.map((profile, i) => ({
     ...profile,
-    shortFormSharedBy: shortFormSharedBy(holders, rows[i]),
+    shortFormSharedBy: countShortFormSharers(
+      approved,
+      String((rows[i] as any).user_id),
+      profile.fullName,
+      ((rows[i] as any).short_form as string | null) ?? null,
+    ),
   }));
 }
 
@@ -134,11 +129,17 @@ export async function facultyHistory(deps: Deps, p: Principal | null, profileId:
   // department mapped, so an unmapped department is visible for
   // review instead of silently NULL.
   const host: any = await deps.db.get('SELECT id, short_form, department_id, approval_status FROM faculty_profiles WHERE user_id = ?', [(prof as any).user_id]);
-  const holders = await approvedShortFormHolders(deps);
+  const approved = await loadApprovedFaculty((text) => deps.db.all(text));
+  const profileWithUser = (await withUsers(deps, [prof]))[0];
   return {
     profile: {
-      ...(await withUsers(deps, [prof]))[0],
-      shortFormSharedBy: shortFormSharedBy(holders, prof),
+      ...profileWithUser,
+      shortFormSharedBy: countShortFormSharers(
+        approved,
+        String((prof as any).user_id),
+        profileWithUser.fullName,
+        ((prof as any).short_form as string | null) ?? null,
+      ),
     },
     hostProfile: host
       ? { id: String(host.id), shortForm: (host.short_form as string | null) ?? null, departmentId: (host.department_id as string | null) ?? null, approvalStatus: String(host.approval_status) }
@@ -194,7 +195,7 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
   const admin = requireAdmin(deps, p);
   const reason = str(reasonIn, 'Reason', { optional: decision === 'APPROVED', max: 500 }) || null;
   const now = deps.clock.now().toISOString();
-  const { from, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings } = await deps.db.transaction(async (tx) => {
+  const { from, userId: decidedUserId, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings } = await deps.db.transaction(async (tx) => {
     const row: any = await tx.get('SELECT * FROM fac_faculty_profiles WHERE id = ?', [profileId]);
     if (!row) throw notFound('Faculty profile not found');
     if (!TRANSITIONS[row.approval_status]?.includes(decision)) throw conflict(`Cannot change status from ${row.approval_status} to ${decision}`);
@@ -268,34 +269,34 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
           [shortForm, now, profileId],
         );
       }
-      if (shortForm) {
-        // Backfill the routine linkage from the raw teacher initial,
-        // in the same transaction: entries still unlinked whose raw
-        // short form matches become this faculty member's, and
-        // offerings those entries point at (still unlinked) follow.
-        // Only when the caller is the SOLE approved holder across
-        // host + module profiles — a shared initial must never be
-        // stamped onto one of its holders (the routine read applies
-        // the same rule to the raw path). Entries already linked to
-        // someone are never stolen; removed entries are untouched.
-        const holders = await tx.all<{ user_id: string }>(
-          `SELECT user_id FROM faculty_profiles
-            WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?
-           UNION
-           SELECT user_id FROM fac_faculty_profiles
-            WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?`,
-          [shortForm, shortForm],
+      {
+        // Backfill the routine linkage from the raw teacher
+        // initials, in the same transaction: entries still
+        // unlinked whose raw initial is one of this faculty
+        // member's claimable candidate forms (variant matching,
+        // 2026-12-13 — "Tajbin Jahan" claims "TJ" and "TJN")
+        // become theirs, and offerings those entries point at
+        // (still unlinked) follow. Only claimable initials are
+        // stamped: an initial another approved faculty member
+        // could also claim stays unlinked (sole-holder guard —
+        // the routine read applies the same rule to the raw
+        // path). Entries already linked to someone are never
+        // stolen; removed entries are untouched.
+        const approved = await loadApprovedFaculty((text) => tx.all(text));
+        const me = approved.find(
+          (faculty) => faculty.userId === String(row.user_id),
         );
-        shortFormSharedBy = holders.filter(
-          (h) => String(h.user_id) !== String(row.user_id),
-        ).length;
-        if (holders.length === 1 && String(holders[0].user_id) === String(row.user_id)) {
+        shortFormSharedBy = me
+          ? countShortFormSharers(approved, me.userId, me.fullName, me.storedShortForm)
+          : 0;
+        const claimed = claimableInitials(String(row.user_id), approved);
+        if (claimed.length > 0) {
           const entries = await tx.run(
             `UPDATE routine_entries SET faculty_profile_id = ?
               WHERE faculty_profile_id IS NULL
-                AND upper(btrim(faculty_short_form_raw)) = ?
+                AND upper(btrim(faculty_short_form_raw)) IN (${claimed.map(() => '?').join(', ')})
                 AND match_status <> 'removed'`,
-            [host.id, shortForm],
+            [host.id, ...claimed],
           );
           backfilledRoutineEntries = entries.changes;
           const offerings = await tx.run(
@@ -333,6 +334,22 @@ export async function decideFaculty(deps: Deps, p: Principal | null, profileId: 
     return { from: row.approval_status as string, userId: row.user_id as string, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings };
   });
   await deps.audit.write({ actorUserId: admin.userId, actorRole: admin.role, action: `FACULTY_${decision}`, entityType: 'faculty_profile', entityId: profileId, metadata: { from, reason, hostProfileId, departmentUnmapped, shortForm, shortFormSharedBy, backfilledRoutineEntries, backfilledOfferings } });
+
+  // Course-workspace auto-provisioning (2026-12-13): approval is
+  // the moment this faculty member's initials start resolving
+  // against the published routine, so provision their attendance
+  // workspaces now. Post-commit and best effort, like the
+  // activation email below — a sync failure never rolls the
+  // decision back, and the lazy sync on their courses load heals it.
+  if (decision === 'APPROVED') {
+    await syncFacultyWorkspaces(workspaceSyncPortFromModuleDb(deps.db), {
+      actorUserId: admin.userId,
+      facultyUserId: decidedUserId,
+      auditAlways: true,
+    }).catch((error) => {
+      console.error('[faculty] workspace sync after approval failed', error);
+    });
+  }
 
   // First approval only (A9: the welcome email goes out only on the
   // first approval — a reinstatement sends nothing): the approved

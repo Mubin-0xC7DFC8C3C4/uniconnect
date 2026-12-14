@@ -55,7 +55,7 @@ export function FacultyGate({ children }: { children: ReactNode }) {
     return (
       <EmptyState
         title="Faculty access unavailable"
-        body={me.error ?? "No faculty profile exists for this account. Register below to apply."}
+        body="This account cannot use faculty tools right now."
       />
     );
   }

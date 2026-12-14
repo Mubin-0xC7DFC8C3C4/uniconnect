@@ -351,7 +351,7 @@ export function FacultySettingsPage() {
       ) : me.error || !me.data ? (
         <EmptyState
           title="Faculty access unavailable"
-          body={me.error ?? "No faculty profile exists for this account. Register below to apply."}
+          body="This account cannot use faculty tools right now."
         />
       ) : approvalStatus === "PENDING" || approvalStatus === "REJECTED" ? (
         <ApprovalState status={approvalStatus} name={me.data.fullName ?? undefined} />

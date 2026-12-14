@@ -31,6 +31,10 @@
  */
 import type { DbPort } from "../registration/register.server.ts";
 import { classifyCourseCredit } from "../academic/course-credit.ts";
+import {
+  initialHolders,
+  loadApprovedFaculty,
+} from "../faculty/approved-faculty.ts";
 import type { RoutineEntry } from "./extract.server.ts";
 
 export interface RoutineSeedFailedCourse {
@@ -379,22 +383,18 @@ export async function seedRoutineAcademicStructure(
   const unlinkedTeacherInitials: string[] = [];
   const ambiguousTeacherInitials: string[] = [];
   if (printedInitialByNorm.size > 0) {
-    const initials = [...printedInitialByNorm.keys()];
-    const rows = await db.query(
-      `select id, upper(btrim(short_form)) as initial from faculty_profiles
-        where approval_status = 'APPROVED'
-          and upper(btrim(short_form)) in (${placeholders(initials.length)})`,
-      initials,
+    // Candidate matching (2026-12-13): an initial links only when
+    // exactly one APPROVED faculty member could claim it via any
+    // name-derived candidate form, and that holder has a host
+    // profile to link to.
+    const approved = await loadApprovedFaculty((text, params) =>
+      db.query(text, params) as Promise<Record<string, unknown>[]>,
     );
-    const byInitial = new Map<string, string[]>();
-    for (const r of rows) {
-      const key = String(r.initial);
-      byInitial.set(key, [...(byInitial.get(key) ?? []), String(r.id)]);
-    }
     for (const [key, printed] of printedInitialByNorm) {
-      const ids = byInitial.get(key) ?? [];
-      if (ids.length === 1) linkableProfileByInitial.set(key, ids[0]);
-      else if (ids.length === 0) unlinkedTeacherInitials.push(printed);
+      const holders = initialHolders(key, approved);
+      if (holders.length === 1 && holders[0].hostProfileId) {
+        linkableProfileByInitial.set(key, holders[0].hostProfileId);
+      } else if (holders.length <= 1) unlinkedTeacherInitials.push(printed);
       else ambiguousTeacherInitials.push(printed);
     }
   }

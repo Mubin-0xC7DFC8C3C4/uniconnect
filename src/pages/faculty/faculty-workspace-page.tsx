@@ -128,7 +128,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
       }>(`/faculty/sections/${id}/attendance/matrix`),
     [id],
   );
-  const [marks, setMarks] = useState<Record<string, "PRESENT" | "ABSENT">>({});
+  const [marks, setMarks] = useState<Record<string, "PRESENT" | "LATE" | "ABSENT">>({});
   const [dlg, setDlg] = useState<null | "cancel" | "reopen">(null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -137,7 +137,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
     if (day.data) {
       setMarks(
         Object.fromEntries(
-          day.data.students.filter((s) => s.status).map((s) => [s.studentRef, s.status as "PRESENT" | "ABSENT"]),
+          day.data.students.filter((s) => s.status).map((s) => [s.studentRef, s.status as "PRESENT" | "LATE" | "ABSENT"]),
         ),
       );
     }
@@ -180,11 +180,11 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
               disabled={busy || !d || cancelled || d.locked || !allMarked}
               onClick={() =>
                 act(async () => {
-                  const r = await facultyPut<{ present: number; absent: number }>(`/faculty/sections/${id}/attendance`, {
+                  const r = await facultyPut<{ present: number; late: number; absent: number }>(`/faculty/sections/${id}/attendance`, {
                     date,
                     records: d!.students.map((s) => ({ studentRef: s.studentRef, status: marks[s.studentRef] })),
                   });
-                  toast(`Saved: ${r.present} present, ${r.absent} absent`);
+                  toast(`Saved: ${r.present} present, ${r.late} late, ${r.absent} absent`);
                 })
               }
             >
@@ -230,7 +230,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
                     <td className="py-2 pr-2">{s.name}</td>
                     <td className="py-2">
                       <fieldset disabled={cancelled || d.locked} className="flex gap-2">
-                        {(["PRESENT", "ABSENT"] as const).map((v) => (
+                        {(["PRESENT", "LATE", "ABSENT"] as const).map((v) => (
                           <label
                             key={v}
                             className={`cursor-pointer r-md border px-3 py-1 transition-ui ${marks[s.studentRef] === v ? "border-accent bg-accent text-on-accent" : "border-line bg-bg hover:border-line-strong"}`}
@@ -242,7 +242,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
                               checked={marks[s.studentRef] === v}
                               onChange={() => setMarks((m) => ({ ...m, [s.studentRef]: v }))}
                             />
-                            {v === "PRESENT" ? "Present" : "Absent"}
+                            {v === "PRESENT" ? "Present" : v === "LATE" ? "Late" : "Absent"}
                           </label>
                         ))}
                       </fieldset>
@@ -311,7 +311,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
                     </td>
                     {s.cells.map((c, i) => (
                       <td key={i} className="py-2 pr-2 text-center">
-                        {c === "PRESENT" ? "P" : c === "ABSENT" ? "A" : c === "CANCELLED" ? "C" : "–"}
+                        {c === "PRESENT" ? "P" : c === "LATE" ? "L" : c === "ABSENT" ? "A" : c === "CANCELLED" ? "C" : "–"}
                       </td>
                     ))}
                     <td className="py-2 text-right">{s.percentage}</td>

@@ -116,7 +116,7 @@ export function AttendancePage() {
                           <span className="block font-medium text-fg">{h.courseCode}</span>
                           <span className="block type-xs text-muted">{h.courseTitle}</span>
                         </td>
-                        <td className="px-3 py-3">{h.status === "PRESENT" ? "Present" : "Absent"}</td>
+                        <td className="px-3 py-3">{h.status === "PRESENT" ? "Present" : h.status === "LATE" ? "Late" : "Absent"}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -26,7 +26,7 @@ export const Route = createFileRoute("/admin/faculty")({
     } catch {
       throw redirect({ to: "/admin/login" });
     }
-    const href = adminAreaRedirect(classifyGate(gate, "admin"), gate.sessionExpired ?? false);
+    const href = adminAreaRedirect(classifyGate(gate, "admin"), gate);
     if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "Faculty approval · Admin · UniConnect" }] }),

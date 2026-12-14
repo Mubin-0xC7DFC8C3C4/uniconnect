@@ -77,7 +77,7 @@ export async function recomputeSheet(tx: Db, course: SectionCourse, roster: Enro
        AND EXISTS (SELECT 1 FROM fac_attendance_records r WHERE r.session_id = s.id)`, [course.id]))!.n);
   const presentRows = await tx.all<any>(
     `SELECT r.student_ref, COUNT(*) AS n FROM fac_attendance_records r JOIN fac_attendance_sessions s ON s.id = r.session_id
-      WHERE s.section_course_id = ? AND s.status = 'HELD' AND r.status = 'PRESENT' GROUP BY r.student_ref`, [course.id]);
+      WHERE s.section_course_id = ? AND s.status = 'HELD' AND r.status IN ('PRESENT', 'LATE') GROUP BY r.student_ref`, [course.id]);
   const present = new Map(presentRows.map((r) => [r.student_ref as string, Number(r.n)]));
 
   const markRows = await tx.all<any>(

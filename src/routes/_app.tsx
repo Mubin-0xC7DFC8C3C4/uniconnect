@@ -18,7 +18,7 @@ import { useAppStore } from "@/lib/store";
  * user with no student profile to `/register`.
  * An admin is NOT admitted to the student area at all — admins must not
  * open or navigate to any student's personal portal/dashboard, and must
- * not impersonate students — so an admin is sent back to `/admin`.
+ * not impersonate students — so an admin is sent to the landing page `/`.
  * The old Zustand `signedIn` boolean is NOT consulted here — it is only
  * an in-memory cache of a backend-confirmed session (see `src/lib/store`)
  * and can never grant access on its own.
@@ -36,7 +36,7 @@ export const Route = createFileRoute("/_app")({
     } catch {
       throw redirect({ to: "/login" });
     }
-    const href = studentAreaRedirect(classifyGate(gate, "student"), gate.sessionExpired ?? false);
+    const href = studentAreaRedirect(classifyGate(gate, "student"), gate);
     if (href) throw redirect({ href });
   },
   component: AppLayout,

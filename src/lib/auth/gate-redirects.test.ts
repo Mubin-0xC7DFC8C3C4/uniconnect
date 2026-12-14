@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { classifyGate, type SessionGate } from "./session-gate.ts";
 import {
   adminAreaRedirect,
+  bfcacheRedirectForPath,
   facultyAreaRedirect,
   studentAreaRedirect,
 } from "./gate-redirects.ts";
@@ -38,7 +39,11 @@ import {
  *   2026-12-12 — after a logout nothing about expiry is shown)
  * - `/admin/login` — admin login, plain: the page detects the live
  *   student session and explains the account has no admin access
- * - `/register`, `/faculty/register`, `/admin` — as named
+ * - `/register`, `/faculty/register` — as named
+ * - `/` — the landing page: a wrong-role (admin) session on a
+ *   student/faculty page, or a presented credential whose session
+ *   row is gone (account deleted/revoked) on any protected page —
+ *   plain, no account-state notice (owner directive 2026-12-13)
  * - Post-login decisions are the `resolvePostLoginDecision` outcomes
  *   the `/login` page acts on: `dashboard` -> /dashboard,
  *   `faculty-dashboard` -> /faculty/dashboard, `register` -> /register,
@@ -84,42 +89,42 @@ describe("gate redirect mapping (each route guard's destination)", () => {
     assert.equal(adminAreaRedirect("admin-login"), "/admin/login");
     assert.equal(adminAreaRedirect("login"), "/admin/login");
     assert.equal(
-      adminAreaRedirect("login", true),
+      adminAreaRedirect("login", { sessionExpired: true }),
       SESSION_EXPIRED_ADMIN_LOGIN_HREF,
     );
     // Decisions the admin area never produces still fail closed
     // instead of admitting the visitor.
     assert.equal(adminAreaRedirect("register"), "/admin/login");
     assert.equal(
-      adminAreaRedirect("register", true),
+      adminAreaRedirect("register", { sessionExpired: true }),
       SESSION_EXPIRED_ADMIN_LOGIN_HREF,
     );
     assert.equal(adminAreaRedirect("admin"), "/admin/login");
     assert.equal(
-      adminAreaRedirect("admin", true),
+      adminAreaRedirect("admin", { sessionExpired: true }),
       SESSION_EXPIRED_ADMIN_LOGIN_HREF,
     );
   });
 
-  it("student area: allow renders; register -> /register; admin -> /admin; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
+  it("student area: allow renders; register -> /register; admin -> landing page; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(studentAreaRedirect("allow"), null);
     assert.equal(studentAreaRedirect("register"), "/register");
-    assert.equal(studentAreaRedirect("admin"), "/admin");
+    assert.equal(studentAreaRedirect("admin"), "/");
     assert.equal(studentAreaRedirect("login"), "/login");
-    assert.equal(studentAreaRedirect("login", true), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(studentAreaRedirect("login", { sessionExpired: true }), SESSION_EXPIRED_LOGIN_HREF);
     assert.equal(studentAreaRedirect("admin-login"), "/login");
     assert.equal(
-      studentAreaRedirect("admin-login", true),
+      studentAreaRedirect("admin-login", { sessionExpired: true }),
       SESSION_EXPIRED_LOGIN_HREF,
     );
   });
 
-  it("faculty area: allow renders; admin -> /admin; register -> /faculty/register; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
+  it("faculty area: allow renders; admin -> landing page; register -> /faculty/register; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(facultyAreaRedirect("allow"), null);
-    assert.equal(facultyAreaRedirect("admin"), "/admin");
+    assert.equal(facultyAreaRedirect("admin"), "/");
     assert.equal(facultyAreaRedirect("register"), "/faculty/register");
     assert.equal(facultyAreaRedirect("login"), "/login");
-    assert.equal(facultyAreaRedirect("login", true), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(facultyAreaRedirect("login", { sessionExpired: true }), SESSION_EXPIRED_LOGIN_HREF);
   });
 });
 
@@ -146,6 +151,13 @@ describe("authorization matrix: session type x student/admin area", () => {
       gate: { sessionExpired: true },
       studentArea: SESSION_EXPIRED_LOGIN_HREF,
       adminArea: SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+      postLogin: "dashboard",
+    },
+    {
+      label: "signed out, session row gone (account deleted/revoked)",
+      gate: { sessionGone: true },
+      studentArea: "/",
+      adminArea: "/",
       postLogin: "dashboard",
     },
     {
@@ -198,7 +210,7 @@ describe("authorization matrix: session type x student/admin area", () => {
     {
       label: "admin (no student profile)",
       gate: { signedIn: true, userId: "u1", isAdmin: true, studentStatus: null },
-      studentArea: "/admin",
+      studentArea: "/",
       adminArea: null,
       postLogin: "sign-out-admin",
     },
@@ -222,7 +234,7 @@ describe("authorization matrix: session type x student/admin area", () => {
         isAdmin: true,
         studentStatus: "pending_review",
       },
-      studentArea: "/admin",
+      studentArea: "/",
       adminArea: null,
       postLogin: "sign-out-admin",
     },
@@ -262,12 +274,12 @@ describe("authorization matrix: session type x student/admin area", () => {
     it(row.label, () => {
       const g = gate(row.gate);
       assert.equal(
-        studentAreaRedirect(classifyGate(g, "student"), g.sessionExpired ?? false),
+        studentAreaRedirect(classifyGate(g, "student"), g),
         row.studentArea,
         `${row.label}: student area`,
       );
       assert.equal(
-        adminAreaRedirect(classifyGate(g, "admin"), g.sessionExpired ?? false),
+        adminAreaRedirect(classifyGate(g, "admin"), g),
         row.adminArea,
         `${row.label}: admin area`,
       );
@@ -317,6 +329,7 @@ describe("authorization matrix: session type x faculty area", () => {
     label: string;
     input: Partial<FacultyGateInput>;
     sessionExpired?: boolean;
+    sessionGone?: boolean;
     facultyArea: string | null;
     postLogin: PostLoginDecision;
   };
@@ -334,6 +347,13 @@ describe("authorization matrix: session type x faculty area", () => {
       facultyArea: SESSION_EXPIRED_LOGIN_HREF,
       postLogin: "dashboard",
     },
+    {
+      label: "signed out, session row gone (account deleted/revoked)",
+      input: {},
+      sessionGone: true,
+      facultyArea: "/",
+      postLogin: "dashboard",
+    },
     ...(["PENDING", "APPROVED", "REJECTED", "SUSPENDED"] as const).map(
       (facultyStatus): Row => ({
         label: `faculty ${facultyStatus}`,
@@ -345,7 +365,7 @@ describe("authorization matrix: session type x faculty area", () => {
     {
       label: "admin with no faculty profile",
       input: { signedIn: true, isAdmin: true },
-      facultyArea: "/admin",
+      facultyArea: "/",
       postLogin: "sign-out-admin",
     },
     {
@@ -380,7 +400,7 @@ describe("authorization matrix: session type x faculty area", () => {
     it(row.label, () => {
       const input = facultyInput(row.input);
       assert.equal(
-        facultyAreaRedirect(classifyFacultyGate(input), row.sessionExpired ?? false),
+        facultyAreaRedirect(classifyFacultyGate(input), { sessionExpired: row.sessionExpired ?? false, sessionGone: row.sessionGone ?? false }),
         row.facultyArea,
         `${row.label}: faculty area`,
       );
@@ -436,5 +456,69 @@ describe("authorization matrix: session type x faculty area", () => {
       }),
       "faculty-dashboard",
     );
+  });
+});
+
+describe("bfcache restore destinations (Back behaves like refresh)", () => {
+  const signedOut = gate({});
+  const expired = gate({ sessionExpired: true });
+  const gone = gate({ sessionGone: true });
+  const admin = gate({ signedIn: true, userId: "admin1", isAdmin: true });
+  const student = gate({ signedIn: true, userId: "u1", studentStatus: "active" });
+  const faculty = gate({ signedIn: true, userId: "u2", studentStatus: null });
+
+  it("public pages never redirect", () => {
+    for (const path of ["/", "/login", "/admin/login", "/register", "/faculty/register"]) {
+      assert.equal(bfcacheRedirectForPath(path, gone), null, path);
+      assert.equal(bfcacheRedirectForPath(path, admin), null, path);
+    }
+  });
+
+  it("owner report 2026-12-13: admin session restored onto a faculty page goes to the landing page, not /admin", () => {
+    assert.equal(
+      bfcacheRedirectForPath("/faculty/dashboard", admin, "admin"),
+      "/",
+    );
+    assert.equal(
+      bfcacheRedirectForPath("/faculty/attendance", admin, "admin"),
+      "/",
+    );
+  });
+
+  it("deleted account: gone session restored onto any protected page goes to the plain landing page", () => {
+    assert.equal(bfcacheRedirectForPath("/faculty/dashboard", gone, "login"), "/");
+    assert.equal(bfcacheRedirectForPath("/dashboard", gone), "/");
+    assert.equal(bfcacheRedirectForPath("/admin", gone), "/");
+    assert.equal(bfcacheRedirectForPath("/bogus", gone), "/");
+  });
+
+  it("genuine expiry keeps the notice; deliberate logout stays plain", () => {
+    assert.equal(
+      bfcacheRedirectForPath("/faculty/dashboard", expired, "login"),
+      SESSION_EXPIRED_LOGIN_HREF,
+    );
+    assert.equal(bfcacheRedirectForPath("/dashboard", expired), SESSION_EXPIRED_LOGIN_HREF);
+    assert.equal(
+      bfcacheRedirectForPath("/admin", expired),
+      SESSION_EXPIRED_ADMIN_LOGIN_HREF,
+    );
+    assert.equal(bfcacheRedirectForPath("/faculty/dashboard", signedOut, "login"), "/login");
+    assert.equal(bfcacheRedirectForPath("/dashboard", signedOut), "/login");
+    assert.equal(bfcacheRedirectForPath("/admin", signedOut), "/admin/login");
+  });
+
+  it("admitted sessions stay; wrong-role sessions follow the guard mapping", () => {
+    assert.equal(bfcacheRedirectForPath("/dashboard", student), null);
+    assert.equal(bfcacheRedirectForPath("/faculty/dashboard", faculty, "allow"), null);
+    assert.equal(bfcacheRedirectForPath("/admin", admin), null);
+    // Student session restored onto an admin page: the preserved
+    // 2026-12-11 behaviour — /admin/login explains no admin access.
+    assert.equal(bfcacheRedirectForPath("/admin", student), "/admin/login");
+    // Admin session restored onto a student page: landing page.
+    assert.equal(bfcacheRedirectForPath("/dashboard", admin), "/");
+    // Signed-in restore of an unknown path stays (guards re-check
+    // on the next navigation); signed-out fails closed to /login.
+    assert.equal(bfcacheRedirectForPath("/bogus", student), null);
+    assert.equal(bfcacheRedirectForPath("/bogus", signedOut), "/login");
   });
 });

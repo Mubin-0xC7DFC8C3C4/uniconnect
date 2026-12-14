@@ -28,6 +28,7 @@ import { env } from "../env.server";
 import { gateIdentityEnabled } from "./gate-identity.server";
 import {
   authConfigured,
+  classifyPresentedSession,
   getSessionUser,
   presentedSessionCredential,
 } from "./verify.server";
@@ -77,6 +78,21 @@ export async function getSessionGateImpl(
     };
   }
 
+  // Classify the presented credential BEFORE resolving the session:
+  // resolving an expired session may clean its row up, erasing the
+  // evidence that distinguishes genuine expiry (row survives, expiry
+  // passed → expired notice) from a deleted/revoked account (row
+  // gone → plain landing page, owner directive 2026-12-13). The
+  // gate-identity preview materialises its own session, so its
+  // credential is never a session row — skip classification there.
+  const presentedState =
+    !gateIdentityEnabled() && presentedSessionCredential(bearerToken)
+      ? await classifyPresentedSession(bearerToken, async (text, params) => {
+          const sql = await getSql();
+          return sql.query(text, params);
+        })
+      : null;
+
   const user = await getSessionUser(bearerToken);
   if (!user) {
     return {
@@ -86,14 +102,23 @@ export async function getSessionGateImpl(
       userId: null,
       studentStatus: null,
       isAdmin: false,
-      // Genuine expiry only: a session credential was presented (the
-      // cookie is still sent / the bearer is still forwarded) but it
-      // no longer resolves to a user. No credential at all means never
-      // signed in — or deliberately signed out, which clears the
-      // cookie — so the "session expired" notice must NOT be shown
-      // (owner directive 2026-12-12). The redirect mappers use this
-      // to choose between the plain login page and `?session=expired`.
-      sessionExpired: presentedSessionCredential(bearerToken),
+      // Genuine expiry only: the session row still exists but its
+      // expiry passed. No credential at all means never signed in —
+      // or deliberately signed out, which clears the cookie — so
+      // the "session expired" notice must NOT be shown (owner
+      // directive 2026-12-12). A presented credential whose row is
+      // gone means the account was deleted or the session revoked:
+      // `sessionGone` sends protected pages to the plain landing
+      // page with no account-state notice (2026-12-13). The
+      // redirect mappers choose the destination from these flags.
+      sessionExpired:
+        presentedState === "expired" ||
+        // Preview gate identity: no session row to classify, keep
+        // the historical presented-credential behaviour.
+        (presentedState === null &&
+          gateIdentityEnabled() &&
+          presentedSessionCredential(bearerToken)),
+      sessionGone: presentedState === "gone",
     };
   }
 

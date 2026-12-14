@@ -8,6 +8,7 @@ import { mapSectionCourse, requireAdmin, requireApprovedFaculty, requireOwnedSec
 import type { SectionCourse } from './guards.ts';;
 import { resolveOfferingForNewAssignment, syncFacultyAssignment, upsertHostFacultyProfile } from './linking.ts';
 import { getMyFacultyRoutine, type FacultyRoutineEntry } from './routine-read.ts';
+import { syncFacultyWorkspaces, workspaceSyncPortFromModuleDb } from './workspace-sync.ts';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'];
 const present = (c: SectionCourse) => ({
@@ -115,9 +116,13 @@ export async function adminListAssignments(deps: Deps, p: Principal | null) {
  * `weeklyDashboard` therefore UNION the assignment rows with
  * `getMyFacultyRoutine` entries, deduped in favour of the assignment
  * row (which carries the workspace link + attendance session).
- * Routine-only classes have `sectionCourseId: null` — no
- * `fac_section_courses` row is ever synthesised for them, and the
- * page links them to the routine instead of a course workspace.
+ * Since 2026-12-13 `listMyCourses` first auto-provisions the
+ * workspaces from the published routine (workspace-sync.ts), so
+ * routine classes normally arrive WITH a workspace; a class whose
+ * workspace could not be provisioned (initial shared with another
+ * approved faculty member, or history owned by a previous teacher)
+ * still lists with `sectionCourseId: null` and links to the
+ * routine instead of a course workspace.
  */
 const normalizeCourseKey = (code: string | null | undefined) =>
   (code ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -134,6 +139,18 @@ const routineCourseTitle = (e: FacultyRoutineEntry) =>
 
 export async function listMyCourses(deps: Deps, p: Principal | null) {
   const { profile } = await requireApprovedFaculty(deps, p);
+  // Course-workspace auto-provisioning (2026-12-13): the published
+  // routine's classes must have attendance workspaces without any
+  // manual assignment step. Sync this faculty member first
+  // (idempotent; also heals an already-published routine and any
+  // earlier sync failure). Best effort — a sync failure must never
+  // break the courses list, which still shows routine classes.
+  await syncFacultyWorkspaces(workspaceSyncPortFromModuleDb(deps.db), {
+    actorUserId: profile.userId,
+    facultyUserId: profile.userId,
+  }).catch((error) => {
+    console.error('[faculty] workspace sync failed', error);
+  });
   const rows = await deps.db.all('SELECT * FROM fac_section_courses WHERE faculty_profile_id = ? AND active = true ORDER BY course_code', [profile.id]);
   const assigned = rows.map((r) => {
     const base = present(mapSectionCourse(r));

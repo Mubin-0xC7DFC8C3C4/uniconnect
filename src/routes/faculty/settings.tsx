@@ -10,7 +10,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
  * faculty user (any approval state; the page itself renders by state —
  * a SUSPENDED requester must still see their pending deletion request,
  * so the page does NOT use `FacultyGate`). Signed-out visitors go to
- * `/login`; signed-in admins with no faculty profile go to `/admin`;
+ * `/login`; signed-in admins with no faculty profile go to the landing page `/`;
  * signed-in users with no faculty profile go to `/faculty/register`.
  *
  * No faculty shell exists (Phase 1 §1.5; Phases 2A–2F built none): the
@@ -22,7 +22,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 export const Route = createFileRoute("/faculty/settings")({
   beforeLoad: async () => {
     const gate = await getFacultyGate();
-    const href = facultyAreaRedirect(gate.decision, gate.gate.sessionExpired ?? false);
+    const href = facultyAreaRedirect(gate.decision, gate.gate);
     if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "Settings · Faculty · UniConnect" }] }),

@@ -152,7 +152,7 @@ function sx(value: string | number | null): Cell {
  * session. The history view is one row per session with totals, and
  * the PDF p. 2 card is the same shape — so the workbook mirrors it:
  * - "Attendance": one row per (HELD session, student) — Date |
- *   Student Name | Student ID | Present/Absent — ordered by date,
+ *   Student Name | Student ID | Status — ordered by date,
  *   then student ID. Filterable/sortable in Excel; a sheet per
  *   session would explode with a term's worth of classes.
  * - "Summary": one row per session (Date | Status | Total |
@@ -168,7 +168,7 @@ export interface AttendanceDetailRow {
   date: string;
   studentName: string;
   studentId: string;
-  status: "Present" | "Absent";
+  status: "Present" | "Late" | "Absent";
 }
 
 export interface AttendanceSessionRow {
@@ -189,7 +189,7 @@ export interface AttendanceWorkbookInput {
 
 export async function buildAttendanceWorkbook(input: AttendanceWorkbookInput): Promise<Buffer> {
   const detailRows: Row[] = [
-    headerRow(["Date", "Student Name", "Student ID", "Present/Absent"]),
+    headerRow(["Date", "Student Name", "Student ID", "Status"]),
     ...input.detail.map((r) => [sx(r.date), sx(r.studentName), sx(r.studentId), sx(r.status)] as Row),
   ];
   const summaryRows: Row[] = [

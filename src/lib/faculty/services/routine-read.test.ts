@@ -406,7 +406,7 @@ describe("faculty routine short-form match + dashboard union (owner flow)", () =
     assert.deepEqual(mineFrank.entries, [], "Frank sees neither SAS row");
   });
 
-  it("dashboard/courses union routine classes, dedupe against assignments, null sectionCourseId", async () => {
+  it("dashboard/courses union routine classes, dedupe against assignments, workspaces auto-provisioned", async () => {
     await h.pg.exec(
       `insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, room, batch_id, section_id, faculty_profile_id, course_short_form_raw, faculty_short_form_raw, match_status, routine_version_id)
          values
@@ -429,14 +429,18 @@ describe("faculty routine short-form match + dashboard union (owner flow)", () =
     assert.equal(ai[0].source, "assignment");
     const dsp = courses.find((c) => c.courseCode === "CSE-134");
     assert.ok(dsp, "routine-only DSP course appears");
-    assert.equal(dsp.id, null);
-    assert.equal(dsp.sectionCourseId, null, "no fac_section_courses row is synthesised");
-    assert.equal(dsp.source, "routine");
+    // Owner brief 2026-12-13: loading courses auto-provisions the
+    // attendance workspace from the published routine, so the
+    // routine-only class arrives WITH a workspace (no manual
+    // assignment step) and lists as assignment-backed.
+    assert.ok(dsp.id, "auto-provisioned workspace id");
+    assert.equal(dsp.sectionCourseId, dsp.id);
+    assert.equal(dsp.source, "assignment");
     const facRows = await h.pg.query<{ n: number }>(
       `select count(*)::int as n from fac_section_courses where faculty_profile_id = $1`,
       [a.profileId],
     );
-    assert.equal(facRows.rows[0].n, 1, "still only the real assignment row");
+    assert.equal(facRows.rows[0].n, 2, "assignment row + auto-provisioned DSP workspace, no duplicate AI row");
 
     const dashRes = await h.call("GET", "/faculty/dashboard?date=2026-12-13", a.userId);
     assert.equal(dashRes.status, 200, JSON.stringify(dashRes.json));
@@ -451,10 +455,10 @@ describe("faculty routine short-form match + dashboard union (owner flow)", () =
     assert.equal(sunday.length, 1, "Sun 09:00 AI appears once");
     assert.ok(sunday[0].sectionCourseId, "assignment row preferred on the dashboard too");
     const wednesday = dash.days[3].classes;
-    assert.deepEqual(
-      wednesday.map((c) => [c.courseCode, c.sectionCourseId, c.source]),
-      [["CSE-134", null, "routine"]],
-    );
+    assert.equal(wednesday.length, 1, "Wed DSP appears once");
+    assert.equal(wednesday[0].courseCode, "CSE-134");
+    assert.ok(wednesday[0].sectionCourseId, "auto-provisioned workspace backs the dashboard class");
+    assert.equal(wednesday[0].source, "assignment");
   });
 
   it("decideFaculty falls back to the derived module short form and backfills routine + offering links", async () => {

@@ -1,6 +1,11 @@
 import { getRequest } from "@tanstack/react-start/server";
 import { gateIdentityEnabled } from "./gate-identity.server";
 import { auth, authConfigured, SESSION_TOKEN_COOKIE } from "./server";
+import {
+  classifySessionRow,
+  sessionTokenFromCookieValue,
+  type PresentedSessionState,
+} from "./session-expired.ts";
 
 /**
  * Server-side session resolution (server-only).
@@ -87,17 +92,71 @@ export async function getSessionUser(
  * says nothing about a live session.
  */
 export function presentedSessionCredential(bearerToken?: string): boolean {
-  if (bearerToken && bearerToken.trim() !== "") return true;
-  const request = getRequest();
-  if (!request) return false;
-  const cookieHeader = request.headers.get("cookie") ?? "";
-  for (const pair of cookieHeader.split(";")) {
-    const trimmed = pair.trim();
-    if (!trimmed.startsWith(`${SESSION_TOKEN_COOKIE}=`)) continue;
-    const value = trimmed.slice(SESSION_TOKEN_COOKIE.length + 1).trim();
-    if (value !== "") return true;
+  return presentedSessionToken(bearerToken) !== null;
+}
+
+/**
+ * The raw session token the current request presented, or null when
+ * it presented none. The cookie value is Better Auth's signed
+ * `token.signature` pair — only the token part names the session
+ * row. A bearer token (live preview) is the raw token already.
+ */
+export function presentedSessionToken(bearerToken?: string): string | null {
+  const raw =
+    bearerToken && bearerToken.trim() !== ""
+      ? bearerToken.trim()
+      : (() => {
+          const request = getRequest();
+          if (!request) return null;
+          const cookieHeader = request.headers.get("cookie") ?? "";
+          for (const pair of cookieHeader.split(";")) {
+            const trimmed = pair.trim();
+            if (!trimmed.startsWith(`${SESSION_TOKEN_COOKIE}=`)) continue;
+            const value = trimmed.slice(SESSION_TOKEN_COOKIE.length + 1).trim();
+            if (value !== "") return value;
+          }
+          return null;
+        })();
+  return sessionTokenFromCookieValue(raw);
+}
+
+/**
+ * Classify a presented session credential by its session row
+ * (owner directive 2026-12-13):
+ * - no credential presented → `none` (never signed in, or a
+ *   deliberate logout cleared the cookie — plain login page);
+ * - the session row still exists but its expiry passed → `expired`
+ *   (the account exists; the "session expired" notice is shown);
+ * - no session row → `gone` (the account was deleted/anonymised —
+ *   deletion revokes every session row — or the session was
+ *   revoked; protected pages go to the plain landing page, with no
+ *   notice revealing account state).
+ *
+ * Must run BEFORE `auth.api.getSession`: resolving an expired
+ * session may clean its row up, which would erase the evidence
+ * that distinguishes expiry from deletion. A lookup failure falls
+ * back to `expired` — the pre-2026-12-13 behaviour for any
+ * presented-but-unresolved credential.
+ */
+export async function classifyPresentedSession(
+  bearerToken: string | undefined,
+  query: (
+    text: string,
+    params: unknown[],
+  ) => Promise<Record<string, unknown>[]>,
+  now: Date = new Date(),
+): Promise<PresentedSessionState> {
+  const token = presentedSessionToken(bearerToken);
+  if (!token) return "none";
+  try {
+    const rows = await query(
+      `select "expiresAt" from "session" where "token" = $1 limit 1`,
+      [token],
+    );
+    return classifySessionRow(rows[0] ? { expiresAt: rows[0].expiresAt } : null, now);
+  } catch {
+    return "expired";
   }
-  return false;
 }
 
 /**

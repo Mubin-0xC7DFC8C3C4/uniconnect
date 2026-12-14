@@ -18,18 +18,19 @@
  *    faculty's classes (this covers entries whose
  *    `faculty_profile_id` is NULL or points elsewhere, e.g. a class
  *    matched before the host profile existed).
- * 4. The caller's short form (owner flow: faculty classes are the
- *    routine rows carrying their teacher initial — the Assignments
- *    UI is removed, so this path must work on its own). The short
- *    form is the host profile's, falling back to the module
- *    profile's, normalised upper-case. Entries whose raw
- *    `faculty_short_form_raw` equals it are the faculty's classes
- *    ONLY when exactly one approved faculty member holds that short
- *    form across host + module profiles, and that holder is the
- *    caller: when two approved faculty share an initial, neither
- *    claims the raw rows (explicit host-profile / linked-offering
- *    matches above still work), so a shared initial can never show
- *    one teacher another teacher's classes.
+ * 4. The caller's candidate initials (owner flow: faculty classes
+ *    are the routine rows carrying their teacher initial — the
+ *    Assignments UI is removed, so this path must work on its own).
+ *    Candidates are the name-derived variant forms ("Tajbin Jahan"
+ *    claims both "TJ" and the routine's "TJN"; an admin-set short
+ *    form stands alone — see `../../short-form.ts`). Entries whose
+ *    raw `faculty_short_form_raw` equals a candidate are the
+ *    faculty's classes ONLY for candidates the caller solely holds
+ *    among approved faculty: when two approved faculty could claim
+ *    the same initial via any candidate, neither claims those raw
+ *    rows (explicit host-profile / linked-offering matches above
+ *    still work), so a shared initial can never show one teacher
+ *    another teacher's classes.
  *
  * An entry matching any path is returned once (`matchedVia` says
  * which path matched first — host profile, then linked offering,
@@ -57,6 +58,8 @@
 import type { Principal } from "../adapters/interfaces.ts";
 import type { Deps } from "./context.ts";
 import { requireApprovedFaculty } from "./guards.ts";
+import { claimableInitials } from "../short-form.ts";
+import { loadApprovedFaculty } from "../approved-faculty.ts";
 
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"];
 
@@ -104,10 +107,10 @@ export interface FacultyRoutine {
    */
   shortForm: string | null;
   /**
-   * True when the raw short-form path is claimable by the caller
-   * (exactly one approved holder across host + module profiles, and
-   * it is the caller). False when there is no short form or another
-   * approved faculty member shares it.
+   * True when at least one of the caller's candidate initials is
+   * claimable by them alone (no other approved faculty member
+   * could claim it via any candidate form). False when there are
+   * no candidates or every candidate is shared.
    */
   shortFormClaimed: boolean;
   versions: FacultyRoutineVersion[];
@@ -155,23 +158,16 @@ export async function getMyFacultyRoutine(
   );
   const linkedOfferingIds = linked.map((r) => String(r.course_offering_id));
 
-  // Raw short-form claim: only when the caller is the SOLE approved
-  // holder of the short form across host + module profiles. A second
-  // approved holder (either table) means the initial is ambiguous —
-  // neither holder claims the raw rows.
-  let shortFormClaimed = false;
-  if (shortForm) {
-    const holders = await deps.db.all<{ user_id: string }>(
-      `SELECT user_id FROM faculty_profiles
-        WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?
-       UNION
-       SELECT user_id FROM fac_faculty_profiles
-        WHERE approval_status = 'APPROVED' AND upper(btrim(short_form)) = ?`,
-      [shortForm, shortForm],
-    );
-    shortFormClaimed =
-      holders.length === 1 && String(holders[0].user_id) === profile.userId;
-  }
+  // Raw initial claim: the caller's candidate initials that no
+  // other approved faculty member could also claim (sole-holder
+  // guard across variant forms). A candidate another approved
+  // faculty member shares is ambiguous — neither holder claims
+  // those raw rows.
+  const approved = await loadApprovedFaculty((text) =>
+    deps.db.all<Record<string, unknown>>(text),
+  );
+  const claimedInitials = claimableInitials(profile.userId, approved);
+  const shortFormClaimed = claimedInitials.length > 0;
 
   const versionRows = await deps.db.all<VersionRow>(
     `SELECT rv.id, rv.version_no, rv.published_at, rv.routine_upload_id, sess.name AS session_name
@@ -210,9 +206,11 @@ export async function getMyFacultyRoutine(
     conditions.push(`re.course_offering_id IN (${linkedOfferingIds.map(() => "?").join(", ")})`);
     params.push(...linkedOfferingIds);
   }
-  if (shortFormClaimed && shortForm) {
-    conditions.push("upper(btrim(re.faculty_short_form_raw)) = ?");
-    params.push(shortForm);
+  if (claimedInitials.length > 0) {
+    conditions.push(
+      `upper(btrim(re.faculty_short_form_raw)) IN (${claimedInitials.map(() => "?").join(", ")})`,
+    );
+    params.push(...claimedInitials);
   }
   if (conditions.length === 0 || versions.length === 0) {
     return {

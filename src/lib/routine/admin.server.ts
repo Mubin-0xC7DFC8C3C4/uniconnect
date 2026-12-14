@@ -105,6 +105,55 @@ export interface RoutineAdminDeps {
     db: DbPort,
     input: RoutinePublishedInput,
   ) => Promise<DispatchResult>;
+  /**
+   * Test seam for the post-publish course-workspace provisioning
+   * (2026-12-13). Defaults to the real sync over the same DbPort;
+   * best effort after commit, exactly like the notification step —
+   * a sync failure is audited and swallowed, never fails the
+   * publish, and the lazy sync on a faculty member's courses load
+   * heals it.
+   */
+  syncWorkspaces?: (db: DbPort, actorUserId: string) => Promise<unknown>;
+}
+
+/**
+ * Provision faculty course workspaces from the now-current routine
+ * after a publish/restore commits. Best effort: failure is audited
+ * (`faculty.workspaces_sync_failed`) and swallowed.
+ */
+async function syncWorkspacesBestEffort(
+  deps: RoutineAdminDeps,
+  db: DbPort,
+  adminUserId: string,
+): Promise<void> {
+  try {
+    if (deps.syncWorkspaces) {
+      await deps.syncWorkspaces(db, adminUserId);
+      return;
+    }
+    const { syncFacultyWorkspaces } = await import(
+      "../faculty/services/workspace-sync.ts"
+    );
+    await syncFacultyWorkspaces(
+      { query: (text, params = []) => db.query(text, params) },
+      { actorUserId: adminUserId, auditAlways: true },
+    );
+  } catch (error) {
+    try {
+      await db.query(
+        `insert into audit_logs (actor_user_id, action, target_user_id, target_type, target_id, metadata, created_at)
+         values ($1, 'faculty.workspaces_sync_failed', null, 'routine', null, $2::jsonb, now())`,
+        [
+          adminUserId,
+          JSON.stringify({
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        ],
+      );
+    } catch {
+      // Audit is best effort too; publish/restore already committed.
+    }
+  }
 }
 
 async function resolveDb(deps: RoutineAdminDeps): Promise<DbPort> {
@@ -1037,6 +1086,10 @@ export async function publishRoutineImpl(
       detail: `routine_published version ${result.versionNo}`,
     },
   );
+  // Course-workspace auto-provisioning (2026-12-13): the published
+  // routine's classes get their attendance workspaces now, so
+  // /faculty/attendance is populated without manual assignments.
+  await syncWorkspacesBestEffort(deps, db, adminUserId);
   return {
     versionNo: result.versionNo,
     entries: result.entries,
@@ -1285,5 +1338,6 @@ export async function restoreRoutineVersionImpl(
       detail: `routine.restored version ${result.versionNo} (from v${result.sourceVersionNo})`,
     },
   );
+  await syncWorkspacesBestEffort(deps, db, adminUserId);
   return { versionNo: result.versionNo, sourceVersionNo: result.sourceVersionNo, entries: result.entries, accounting: result.accounting };
 }

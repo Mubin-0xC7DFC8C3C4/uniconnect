@@ -61,7 +61,7 @@ export interface MyAttendanceHistoryRow {
   date: string;
   courseCode: string;
   courseTitle: string;
-  status: "PRESENT" | "ABSENT";
+  status: "PRESENT" | "LATE" | "ABSENT";
 }
 
 export interface MyAttendance {
@@ -127,13 +127,13 @@ export async function getMyAttendanceImpl(
     // before this student enrolled — neither counts.
     if (r.session_date == null || r.status == null) continue;
     course.totalConducted += 1;
-    if (String(r.status) === "PRESENT") course.attended += 1;
+    if (String(r.status) === "PRESENT" || String(r.status) === "LATE") course.attended += 1;
     else course.missed += 1;
     history.push({
       date: String(r.session_date),
       courseCode: course.courseCode,
       courseTitle: course.courseTitle,
-      status: String(r.status) as "PRESENT" | "ABSENT",
+      status: String(r.status) as "PRESENT" | "LATE" | "ABSENT",
     });
   }
   const courses = [...byCourse.values()];

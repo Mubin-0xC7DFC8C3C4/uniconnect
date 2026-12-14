@@ -18,6 +18,11 @@
  */
 import type { RoutineEntry } from "./extract.server.ts";
 import { getSql } from "../db.ts";
+import {
+  initialHolders,
+  loadApprovedFaculty,
+  type ApprovedFaculty,
+} from "../faculty/approved-faculty.ts";
 
 export type RoutineMatchStatus =
   | "matched"
@@ -42,13 +47,21 @@ export interface RoutineDb {
   findCourseByShortForm(shortForm: string): Promise<{ id: string; code: string } | null>;
   /**
    * D8 (Owner Decision Resolution 2026-12-11): returns EVERY
-   * faculty profile sharing the short form — never a single
-   * arbitrary row. Short forms carry NO unique constraint (two
-   * faculty may legitimately share one), so the matcher must see
-   * all matches to tell "unknown" (0) from "ambiguous" (2+) apart.
-   * The caller never auto-links an ambiguous short form.
+   * approved faculty member who could claim the short form —
+   * never a single arbitrary row. Short forms carry NO unique
+   * constraint (two faculty may legitimately share one), so the
+   * matcher must see all matches to tell "unknown" (0) from
+   * "ambiguous" (2+) apart. The caller never auto-links an
+   * ambiguous short form. Since 2026-12-13 the match is
+   * candidate-based: a routine initial matches a faculty member
+   * when it is ANY of their name-derived candidate forms
+   * ("Tajbin Jahan" claims both "TJ" and "TJN"), and the
+   * sole-approved-holder guard applies across candidates. `id`
+   * is the host `faculty_profiles.id` to link, or null for an
+   * approved faculty member with no host row yet (counts as a
+   * holder for ambiguity, but there is nothing to link to).
    */
-  findFacultyByShortForm(shortForm: string): Promise<{ id: string }[]>;
+  findFacultyByShortForm(shortForm: string): Promise<{ id: string | null }[]>;
   /**
    * Batch numbers are unique per program, not globally. Callers that
    * know the program (extraction seeds BSc CSE; correction/restore
@@ -87,6 +100,16 @@ export function createRoutineDbFromPort(db: import("../registration/register.ser
 function buildRoutineDb(
   query: <T>(text: string, params: unknown[]) => Promise<T[]>,
 ): RoutineDb {
+  // Approved faculty + candidate initials, loaded once per matcher
+  // instance (extraction / correction / restore) — the candidate
+  // set is small and the same for every entry in the run.
+  let approvedPromise: Promise<ApprovedFaculty[]> | null = null;
+  const approvedFaculty = () => {
+    approvedPromise ??= loadApprovedFaculty(
+      query as (text: string, params: unknown[]) => Promise<Record<string, unknown>[]>,
+    );
+    return approvedPromise;
+  };
   return {
     async findCourseByShortForm(shortForm) {
       // limit 2: several courses sharing one normalized short form
@@ -100,14 +123,14 @@ function buildRoutineDb(
       return rows.length === 1 ? rows[0] : null;
     },
     async findFacultyByShortForm(shortForm) {
-      // D8: no `limit 1` — every profile sharing the short form is
-      // returned so the matcher can mark the entry ambiguous instead
-      // of silently picking one.
-      const rows = await query<{ id: string }>(
-        `select id from faculty_profiles where upper(btrim(short_form)) = $1`,
-        [shortForm.trim().toUpperCase()],
-      );
-      return rows;
+      // D8 + variant matching (2026-12-13): every APPROVED faculty
+      // member whose candidate initials include the printed form —
+      // no `limit 1`, so the matcher can mark the entry ambiguous
+      // instead of silently picking one holder.
+      const approved = await approvedFaculty();
+      return initialHolders(shortForm, approved).map((faculty) => ({
+        id: faculty.hostProfileId,
+      }));
     },
     async findBatch(batchNo, programId) {
       const rows = await query<{ id: string }>(
@@ -277,7 +300,7 @@ export async function matchRoutineEntries(
   opts: { programId?: string | null } = {},
 ): Promise<{ entries: MatchedRoutineEntry[]; summary: RoutineMatchSummary }> {
   const courseCache = new Map<string, { id: string; code: string } | null>();
-  const facultyCache = new Map<string, { id: string }[]>();
+  const facultyCache = new Map<string, { id: string | null }[]>();
   const batchCache = new Map<string, { id: string } | null>();
   const sectionCache = new Map<string, { id: string } | null>();
   const offeringCache = new Map<string, { id: string } | null>();
@@ -308,16 +331,18 @@ export async function matchRoutineEntries(
       notes.push(`unknown course short form "${e.courseShortForm}"`);
     }
 
-    // D8 + owner directive 2026-12-12: short-form-first EXACT
-    // matching. The lookup returns every profile sharing the short
-    // form: 1 → link; 0 or 2+ → the teacher is simply not linked
-    // yet. That NEVER sets the primary status and never blocks
-    // publishing — the class is real whether or not the teacher
-    // has an account — and no faculty account is ever created from
-    // the PDF. The note keeps the reason visible, and the initial
-    // itself is preserved on the stored row.
+    // D8 + owner directives 2026-12-12 / 2026-12-13: candidate
+    // matching against approved faculty. The lookup returns every
+    // approved holder of the printed initial (any candidate form):
+    // exactly one with a host profile → link; none, several, or a
+    // holder with no host row yet → the teacher is simply not
+    // linked yet. That NEVER sets the primary status and never
+    // blocks publishing — the class is real whether or not the
+    // teacher has an account — and no faculty account is ever
+    // created from the PDF. The note keeps the reason visible, and
+    // the initial itself is preserved on the stored row.
     let faculty: { id: string } | null = null;
-    let facultyMatches: { id: string }[] = [];
+    let facultyMatches: { id: string | null }[] = [];
     let facultyAmbiguous = false;
     if (e.facultyShortForm) {
       const fKey = e.facultyShortForm.trim().toUpperCase();
@@ -326,9 +351,9 @@ export async function matchRoutineEntries(
         facultyMatches = await db.findFacultyByShortForm(e.facultyShortForm);
         facultyCache.set(fKey, facultyMatches);
       }
-      if (facultyMatches.length === 1) {
-        faculty = facultyMatches[0];
-      } else if (facultyMatches.length === 0) {
+      if (facultyMatches.length === 1 && facultyMatches[0].id) {
+        faculty = { id: facultyMatches[0].id };
+      } else if (facultyMatches.length <= 1) {
         notes.push(`teacher "${e.facultyShortForm}" not linked yet`);
       } else {
         facultyAmbiguous = true;
@@ -391,7 +416,7 @@ export async function matchRoutineEntries(
     // agrees with the notes, which list them all.
     if (status === "matched") summary.matched += 1;
     if (!course) summary.unknownCourse += 1;
-    if (e.facultyShortForm && facultyMatches.length === 0) summary.unknownFaculty += 1;
+    if (e.facultyShortForm && !faculty && !facultyAmbiguous) summary.unknownFaculty += 1;
     if (facultyAmbiguous) summary.ambiguous += 1;
     if (!batch || !section) summary.missingBatchSection += 1;
     out.push({

@@ -8,7 +8,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
  * Route-level faculty guard (server-side, not component-only):
  * `/faculty/dashboard` requires a signed-in faculty user. Signed-out
  * visitors go to `/login`; signed-in admins with no faculty profile go
- * to `/admin`; signed-in users with no faculty profile go to
+ * to the landing page `/`; signed-in users with no faculty profile go to
  * `/faculty/register` (where they apply). A faculty profile in any
  * state is admitted — `FacultyGate` inside the page shows the exact
  * state ("Awaiting approval", "Account suspended") instead of a
@@ -17,7 +17,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 export const Route = createFileRoute("/faculty/dashboard")({
   beforeLoad: async () => {
     const gate = await getFacultyGate();
-    const href = facultyAreaRedirect(gate.decision, gate.gate.sessionExpired ?? false);
+    const href = facultyAreaRedirect(gate.decision, gate.gate);
     if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "My week · Faculty · UniConnect" }] }),

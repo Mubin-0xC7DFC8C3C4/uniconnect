@@ -47,6 +47,7 @@ interface HistorySession {
   cancelReason: string | null;
   total: number;
   attended: number;
+  late: number;
   notAttended: number;
   percentage: string;
 }
@@ -121,7 +122,7 @@ export function FacultyAttendancePage() {
         ) : list.length === 0 ? (
           <EmptyState
             title="No attendance courses yet"
-            body="Your classes from the published routine appear on your dashboard and routine. Attendance marking opens here once a course workspace is available for a class."
+            body="Your classes appear here automatically from the published routine. If the routine is published and your classes are still missing, please contact the administrator."
           />
         ) : (
           <>

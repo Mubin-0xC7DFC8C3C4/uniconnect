@@ -27,8 +27,10 @@
  *   ("Awaiting approval", "Account suspended"). A suspended faculty
  *   member can sign in (email already verified) and must see why
  *   their tools are locked, not a redirect loop.
- * - signed-in admin with no faculty profile -> `admin` (`/admin` —
- *   admins must not enter faculty tools as faculty).
+ * - signed-in admin with no faculty profile -> `admin` (the
+ *   redirect mapper sends them to the landing page `/` — admins
+ *   must not enter faculty tools as faculty, and a wrong-role
+ *   session never lands on another area's dashboard).
  * - signed-in, no faculty profile, not admin -> `register`
  *   (`/faculty/register` — where they apply).
  */

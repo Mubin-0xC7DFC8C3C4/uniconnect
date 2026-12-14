@@ -1501,7 +1501,7 @@ async function main() {
       const sheets = await readXlsxFile(dlPath);
       expect(sheets.map((s) => s.sheet).join(",") === "Attendance,Summary", `unexpected sheets: ${JSON.stringify(sheets.map((s) => s.sheet))}`);
       const detail = sheets.find((s) => s.sheet === "Attendance").data;
-      expect(JSON.stringify(detail[0]) === JSON.stringify(["Date", "Student Name", "Student ID", "Present/Absent"]), `unexpected header: ${JSON.stringify(detail[0])}`);
+      expect(JSON.stringify(detail[0]) === JSON.stringify(["Date", "Student Name", "Student ID", "Status"]), `unexpected header: ${JSON.stringify(detail[0])}`);
       expect(detail.length === 2, `expected 1 data row, got ${detail.length - 1}`);
       expect(JSON.stringify(detail[1]) === JSON.stringify([h14Date, ACTIVE_STUDENT.fullName, ACTIVE_STUDENT.studentId, "Absent"]), `unexpected row: ${JSON.stringify(detail[1])}`);
       const summary = sheets.find((s) => s.sheet === "Summary").data;

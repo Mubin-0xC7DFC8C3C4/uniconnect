@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { authEnabled } from "./client";
-import { loginRedirectForPath } from "./session-expired";
+import { bfcacheRedirectForPath } from "./gate-redirects";
 
 /**
  * App-wide client provider mounted once near the root (in `src/routes/__root.tsx`):
@@ -16,15 +16,17 @@ import { loginRedirectForPath } from "./session-expired";
  * when the browser restores a page from bfcache, no navigation runs and
  * the route guards never re-check the session — a logged-out visitor
  * would see the stale protected page. On a persisted restore, ask the
- * server whether the session still exists; if it does not, and the
- * restored page is not public, leave for the login page. The
- * "session expired" notice is shown ONLY when the session genuinely
- * expired (`sessionExpired` on the gate — a credential was presented
- * but no longer resolves); a restore after a deliberate logout goes
- * to the plain login page with no notice (owner directive 2026-12-12).
- * A live session means the restore is legitimate, so nothing happens
- * — authenticated Back navigation keeps working exactly as before. A
- * failed check reloads the page so the guards run on a fresh boot
+ * server who the session belongs to now and apply the SAME redirect
+ * mapping the route guards use (`bfcacheRedirectForPath`), so Back
+ * lands exactly where refresh would (owner directive 2026-12-13):
+ * - session gone (account deleted/revoked) → plain landing page;
+ * - wrong-role session (e.g. an admin session restored onto a
+ *   faculty page) → landing page, never another area's dashboard;
+ * - genuinely expired session → login page with the expired notice;
+ * - deliberate logout → plain login page, no notice;
+ * - a session the area admits → stay; authenticated Back navigation
+ *   keeps working exactly as before.
+ * A failed check reloads the page so the guards run on a fresh boot
  * instead of trusting stale DOM.
  * (The `no-store` header in `server/middleware/security-headers.ts` is
  * the first layer: it keeps the browser from keeping the page for
@@ -39,13 +41,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!authEnabled) return;
       void (async () => {
         try {
+          const pathname = window.location.pathname;
           const { getSessionGate } = await import("./session.functions");
           const gate = await getSessionGate();
-          if (gate.signedIn) return;
-          const target = loginRedirectForPath(
-            window.location.pathname,
-            gate.sessionExpired ?? false,
-          );
+          let facultyDecision;
+          if (pathname === "/faculty" || pathname.startsWith("/faculty/")) {
+            const { getFacultyGate } = await import(
+              "../faculty/route-gate.functions"
+            );
+            facultyDecision = (await getFacultyGate()).decision;
+          }
+          const target = bfcacheRedirectForPath(pathname, gate, facultyDecision);
           if (target) window.location.href = target;
         } catch {
           window.location.reload();

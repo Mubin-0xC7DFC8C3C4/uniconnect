@@ -8,7 +8,9 @@ import type { Deps } from './context.ts';
 import { requireCourseOwnerOrAdmin, requireOwnedSectionCourse } from './guards.ts';
 import { assertEditable, ensureSheet, recomputeSheet } from './marksSheet.ts';
 
-const ATT = ['PRESENT', 'ABSENT'] as const;
+// Present / Late / Absent (owner brief 2026-12-13). Late counts as
+// attended everywhere attendance is totalled.
+const ATT = ['PRESENT', 'LATE', 'ABSENT'] as const;
 
 export async function getDay(deps: Deps, p: Principal | null, courseId: string, dateIn: unknown) {
   const { course } = await requireOwnedSectionCourse(deps, p, courseId);
@@ -33,14 +35,14 @@ export async function saveAttendance(deps: Deps, p: Principal | null, courseId: 
   if (!Array.isArray(b.records) || b.records.length === 0) throw validation('records must be a non-empty array');
   const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
   const rosterRefs = new Set(roster.map((s) => s.studentRef));
-  const seen = new Map<string, 'PRESENT' | 'ABSENT'>();
+  const seen = new Map<string, 'PRESENT' | 'LATE' | 'ABSENT'>();
   for (const [i, raw] of (b.records as unknown[]).entries()) {
     const r = ensureObject(raw);
     if (typeof r.studentRef !== 'string' || !rosterRefs.has(r.studentRef)) throw validation(`records[${i}]: student is not enrolled in this section`);
     if (seen.has(r.studentRef)) throw validation(`records[${i}]: duplicate student`);
     seen.set(r.studentRef, oneOf(r.status, ATT, `records[${i}].status`));
   }
-  if (seen.size !== rosterRefs.size) throw validation('Attendance must be marked (Present or Absent) for every enrolled student');
+  if (seen.size !== rosterRefs.size) throw validation('Attendance must be marked (Present, Late or Absent) for every enrolled student');
   const now = deps.clock.now().toISOString();
 
   const sessionId = await deps.db.transaction(async (tx) => {
@@ -59,8 +61,9 @@ export async function saveAttendance(deps: Deps, p: Principal | null, courseId: 
     return s.id as string;
   });
   const present = [...seen.values()].filter((v) => v === 'PRESENT').length;
-  await deps.audit.write({ actorUserId: principal.userId, actorRole: principal.role, action: 'ATTENDANCE_SAVED', entityType: 'attendance_session', entityId: sessionId, metadata: { date, present, absent: seen.size - present } });
-  return { sessionId, date, present, absent: seen.size - present };
+  const late = [...seen.values()].filter((v) => v === 'LATE').length;
+  await deps.audit.write({ actorUserId: principal.userId, actorRole: principal.role, action: 'ATTENDANCE_SAVED', entityType: 'attendance_session', entityId: sessionId, metadata: { date, present, late, absent: seen.size - present - late } });
+  return { sessionId, date, present, late, absent: seen.size - present - late };
 }
 
 export async function cancelClass(deps: Deps, p: Principal | null, courseId: string, body: unknown) {
@@ -124,7 +127,8 @@ export async function getHistory(deps: Deps, p: Principal | null, courseId: stri
   const rows = await deps.db.all<any>(
     `SELECT s.id, s.session_date, s.status, s.cancel_reason, s.cancelled_at, s.reopened_at,
             COUNT(r.id) AS total,
-            COALESCE(SUM(CASE WHEN r.status = 'PRESENT' THEN 1 ELSE 0 END), 0) AS attended
+            COALESCE(SUM(CASE WHEN r.status IN ('PRESENT', 'LATE') THEN 1 ELSE 0 END), 0) AS attended,
+            COALESCE(SUM(CASE WHEN r.status = 'LATE' THEN 1 ELSE 0 END), 0) AS late
        FROM fac_attendance_sessions s
        LEFT JOIN fac_attendance_records r ON r.session_id = s.id
       WHERE s.section_course_id = ?
@@ -146,6 +150,7 @@ export async function getHistory(deps: Deps, p: Principal | null, courseId: stri
         reopenedAt: (r.reopened_at as string | null) ?? null,
         total,
         attended,
+        late: Number(r.late ?? 0),
         notAttended: total - attended,
         percentage: fmt(attendancePercentage(attended, total)),
       };
@@ -169,7 +174,7 @@ export async function getMatrix(deps: Deps, p: Principal | null, courseId: strin
     dates: sessions.map((s) => ({ date: s.session_date, status: s.status as 'HELD' | 'CANCELLED', counted: s.status === 'HELD' && withRecords.has(s.id) })),
     students: roster.map((st) => {
       const cells = sessions.map((s) => (s.status === 'CANCELLED' ? 'CANCELLED' : ((rmap.get(`${s.id}|${st.studentRef}`) as string | undefined) ?? null)));
-      const present = heldSessions.filter((s) => rmap.get(`${s.id}|${st.studentRef}`) === 'PRESENT').length;
+      const present = heldSessions.filter((s) => ['PRESENT', 'LATE'].includes(rmap.get(`${s.id}|${st.studentRef}`) ?? '')).length;
       return { studentRef: st.studentRef, studentId: st.studentNumber, name: st.name, cells, presentDays: present, percentage: fmt(attendancePercentage(present, held)), attendanceMarks: fmt(calcAttendanceMarks(present, held, course.maxAttendance)) };
     }),
   };

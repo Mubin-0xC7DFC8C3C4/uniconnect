@@ -319,7 +319,7 @@ describe("GET /faculty/sections/:id/attendance.xlsx (Phase 2E)", () => {
     const wb = await readWorkbook(file.buffer);
     assert.deepEqual([...wb.keys()], ["Attendance", "Summary"]);
     const detail = wb.get("Attendance")!;
-    assert.deepEqual(detail[0], ["Date", "Student Name", "Student ID", "Present/Absent"]);
+    assert.deepEqual(detail[0], ["Date", "Student Name", "Student ID", "Status"]);
     assert.equal(detail.length, 1 + 5, "one row per roster student");
     const byId = new Map(detail.slice(1).map((r) => [String(r[2]), r]));
     assert.deepEqual(byId.get("232-115-001"), ["2026-12-07", "'=2+2", "232-115-001", "Present"]);

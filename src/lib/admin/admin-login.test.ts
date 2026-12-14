@@ -51,8 +51,10 @@ describe("admin route guard — /admin redirects to the dedicated admin login", 
     // has no admin access (owner report 2026-12-11). Part 1
     // (2026-12-12): the helper also takes the genuine-expiry flag, so
     // a signed-out visitor with a genuinely expired session is told
-    // so, while a deliberate logout shows no notice.
-    assert.ok(route.includes('adminAreaRedirect(classifyGate(gate, "admin"), gate.sessionExpired ?? false)'));
+    // so, while a deliberate logout shows no notice. 2026-12-13: the
+    // flag became the gate's notice flags (expiry vs gone/deleted —
+    // a gone session lands on / plain, never here with a notice).
+    assert.ok(route.includes('adminAreaRedirect(classifyGate(gate, "admin"), gate)'));
     assert.ok(
       !route.includes('throw redirect({ to: "/dashboard" })'),
       "the /admin guard must NOT bounce a signed-in user to /dashboard (which re-gated them to /login)",

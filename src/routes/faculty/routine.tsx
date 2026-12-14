@@ -9,7 +9,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
  * rule as `/faculty/dashboard` and `/faculty/attendance`: a signed-in
  * faculty user (any approval state; `FacultyGate` shows the state).
  * Signed-out visitors go to `/login`; signed-in admins with no
- * faculty profile go to `/admin`; signed-in users with no faculty
+ * faculty profile go to the landing page `/`; signed-in users with no faculty
  * profile go to `/faculty/register`. Which classes the page shows is
  * enforced by the API (`GET /faculty/routine` returns only the
  * caller's own linked classes).
@@ -17,7 +17,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
 export const Route = createFileRoute("/faculty/routine")({
   beforeLoad: async () => {
     const gate = await getFacultyGate();
-    const href = facultyAreaRedirect(gate.decision, gate.gate.sessionExpired ?? false);
+    const href = facultyAreaRedirect(gate.decision, gate.gate);
     if (href) throw redirect({ href });
   },
   head: () => ({ meta: [{ title: "Routine · Faculty · UniConnect" }] }),

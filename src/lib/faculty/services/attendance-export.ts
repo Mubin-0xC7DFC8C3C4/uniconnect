@@ -77,7 +77,7 @@ export async function getAttendanceXlsx(
       date: String(r.session_date),
       studentName: (r.full_name as string | null) ?? String(r.student_ref),
       studentId: (r.student_id as string | null) ?? "",
-      status: (r.status === "PRESENT" ? "Present" : "Absent") as "Present" | "Absent",
+      status: (r.status === "PRESENT" ? "Present" : r.status === "LATE" ? "Late" : "Absent") as "Present" | "Late" | "Absent",
     }));
 
   // Summary rows: every session, with its preserved counts — exactly
@@ -87,7 +87,7 @@ export async function getAttendanceXlsx(
     const key = String(r.session_id);
     const entry = bySession.get(key) ?? { total: 0, attended: 0 };
     entry.total += 1;
-    if (r.status === "PRESENT") entry.attended += 1;
+    if (r.status === "PRESENT" || r.status === "LATE") entry.attended += 1;
     bySession.set(key, entry);
   }
   const summary: AttendanceSessionRow[] = sessions.map((s) => {

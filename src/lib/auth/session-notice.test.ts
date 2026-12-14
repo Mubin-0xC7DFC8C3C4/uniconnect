@@ -21,19 +21,32 @@ import { fileURLToPath } from "node:url";
 const dir = dirname(fileURLToPath(import.meta.url));
 const read = (name: string) => readFileSync(join(dir, name), "utf8");
 
-test("getSessionGateImpl reports sessionExpired only when a credential was presented but no longer resolves", () => {
+test("getSessionGateImpl classifies a presented credential: expired row -> notice, gone row -> landing", () => {
   const src = read("session.server.ts");
+  // Classification runs BEFORE session resolution, so resolving an
+  // expired session cannot clean its row up and erase the evidence
+  // that distinguishes expiry from deletion (2026-12-13).
+  const classifyAt = src.indexOf("classifyPresentedSession(bearerToken");
+  const resolveAt = src.indexOf("await getSessionUser(bearerToken)");
   assert.ok(
-    src.includes("sessionExpired: presentedSessionCredential(bearerToken)"),
-    "the signed-out gate must carry sessionExpired from presentedSessionCredential",
+    classifyAt !== -1 && resolveAt !== -1 && classifyAt < resolveAt,
+    "the presented credential must be classified before getSessionUser",
   );
-  // It must only appear on the signed-out branch (no user), never on
-  // a signed-in gate — a live session is not "expired".
-  const signedOutAt = src.indexOf("if (!user) {");
-  const expiredAt = src.indexOf("sessionExpired: presentedSessionCredential");
   assert.ok(
-    signedOutAt !== -1 && expiredAt !== -1 && expiredAt > signedOutAt,
-    "sessionExpired must be set inside the !user branch",
+    src.includes('sessionExpired:') && src.includes('presentedState === "expired"'),
+    "sessionExpired only for a surviving-but-expired session row",
+  );
+  assert.ok(
+    src.includes('sessionGone: presentedState === "gone"'),
+    "a gone session row (deleted/revoked account) must set sessionGone",
+  );
+  // Both flags only on the signed-out branch — a live session is
+  // neither expired nor gone.
+  const signedOutAt = src.indexOf("if (!user) {");
+  const goneAt = src.indexOf("sessionGone: presentedState");
+  assert.ok(
+    signedOutAt !== -1 && goneAt !== -1 && goneAt > signedOutAt,
+    "sessionGone must be set inside the !user branch",
   );
 });
 
@@ -53,7 +66,7 @@ test("presentedSessionCredential checks the session-token cookie and the bearer 
   );
   // An empty cookie value (e.g. after a clear) must NOT count.
   assert.ok(
-    src.includes('if (value !== "") return true;'),
+    src.includes('if (value !== "") return value;'),
     "only a non-empty session cookie counts as presented",
   );
 });
