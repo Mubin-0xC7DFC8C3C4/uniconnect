@@ -314,3 +314,76 @@ describe("events & news publish notifications (0046)", () => {
     assert.equal((await notificationRows()).length, 1);
   });
 });
+
+describe("homepage notices feed includes routine publications", () => {
+  async function seedRoutinePublication(publishedAt: string, versionNo = 1) {
+    await t.pg.exec(`
+      insert into academic_sessions(id, name, term, year, status)
+        values ('sess-feed','Autumn 2026','Autumn',2026,'active')
+        on conflict (id) do nothing;
+      insert into routine_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, status, published_at)
+        values ('ru-feed-${versionNo}','${ADMIN}','routine.pdf','k${versionNo}','sess-feed','published','${publishedAt}');
+      insert into routine_versions(id, academic_session_id, routine_upload_id, version_no, published_by, published_at, is_current)
+        values ('rv-feed-${versionNo}','sess-feed','ru-feed-${versionNo}',${versionNo},'${ADMIN}','${publishedAt}',true);
+      insert into routine_entries(id, routine_upload_id, day_of_week, start_time, end_time, match_status)
+        values ('re-feed-${versionNo}a','ru-feed-${versionNo}',0,'09:00','10:00','matched'),
+               ('re-feed-${versionNo}b','ru-feed-${versionNo}',1,'09:00','10:00','matched'),
+               ('re-feed-${versionNo}c','ru-feed-${versionNo}',2,'09:00','10:00','removed');
+    `);
+  }
+
+  it("notice feed unions routine publications, newest first (published_at DESC)", async () => {
+    await t.pg.exec(`
+      insert into events_news(id, kind, title, body, status, published_at, created_at) values
+        ('n-old','notice','Older notice','Body.','published','2026-12-01T09:00:00Z','2026-12-01T09:00:00Z'),
+        ('n-new','notice','Newer notice','Body.','published','2026-12-10T09:00:00Z','2026-12-10T09:00:00Z'),
+        ('n-draft','notice','Draft notice','Body.','draft',null,'2026-12-12T09:00:00Z');
+    `);
+    await seedRoutinePublication("2026-12-05T09:00:00Z");
+
+    const feed = await listPublishedImpl("notice", { db });
+    assert.deepEqual(
+      feed.items.map((i) => [i.kind, i.title]),
+      [
+        ["notice", "Newer notice"],
+        ["routine", "New class routine published"],
+        ["notice", "Older notice"],
+      ],
+    );
+    const routine = feed.items[1];
+    assert.equal(routine.id, "routine:rv-feed-1");
+    assert.equal(routine.category, "Routine");
+    // Removed entries are not counted; wording mirrors the notification.
+    assert.equal(
+      routine.body,
+      "A new class routine (version 1) for Autumn 2026 is now available — 2 classes.",
+    );
+    assert.equal(routine.publishedAt, "2026-12-05T09:00:00.000Z");
+  });
+
+  it("kind 'routine' returns only routine publications; events stay separate", async () => {
+    await seedRoutinePublication("2026-12-05T09:00:00Z");
+    const only = await listPublishedImpl("routine", { db });
+    assert.deepEqual(only.items.map((i) => i.kind), ["routine"]);
+    assert.deepEqual((await listPublishedImpl("event", { db })).items, []);
+    // Single-record read resolves the routine feed id too.
+    const single = await getPublishedImpl("routine:rv-feed-1", { db });
+    assert.equal(single.kind, "routine");
+    await assert.rejects(() => getPublishedImpl("routine:missing", { db }), /NOT_FOUND/);
+  });
+
+  it("a routine published after the latest notice leads the feed (no stale snapshot)", async () => {
+    await t.pg.exec(`
+      insert into events_news(id, kind, title, body, status, published_at, created_at) values
+        ('n-1','notice','Existing notice','Body.','published','2026-12-01T09:00:00Z','2026-12-01T09:00:00Z');
+    `);
+    assert.deepEqual(
+      (await listPublishedImpl("notice", { db })).items.map((i) => i.title),
+      ["Existing notice"],
+    );
+    await seedRoutinePublication("2026-12-15T09:00:00Z");
+    const feed = await listPublishedImpl("notice", { db }, 4);
+    assert.equal(feed.items[0].kind, "routine");
+    assert.equal(feed.items.length, 2);
+  });
+});

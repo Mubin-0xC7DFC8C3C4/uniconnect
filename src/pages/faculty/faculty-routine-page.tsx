@@ -15,12 +15,14 @@
  * a faculty member with no matching classes sees the empty state,
  * never another faculty member's classes.
  *
- * Routine download is INTENTIONALLY deferred (owner decision A10):
- * this page has no download button. The existing "Download routine
- * (CSV)" on the dashboard still reads the admin-entered assignment
- * timetable and is untouched.
+ * "Download routine (PDF)" (D10, superseding the A10 deferral)
+ * downloads the faculty member's own whole-week classes from the
+ * current published routine; the server derives identity from the
+ * session and re-reads the published routine on every download.
+ * The page also re-reads on focus (D12), so a newly published
+ * routine appears without a manual reload.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { errMsg, facultyGet, useFacultyLoad } from "./faculty-api";
@@ -35,12 +37,30 @@ import {
   todayIso,
 } from "@/lib/routine/day-nav";
 import type { FacultyRoutine } from "@/lib/faculty/services/routine-read";
+import { downloadMyFacultyRoutinePdf } from "@/lib/downloads/downloads-client";
 
 
 export function FacultyRoutinePage() {
   const routine = useFacultyLoad(() => facultyGet<FacultyRoutine>("/faculty/routine"), []);
   const [dayIso, setDayIso] = useState(() => todayIso());
+  const [downloading, setDownloading] = useState(false);
+  const [dlError, setDlError] = useState<string | null>(null);
   const data = routine.data;
+
+  // D12: re-read the current published routine when the page
+  // regains focus, so a new publish shows without a manual reload.
+  const reload = routine.reload;
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible") void reload();
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [reload]);
 
   const dow = dayOfWeek(dayIso);
   const todays = useMemo(
@@ -59,6 +79,28 @@ export function FacultyRoutinePage() {
           kicker="Faculty"
           title="Routine"
           lede="Your classes from the published class routine — one day at a time, in class-time order."
+          actions={
+            data && data.entries.length > 0 ? (
+              <div className="flex flex-col items-end gap-1">
+                <button
+                  className={BTN_GHOST}
+                  disabled={downloading}
+                  onClick={() => {
+                    setDlError(null);
+                    setDownloading(true);
+                    void downloadMyFacultyRoutinePdf()
+                      .catch((e) => setDlError(errMsg(e)))
+                      .finally(() => setDownloading(false));
+                  }}
+                >
+                  {downloading ? "Downloading…" : "Download routine (PDF)"}
+                </button>
+                {dlError ? (
+                  <p className="max-w-64 text-right text-xs text-danger">{dlError}</p>
+                ) : null}
+              </div>
+            ) : undefined
+          }
         />
 
         {routine.loading && !data ? (

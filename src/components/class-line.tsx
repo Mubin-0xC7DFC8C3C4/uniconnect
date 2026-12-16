@@ -6,6 +6,11 @@ export function ClassLine({ item, now, compact = false }: { item: ScheduledClass
   if (!course) return null;
   const phase = classPhase(item, now);
   const cancelled = item.status === "cancelled";
+  // Never print the course name twice when code and title are the
+  // same placeholder (routine-seeded courses).
+  const showCode =
+    course.code.trim().toLowerCase().replace(/[^a-z0-9]/g, "") !==
+    course.title.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
   return (
     <article className={compact ? "" : "border-b border-line py-4"}>
       <p className="type-xs text-faint tabular-nums">{formatRange(item.session.start, item.session.end)}</p>
@@ -13,7 +18,8 @@ export function ClassLine({ item, now, compact = false }: { item: ScheduledClass
         {course.title}
       </h3>
       <p className="mt-1 type-sm text-muted">
-        {course.code} · {item.session.kind}
+        {showCode ? `${course.code} · ` : ""}
+        {item.session.kind}
       </p>
       <p className="type-sm text-muted">
         {item.session.room} · {course.instructor}

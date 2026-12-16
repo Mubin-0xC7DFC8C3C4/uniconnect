@@ -9,7 +9,22 @@
  * records from `src/data/demo.ts`.
  *
  * Publication is enforced server-side: every public/student read
- * filters `status = 'published'`. Draft, archived and unpublished
+ * filters `status = 'published'`. The notices feed additionally
+ * surfaces routine publications: publishing a routine writes a
+ * `routine_versions` row and per-user notifications, but NO
+ * `events_news` row, so a kind='notice'-only filter hid routine
+ * publications from the homepage "Latest notices and news" section
+ * while they appeared in Notifications. `listPublishedImpl("notice")`
+ * therefore unions published notices with routine-version
+ * publications (kind 'routine', id `routine:<version id>`), newest
+ * first; `listPublishedImpl("routine")` returns only those. There is
+ * no caching layer on this read — every call queries the database,
+ * so a fresh publish appears on the next load. Like notices, a
+ * routine publication is an institution-wide announcement (the
+ * master routine covers every department/batch/section); the
+ * per-user dept/batch/section targeting lives in the notification
+ * recipients (`resolveRoutineRecipients`), not in this public feed.
+ * Draft, archived and unpublished
  * records are visible only through the Admin list, which requires an
  * `admin_roles` row (`requireAdmin`). The public shape exposes no
  * `created_by` and no internal ids beyond the record id itself.
@@ -40,12 +55,14 @@ async function resolveDb(deps: { db?: DbPort }): Promise<DbPort> {
 }
 
 export type EventNewsKind = "event" | "notice";
+/** Kinds the public feed can carry: admin-authored kinds plus routine publications. */
+export type PublishedFeedKind = EventNewsKind | "routine";
 export type EventNewsStatus = "draft" | "published" | "archived";
 
 /** Public-safe shape: what the landing page and student portal see. */
 export interface PublicEventNews {
   id: string;
-  kind: EventNewsKind;
+  kind: PublishedFeedKind;
   title: string;
   body: string;
   category: string | null;
@@ -56,7 +73,8 @@ export interface PublicEventNews {
 }
 
 /** Admin shape: everything, including status and audit fields. */
-export interface AdminEventNewsRow extends PublicEventNews {
+export interface AdminEventNewsRow extends Omit<PublicEventNews, "kind"> {
+  kind: EventNewsKind;
   status: EventNewsStatus;
   createdBy: string | null;
   createdAt: string | null;
@@ -108,6 +126,11 @@ function fail(message: string): never {
 function checkKind(kind: unknown): EventNewsKind {
   if (kind === "event" || kind === "notice") return kind;
   fail("INVALID_INPUT: kind must be 'event' or 'notice'.");
+}
+
+function checkPublicKind(kind: unknown): PublishedFeedKind {
+  if (kind === "event" || kind === "notice" || kind === "routine") return kind;
+  fail("INVALID_INPUT: kind must be 'event', 'notice' or 'routine'.");
 }
 
 function checkStatus(status: unknown): EventNewsStatus {
@@ -164,7 +187,7 @@ const PUBLIC_COLUMNS =
 function toPublic(row: Record<string, unknown>): PublicEventNews {
   return {
     id: String(row.id),
-    kind: checkKind(row.kind),
+    kind: checkPublicKind(row.kind),
     title: asStr(row.title) ?? "",
     body: asStr(row.body) ?? "",
     category: asStr(row.category),
@@ -178,6 +201,7 @@ function toPublic(row: Record<string, unknown>): PublicEventNews {
 function toAdmin(row: Record<string, unknown>): AdminEventNewsRow {
   return {
     ...toPublic(row),
+    kind: checkKind(row.kind),
     status: checkStatus(row.status),
     createdBy: asStr(row.created_by),
     createdAt: toIso(row.created_at),
@@ -206,30 +230,75 @@ async function writeAudit(
 }
 
 /**
+ * Routine publications as feed items. One item per published routine
+ * version (a restore creates a new version, so it is a new item —
+ * matching the re-notification on restore). Title/body mirror the
+ * routine-published notification wording. The `routine:` id prefix
+ * keeps these distinct from `events_news` ids, so the union can
+ * never duplicate an admin-authored row.
+ */
+const ROUTINE_FEED_SELECT = `
+  select 'routine:' || rv.id as id, 'routine' as kind,
+         'New class routine published' as title,
+         'A new class routine (version ' || rv.version_no || ') for '
+           || coalesce(sess.name, 'the current session')
+           || ' is now available — '
+           || (select count(*) from routine_entries re
+               where re.routine_upload_id = rv.routine_upload_id
+                 and re.match_status <> 'removed')
+           || ' classes.' as body,
+         'Routine' as category, null as venue,
+         null::timestamptz as starts_at, null::timestamptz as ends_at,
+         rv.published_at as published_at, rv.published_at as created_at
+  from routine_versions rv
+  left join academic_sessions sess on sess.id = rv.academic_session_id`;
+
+/**
  * Public/student read: published items of one kind, newest first.
  * Events order by start date (upcoming first is the caller's job —
  * this returns newest-first by start, with undated items last);
- * notices order by publish date. Drafts and archived records are
- * never returned here.
+ * notices order by publish date and INCLUDE routine publications
+ * (kind 'routine') so the homepage "Latest notices and news" feed
+ * shows a newly published routine alongside notices, sorted
+ * published_at DESC. kind 'routine' returns routine publications
+ * only. Drafts and archived records are never returned here. No
+ * caching: every call reads the database, so nothing goes stale
+ * after a publish.
  */
 export async function listPublishedImpl(
-  kind: EventNewsKind,
+  kind: PublishedFeedKind,
   deps: { db?: DbPort } = {},
   limit = MAX_LIST,
 ): Promise<{ items: PublicEventNews[] }> {
   const db = await resolveDb(deps);
-  const checkedKind = checkKind(kind);
+  const checkedKind = checkPublicKind(kind);
   const safeLimit = Math.max(1, Math.min(Number.isFinite(limit) ? Math.floor(limit) : MAX_LIST, MAX_LIST));
-  const orderBy =
-    checkedKind === "event"
-      ? `starts_at desc nulls last, published_at desc`
-      : `published_at desc`;
-  const rows = await db.query(
-    `select ${PUBLIC_COLUMNS} from events_news
-     where kind = $1 and status = 'published'
-     order by ${orderBy} limit $2`,
-    [checkedKind, safeLimit],
-  );
+  if (checkedKind === "event") {
+    const rows = await db.query(
+      `select ${PUBLIC_COLUMNS} from events_news
+       where kind = $1 and status = 'published'
+       order by starts_at desc nulls last, published_at desc limit $2`,
+      [checkedKind, safeLimit],
+    );
+    return { items: rows.map(toPublic) };
+  }
+  const rows =
+    checkedKind === "routine"
+      ? await db.query(
+          `select * from (${ROUTINE_FEED_SELECT}) feed
+           order by published_at desc, created_at desc limit $1`,
+          [safeLimit],
+        )
+      : await db.query(
+          `select * from (
+             select ${PUBLIC_COLUMNS}, created_at from events_news
+             where kind = 'notice' and status = 'published'
+             union all
+             ${ROUTINE_FEED_SELECT}
+           ) feed
+           order by published_at desc nulls last, created_at desc limit $1`,
+          [safeLimit],
+        );
   return { items: rows.map(toPublic) };
 }
 
@@ -240,10 +309,20 @@ export async function getPublishedImpl(
 ): Promise<PublicEventNews> {
   const db = await resolveDb(deps);
   if (!id.trim()) fail("INVALID_INPUT: id is required.");
+  const trimmed = id.trim();
+  if (trimmed.startsWith("routine:")) {
+    const rows = await db.query(
+      `select * from (${ROUTINE_FEED_SELECT}) feed where feed.id = $1 limit 1`,
+      [trimmed],
+    );
+    const row = rows[0];
+    if (!row) fail("NOT_FOUND: no published event or notice with that id.");
+    return toPublic(row);
+  }
   const rows = await db.query(
     `select ${PUBLIC_COLUMNS} from events_news
      where id = $1 and status = 'published' limit 1`,
-    [id.trim()],
+    [trimmed],
   );
   const row = rows[0];
   if (!row) fail("NOT_FOUND: no published event or notice with that id.");

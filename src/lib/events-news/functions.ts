@@ -13,6 +13,7 @@ import type {
   EventNewsKind,
   EventNewsStatus,
   PublicEventNews,
+  PublishedFeedKind,
 } from "./server";
 
 export type {
@@ -21,6 +22,7 @@ export type {
   EventNewsKind,
   EventNewsStatus,
   PublicEventNews,
+  PublishedFeedKind,
 } from "./server";
 
 function asRecord(data: unknown): Record<string, unknown> {
@@ -39,6 +41,12 @@ function asNullableString(v: unknown): string | null {
 function checkKind(v: unknown): EventNewsKind {
   if (v === "event" || v === "notice") return v;
   throw new Error("INVALID_INPUT: kind must be 'event' or 'notice'.");
+}
+
+/** Public feed kinds include 'routine' (routine publications); admin input does not. */
+function checkFeedKind(v: unknown): PublishedFeedKind {
+  if (v === "event" || v === "notice" || v === "routine") return v;
+  throw new Error("INVALID_INPUT: kind must be 'event', 'notice' or 'routine'.");
 }
 
 function checkStatus(v: unknown): EventNewsStatus {
@@ -76,7 +84,7 @@ async function eventsDb(): Promise<{
 export const listPublishedEventsNews = createServerFn({ method: "GET" })
   .validator((data: unknown) => {
     const d = asRecord(data);
-    const kind = checkKind(d.kind);
+    const kind = checkFeedKind(d.kind);
     const rawLimit = typeof d.limit === "number" ? d.limit : 50;
     const limit = Math.max(1, Math.min(Math.floor(rawLimit), 100));
     return { kind, limit };

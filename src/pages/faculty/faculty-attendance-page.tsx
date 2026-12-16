@@ -29,6 +29,8 @@ import { EmptyState } from "@/components/empty-state";
 import { FacultyGate } from "./faculty-register-page";
 import { errMsg, facultyDownload, facultyGet, useFacultyLoad } from "./faculty-api";
 import { BTN, BTN_GHOST, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
+import { attendanceDayCheck, courseHeading, type WeeklyClassSlot } from "./faculty-format";
+import { formatDayDate, todayIso } from "@/lib/routine/day-nav";
 
 
 interface AssignedCourse {
@@ -57,6 +59,18 @@ interface History {
   sessions: HistorySession[];
 }
 
+interface DashboardPattern {
+  days: {
+    dayOfWeek: number;
+    classes: (Omit<WeeklyClassSlot, "dayOfWeek"> & {
+      courseCode: string;
+      courseTitle: string;
+      batch: string;
+      section: string;
+    })[];
+  }[];
+}
+
 const EMPTY_HISTORY: History = {
   course: { id: "", courseCode: "", courseTitle: "", batch: "", section: "" },
   sessions: [],
@@ -71,6 +85,22 @@ export function FacultyAttendancePage() {
   const [batch, setBatch] = useState("");
   const [section, setSection] = useState("");
   const [courseId, setCourseId] = useState("");
+  // Selected date (default today) checked against the weekly
+  // routine pattern from the dashboard (assignment ∪ published
+  // routine, stale superseded slots already filtered server-side).
+  const [date, setDate] = useState(todayIso());
+  const [showPast, setShowPast] = useState(false);
+  const dashboard = useFacultyLoad(
+    () => facultyGet<DashboardPattern>("/faculty/dashboard"),
+    [],
+  );
+  const pattern: WeeklyClassSlot[] = (dashboard.data?.days ?? []).flatMap((day) =>
+    day.classes.map((c) => ({ ...c, dayOfWeek: day.dayOfWeek })),
+  );
+  const dayCheck = attendanceDayCheck(pattern, date);
+  // Only a successfully loaded pattern may hide the selectors; a
+  // load failure keeps the normal flow rather than blocking marking.
+  const noClassToday = !!dashboard.data && !dayCheck.hasClass && !showPast;
 
   // Only assignment-backed courses have an attendance workspace;
   // routine-derived classes (id null) show on the dashboard/routine.
@@ -108,7 +138,49 @@ export function FacultyAttendancePage() {
           lede="Mark attendance for your classes and review the history. Select a batch, then a section, then a course."
         />
 
-        {courses.loading && !courses.data ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="text-sm font-medium">
+            Date{" "}
+            <input
+              type="date"
+              value={date}
+              onChange={(e) => {
+                if (!e.target.value) return;
+                setDate(e.target.value);
+                setShowPast(false);
+              }}
+              className={INPUT}
+            />
+          </label>
+          {showPast && dashboard.data && !dayCheck.hasClass ? (
+            <button className={BTN_GHOST} onClick={() => setShowPast(false)}>
+              Back to today’s view
+            </button>
+          ) : null}
+        </div>
+
+        {noClassToday ? (
+          <section className={CARD}>
+            <div className="flex flex-col items-start gap-3 py-4">
+              <p className="type-lg font-semibold text-fg">
+                আজকে আপনার কোনো ক্লাস নেই (No classes scheduled for today)
+              </p>
+              {dayCheck.next ? (
+                <p className="text-sm text-muted">
+                  Next class: {formatDayDate(dayCheck.next.date)} · {dayCheck.next.slot.startTime}
+                  {dayCheck.next.slot.endTime ? `–${dayCheck.next.slot.endTime}` : ""} ·{" "}
+                  {courseHeading(dayCheck.next.slot.courseCode, dayCheck.next.slot.courseTitle)}
+                  {dayCheck.next.slot.batch ? ` · ${dayCheck.next.slot.batch}` : ""}
+                  {dayCheck.next.slot.section ? ` · Section ${dayCheck.next.slot.section}` : ""}
+                  {dayCheck.next.slot.room ? ` · Room ${dayCheck.next.slot.room}` : ""}
+                </p>
+              ) : null}
+              <button className={BTN_GHOST} onClick={() => setShowPast(true)}>
+                View past attendance
+              </button>
+            </div>
+          </section>
+        ) : courses.loading && !courses.data ? (
           <div className="flex flex-col gap-3" aria-label="Loading your classes">
             <div className="h-10 animate-pulse r-md bg-surface" />
             <div className="h-10 w-2/3 animate-pulse r-md bg-surface" />
@@ -180,7 +252,7 @@ export function FacultyAttendancePage() {
                     <option value="">Select a course</option>
                     {filteredCourses.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.courseCode} — {c.courseTitle}
+                        {courseHeading(c.courseCode, c.courseTitle)}
                       </option>
                     ))}
                   </select>
@@ -191,7 +263,7 @@ export function FacultyAttendancePage() {
                   <Link
                     to="/faculty/sections/$id"
                     params={{ id: selected.id }}
-                    search={{ tab: "attendance" }}
+                    search={{ tab: "attendance", date }}
                     className={BTN}
                   >
                     Mark attendance
@@ -207,7 +279,7 @@ export function FacultyAttendancePage() {
               <section className={CARD}>
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <h2 className={SECTION_TITLE}>
-                    Attendance history — {selected.courseCode} · {selected.batch} · Section {selected.section}
+                    Attendance history — {courseHeading(selected.courseCode, selected.courseTitle)} · {selected.batch} · Section {selected.section}
                   </h2>
                   <div className="flex flex-col items-end gap-1">
                     <button

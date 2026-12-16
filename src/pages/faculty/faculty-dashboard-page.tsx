@@ -15,6 +15,7 @@ import { FacultyGate } from "./faculty-register-page";
 import { Badge, BTN_GHOST, CARD, SECTION_TITLE } from "./faculty-ui";
 import { facultyGet, useFacultyLoad } from "./faculty-api";
 import { formatShortDate } from "@/lib/routine/day-nav";
+import { courseCardLines, courseHeading } from "./faculty-format";
 
 interface DashboardClass {
   /** Null for routine-derived classes (teacher-initial match, no course workspace). */
@@ -61,6 +62,17 @@ function ClassCard({ c, children }: { c: DashboardClass; children: ReactNode }) 
     <Link to="/faculty/routine" className={className}>
       {children}
     </Link>
+  );
+}
+
+/** Course code on line 1, name on line 2 — the name once when code == title placeholder. */
+function CourseLines({ courseCode, courseTitle }: { courseCode: string; courseTitle: string }) {
+  const lines = courseCardLines(courseCode, courseTitle);
+  return (
+    <>
+      <b>{lines.primary}</b>
+      {lines.secondary ? <span className="block text-muted">{lines.secondary}</span> : null}
+    </>
   );
 }
 
@@ -120,12 +132,12 @@ export function FacultyDashboardPage() {
           ) : (
             <ul className="flex flex-col gap-2">
               {d.todaysClasses.map((c) => (
-                <li key={(c.sectionCourseId ?? c.courseCode) + c.startTime + c.batch + c.section}>
+                <li key={(c.sectionCourseId ?? c.courseCode) + c.courseCode + c.startTime + c.endTime + c.batch + c.section}>
                   <ClassCard c={c}>
                     <strong>
                       {c.startTime}–{c.endTime}
                     </strong>{" "}
-                    {c.courseCode} · {c.batch} / {c.section}{" "}
+                    {courseHeading(c.courseCode, c.courseTitle)} · {c.batch} / {c.section}{" "}
                     {c.room ? <span className="text-muted">Room {c.room}</span> : null}{" "}
                     {c.sessionStatus === "CANCELLED" ? <Badge tone="red">Cancelled</Badge> : null}
                   </ClassCard>
@@ -156,11 +168,10 @@ export function FacultyDashboardPage() {
                   ) : (
                     day.classes.map((c) => (
                       <ClassCard
-                        key={(c.sectionCourseId ?? c.courseCode) + c.startTime + c.batch + c.section}
+                        key={(c.sectionCourseId ?? c.courseCode) + c.courseCode + c.startTime + c.endTime + c.batch + c.section}
                         c={c}
                       >
-                        <b>{c.courseCode}</b>
-                        <span className="block text-muted">{c.courseTitle}</span>
+                        <CourseLines courseCode={c.courseCode} courseTitle={c.courseTitle} />
                         <span className="block">
                           {c.batch} · Sec {c.section}
                         </span>
@@ -207,16 +218,19 @@ export function FacultyDashboardPage() {
           ) : (
             <div className="grid gap-3 md:grid-cols-3">
               {courses.data.map((c) => {
+                const lines = courseCardLines(c.courseCode, c.courseTitle);
                 const card = (
                   <>
-                    <span className="block text-sm font-semibold text-muted">{c.courseCode}</span>
-                    <strong className="block text-fg">{c.courseTitle}</strong>
+                    {lines.secondary ? (
+                      <span className="block text-sm font-semibold text-muted">{lines.primary}</span>
+                    ) : null}
+                    <strong className="block text-fg">{lines.secondary ?? lines.primary}</strong>
                     <span className="text-sm text-muted">
                       {c.batch} — Section {c.section}
                     </span>
                   </>
                 );
-                const key = (c.id ?? c.courseCode) + c.batch + c.section;
+                const key = (c.id ?? c.courseCode) + c.courseCode + c.courseTitle + c.batch + c.section;
                 const className =
                   "r-md border border-line bg-bg px-4 py-3 transition-ui hover:border-line-strong hover:bg-sunken";
                 return c.sectionCourseId ? (

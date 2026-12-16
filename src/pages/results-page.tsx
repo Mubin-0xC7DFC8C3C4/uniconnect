@@ -14,6 +14,9 @@ import { Button } from "@/components/ui/button";
 import { fetchMyResults, type MyResults } from "@/lib/results/results-client";
 import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
 import { buildTranscriptCsv, TRANSCRIPT_DISCLAIMER } from "@/lib/results/transcript-csv";
+import { downloadMyResultPdf } from "@/lib/downloads/downloads-client";
+import { GpaBySemesterChart, GradeDistributionChart } from "@/components/charts/charts";
+import { gpaPoints, gradeDistribution } from "@/components/charts/chart-data";
 
 export { TRANSCRIPT_DISCLAIMER };
 
@@ -21,6 +24,7 @@ export function ResultsPage() {
   const [data, setData] = useState<MyResults | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   useEffect(() => {
     fetchMyResults()
@@ -55,9 +59,26 @@ export function ResultsPage() {
         lede="Official semester grade reports from results published by the Registrar — only your own published records are shown."
         actions={
           data && data.semesters.length > 0 ? (
-            <Button variant="secondary" className="h-9 px-3.5 text-xs font-medium" onClick={downloadTranscript}>
-              Download transcript (CSV)
-            </Button>
+            <>
+              <Button
+                variant="secondary"
+                className="h-9 px-3.5 text-xs font-medium"
+                disabled={downloadingPdf}
+                onClick={() => {
+                  setDownloadingPdf(true);
+                  downloadMyResultPdf()
+                    .catch((err: unknown) =>
+                      toast.error(err instanceof Error ? err.message : "Download failed."),
+                    )
+                    .finally(() => setDownloadingPdf(false));
+                }}
+              >
+                {downloadingPdf ? "Downloading…" : "Download result (PDF)"}
+              </Button>
+              <Button variant="secondary" className="h-9 px-3.5 text-xs font-medium" onClick={downloadTranscript}>
+                Download transcript (CSV)
+              </Button>
+            </>
           ) : undefined
         }
       />
@@ -97,6 +118,16 @@ export function ResultsPage() {
               Total credits completed: <strong className="text-fg tabular-nums">{data.totalCreditsCompleted}</strong>
             </p>
           </section>
+
+          {/* Graphical summary of the same published records (D11) */}
+          <div className="grid gap-6 lg:grid-cols-2">
+            <GpaBySemesterChart points={gpaPoints(data.semesters)} />
+            <GradeDistributionChart
+              counts={gradeDistribution(
+                data.semesters.flatMap((sem) => sem.records.map((r) => r.letterGrade)),
+              )}
+            />
+          </div>
 
           {/* Per-semester tables */}
           {data.semesters.map((sem) => (

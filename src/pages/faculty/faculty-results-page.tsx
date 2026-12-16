@@ -33,6 +33,8 @@ import { BTN_GHOST, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
 import { FacultyGate } from "./faculty-register-page";
 import type { FacultyResults } from "@/lib/faculty/services/result-summary";
 import { GRADE_DISTRIBUTION_ORDER } from "@/lib/results/result-schema";
+import { GradeDistributionChart } from "@/components/charts/charts";
+import { mergeDistributions } from "@/components/charts/chart-data";
 
 
 export function FacultyResultsPage() {
@@ -198,6 +200,10 @@ export function FacultyResultsPage() {
                 <h2 className={SECTION_TITLE}>
                   Batch {batch} ({section})
                 </h2>
+                <GradeDistributionChart
+                  title={`Grade distribution — Batch ${batch} (${section})`}
+                  counts={mergeDistributions(shown.map((s) => s.distribution))}
+                />
                 <div className="flex flex-col gap-4">
                   {shown.map((s) => (
                     <article

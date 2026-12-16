@@ -11,9 +11,25 @@ import { getMyFacultyRoutine, type FacultyRoutineEntry } from './routine-read.ts
 import { syncFacultyWorkspaces, workspaceSyncPortFromModuleDb } from './workspace-sync.ts';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday'];
+
+/**
+ * "CODE · Title" once (owner fix 2026-12-16): routine-seeded courses
+ * carry the same short-form placeholder as code and title
+ * ("Web+Project Lab" / "Web+Project Lab", "DBMS" / "DBMS"), and the
+ * name must never print twice. Mirrors `courseHeading` in
+ * src/pages/faculty/faculty-format.ts (kept separate so the server
+ * module never imports page code).
+ */
+export function courseHeading(code: string | null | undefined, title: string | null | undefined): string {
+  const c = (code ?? '').trim().replace(/\s+/g, ' ');
+  const t = (title ?? '').trim().replace(/\s+/g, ' ');
+  const same = c.toLowerCase().replace(/[^a-z0-9]/g, '') === t.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return c && t && !same ? `${c} · ${t}` : t || c;
+}
+
 const present = (c: SectionCourse) => ({
   id: c.id, courseCode: c.courseCode, courseTitle: c.courseTitle, batch: c.batchLabel, section: c.sectionLabel,
-  label: `${c.batchLabel} — Section ${c.sectionLabel} — ${c.courseCode} — ${c.courseTitle}`,
+  label: `${c.batchLabel} — Section ${c.sectionLabel} — ${courseHeading(c.courseCode, c.courseTitle)}`,
   courseOfferingId: c.courseOfferingId,
   maximums: { assignment: fmt(c.maxAssignment), project: fmt(c.maxProject), others: fmt(c.maxOthers), attendance: fmt(c.maxAttendance) },
 });
@@ -180,7 +196,7 @@ export async function listMyCourses(deps: Deps, p: Principal | null) {
       courseTitle: routineCourseTitle(e),
       batch,
       section,
-      label: `${batch} — Section ${section} — ${courseCode} — ${routineCourseTitle(e)}`,
+      label: `${batch} — Section ${section} — ${courseHeading(courseCode, routineCourseTitle(e))}`,
       courseOfferingId: e.courseOfferingId,
       maximums: null,
       sectionCourseId: null,
@@ -193,7 +209,31 @@ export async function listMyCourses(deps: Deps, p: Principal | null) {
 export async function getMyCourse(deps: Deps, p: Principal | null, id: string) {
   const { course } = await requireOwnedSectionCourse(deps, p, id);
   const slots = await deps.db.all<any>('SELECT day_of_week, start_time, end_time, room FROM fac_section_schedules WHERE section_course_id = ? ORDER BY day_of_week, start_time', [id]);
-  return { ...present(course), schedule: slots.map((s) => ({ day: DAYS[s.day_of_week], dayOfWeek: s.day_of_week, startTime: s.start_time, endTime: s.end_time, room: s.room })) };
+  // Stale-slot guard (see mergeWeeklyClasses): when the published
+  // routine carries this course+batch+section, workspace schedule
+  // slots that are not in the routine are leftovers from a
+  // superseded routine version and must not print in the header.
+  // A routine-read failure keeps the stored schedule (never break
+  // the workspace over a header line).
+  let routineSlots: Set<string> | null = null;
+  try {
+    const routine = await getMyFacultyRoutine(deps, p);
+    const matched = routine.entries.filter((e) =>
+      normalizeCourseKey(routineCourseCode(e)) === normalizeCourseKey(course.courseCode) &&
+      batchNoKey(e.batchNo) === batchNoKey(course.batchLabel) &&
+      sectionKey(e.section) === sectionKey(course.sectionLabel));
+    if (matched.length > 0) routineSlots = new Set(matched.map((e) => `${e.dayOfWeek}|${e.startTime}`));
+  } catch { /* keep stored schedule */ }
+  const seen = new Set<string>();
+  const schedule = slots
+    .filter((s) => {
+      const key = `${Number(s.day_of_week)}|${s.start_time}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return !routineSlots || routineSlots.has(key);
+    })
+    .map((s) => ({ day: DAYS[s.day_of_week], dayOfWeek: Number(s.day_of_week), startTime: s.start_time, endTime: s.end_time, room: s.room }));
+  return { ...present(course), schedule };
 }
 
 export interface DashboardClass {
@@ -208,6 +248,60 @@ export interface DashboardClass {
   room: string | null;
   sessionStatus: string | null;
   source: 'assignment' | 'routine';
+}
+
+
+/**
+ * Merge workspace-schedule classes with published-routine classes
+ * for the timetable (owner fix 2026-12-16, Thursday overlap).
+ *
+ * Production finding: Thursday 12:00–13:30 and 13:30–15:00, room
+ * 408, sections D/E/F/G (Web+Project Lab, batch 60, GMN) were NOT
+ * in the current published routine (v2 has only Thursday
+ * 15:00–16:30, room 307, D/E/F/G combined). They were stale
+ * `fac_section_schedules` rows provisioned from routine v1 —
+ * workspace-sync only ever inserts missing slots, so a superseded
+ * routine's slots survived and the dashboard union printed them.
+ *
+ * Rules: assignment rows win exact duplicates (workspace link +
+ * session status); identical duplicates never repeat in a slot;
+ * genuine distinct sections of a combined class all stay (owner
+ * ruling: conflicts/combined classes are warnings, never hidden);
+ * and when the published routine carries a course+batch+section,
+ * assignment slots for that combo that are not in the routine are
+ * stale leftovers and are dropped. Assignment-only combos (no
+ * routine entry at all) keep their stored slots.
+ */
+export function mergeWeeklyClasses<T extends DashboardClass & { dayOfWeek: number }>(
+  assignment: readonly T[],
+  routine: readonly T[],
+): T[] {
+  const comboKey = (c: T) =>
+    `${normalizeCourseKey(c.courseCode)}|${batchNoKey(c.batch)}|${sectionKey(c.section)}`;
+  const classKey = (c: T) => `${c.dayOfWeek}|${c.startTime}|${comboKey(c)}`;
+  const routineSlots = new Map<string, Set<string>>();
+  for (const c of routine) {
+    const slots = routineSlots.get(comboKey(c)) ?? new Set<string>();
+    slots.add(`${c.dayOfWeek}|${c.startTime}`);
+    routineSlots.set(comboKey(c), slots);
+  }
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const c of assignment) {
+    const key = classKey(c);
+    if (seen.has(key)) continue;
+    const published = routineSlots.get(comboKey(c));
+    if (published && !published.has(`${c.dayOfWeek}|${c.startTime}`)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  for (const c of routine) {
+    const key = classKey(c);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
 }
 
 /** Sunday–Thursday timetable for the week containing `date` (defaults to today), only for the caller's own classes — assignment schedule UNION published-routine classes. */
@@ -225,42 +319,36 @@ export async function weeklyDashboard(deps: Deps, p: Principal | null, query: Re
       WHERE c.faculty_profile_id = ? AND s.session_date BETWEEN ? AND ?`, [profile.id, dates[0], dates[4]]);
   const sessionMap = new Map(sessions.map((s) => [`${s.section_course_id}|${s.session_date}`, s.status as string]));
 
-  // Assignment classes first; routine classes fill the rest. Dedupe
-  // on day + start + course + batch + section, preferring the
-  // assignment row (workspace link + session status).
-  const classKey = (day: number, startTime: string, course: string, batch: string | number | null, section: string | null) =>
-    `${day}|${startTime}|${normalizeCourseKey(course)}|${batchNoKey(batch)}|${sectionKey(section)}`;
-  const byDay = new Map<number, DashboardClass[]>(DAYS.map((_, i) => [i, []]));
-  const seen = new Set<string>();
-  for (const s of slots) {
+  const routine = await getMyFacultyRoutine(deps, p);
+  const assignmentClasses: (DashboardClass & { dayOfWeek: number })[] = slots.map((s) => {
     const day = Number(s.day_of_week);
-    seen.add(classKey(day, s.start_time, s.course_code, s.batch_label, s.section_label));
-    byDay.get(day)?.push({
+    return {
+      dayOfWeek: day,
       sectionCourseId: String(s.id), courseCode: s.course_code, courseTitle: s.course_title,
       batch: s.batch_label, section: s.section_label,
       startTime: s.start_time, endTime: s.end_time, room: s.room,
       sessionStatus: sessionMap.get(`${s.id}|${dates[day]}`) ?? null,
-      source: 'assignment',
-    });
-  }
-  const routine = await getMyFacultyRoutine(deps, p);
-  for (const e of routine.entries) {
-    const key = classKey(e.dayOfWeek, e.startTime, routineCourseCode(e), e.batchNo, e.section);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    byDay.get(e.dayOfWeek)?.push({
-      sectionCourseId: null,
-      courseCode: routineCourseCode(e),
-      courseTitle: routineCourseTitle(e),
-      batch: e.batchNo == null ? '' : String(e.batchNo),
-      section: e.section ?? '',
-      startTime: e.startTime, endTime: e.endTime, room: e.room,
-      sessionStatus: null,
-      source: 'routine',
-    });
+      source: 'assignment' as const,
+    };
+  });
+  const routineClasses: (DashboardClass & { dayOfWeek: number })[] = routine.entries.map((e) => ({
+    dayOfWeek: e.dayOfWeek,
+    sectionCourseId: null,
+    courseCode: routineCourseCode(e),
+    courseTitle: routineCourseTitle(e),
+    batch: e.batchNo == null ? '' : String(e.batchNo),
+    section: e.section ?? '',
+    startTime: e.startTime, endTime: e.endTime, room: e.room,
+    sessionStatus: null,
+    source: 'routine' as const,
+  }));
+  const byDay = new Map<number, DashboardClass[]>(DAYS.map((_, i) => [i, []]));
+  for (const c of mergeWeeklyClasses(assignmentClasses, routineClasses)) {
+    const { dayOfWeek, ...rest } = c;
+    byDay.get(dayOfWeek)?.push(rest);
   }
   for (const classes of byDay.values()) {
-    classes.sort((a, b) => a.startTime.localeCompare(b.startTime) || a.courseCode.localeCompare(b.courseCode));
+    classes.sort((a, b) => a.startTime.localeCompare(b.startTime) || a.courseCode.localeCompare(b.courseCode) || a.section.localeCompare(b.section));
   }
 
   const nowHHMM = deps.clock.now().toISOString().slice(11, 16);

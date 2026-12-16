@@ -13,6 +13,8 @@ import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { fetchMyAttendance, type MyAttendance } from "@/lib/attendance/attendance-client";
 import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
+import { AttendanceBreakdownChart } from "@/components/charts/charts";
+import { attendanceBreakdown } from "@/components/charts/chart-data";
 
 export function AttendancePage() {
   const [data, setData] = useState<MyAttendance | null>(null);
@@ -54,6 +56,8 @@ export function AttendancePage() {
         />
       ) : (
         <div className="space-y-8">
+          <AttendanceBreakdownChart data={attendanceBreakdown(data.history)} />
+
           <section>
             <h2 className="mb-3 text-base font-semibold">By course</h2>
             <div className="overflow-x-auto rounded-xl border border-line bg-surface shadow-xs">

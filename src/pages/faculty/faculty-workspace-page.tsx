@@ -31,6 +31,13 @@ import {
   INPUT,
   SECTION_TITLE,
 } from "./faculty-ui";
+import {
+  attendanceDayCheck,
+  courseHeading,
+  dedupeStudentsByRef,
+  formatStudentId,
+} from "./faculty-format";
+import { formatDayDate } from "@/lib/routine/day-nav";
 
 
 function resolveSectionId(prop?: string): string {
@@ -48,7 +55,7 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
         courseTitle: string;
         batch: string;
         section: string;
-        schedule: { day: string; startTime: string; endTime: string; room: string }[];
+        schedule: { day: string; dayOfWeek: number; startTime: string; endTime: string; room: string }[];
       }>(`/faculty/sections/${id}`),
     [id],
   );
@@ -76,7 +83,7 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
           <>
             <PageHeader
               kicker="Faculty workspace"
-              title={`${c.courseCode} — ${c.courseTitle}`}
+              title={courseHeading(c.courseCode, c.courseTitle)}
               lede={`${c.batch} · Section ${c.section} · ${c.schedule.map((s) => `${s.day.slice(0, 3)} ${s.startTime}–${s.endTime} (${s.room})`).join(" · ") || "No schedule set"}`}
             />
             <div className="flex flex-wrap gap-2" role="tablist" aria-label="Section workspace">
@@ -95,7 +102,17 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
                 </button>
               ))}
             </div>
-            {tab === "attendance" ? <AttendanceTab id={id} initialDate={initialDate} /> : null}
+            {tab === "attendance" ? (
+              <AttendanceTab
+                id={id}
+                initialDate={initialDate}
+                schedule={c.schedule}
+                courseCode={c.courseCode}
+                courseTitle={c.courseTitle}
+                batch={c.batch}
+                section={c.section}
+              />
+            ) : null}
             {tab === "sheet" ? <SheetTab id={id} /> : null}
           </>
         )}
@@ -104,7 +121,23 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
   );
 }
 
-function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }) {
+function AttendanceTab({
+  id,
+  initialDate,
+  schedule,
+  courseCode,
+  courseTitle,
+  batch,
+  section,
+}: {
+  id: string;
+  initialDate?: string;
+  schedule: { day: string; dayOfWeek: number; startTime: string; endTime: string; room: string }[];
+  courseCode: string;
+  courseTitle: string;
+  batch: string;
+  section: string;
+}) {
   const today = () => new Date().toISOString().slice(0, 10);
   const [date, setDate] = useState(initialDate ?? today());
   const day = useFacultyLoad(
@@ -142,11 +175,37 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
       );
     }
   }, [day.data]);
+  const students = dedupeStudentsByRef(d?.students ?? []);
   const cancelled = d?.session?.status === "CANCELLED";
+  // No-class day check (owner fix 2026-12-16): the selected date is
+  // checked against this course's weekly routine slots. With no
+  // scheduled class that weekday — and no attendance already saved
+  // for the date — the sheet is replaced by a clean empty state;
+  // past attendance stays one click away. An empty schedule means
+  // we cannot tell, so the normal sheet shows. A deep link with an
+  // explicit date (history "Update") opens the sheet directly.
+  const pattern = schedule.map((slot) => ({
+    dayOfWeek: slot.dayOfWeek,
+    startTime: slot.startTime,
+    endTime: slot.endTime,
+    courseCode,
+    courseTitle,
+    batch,
+    section,
+    room: slot.room,
+  }));
+  const dayCheck = attendanceDayCheck(pattern, date);
+  const [revealedForDate, setRevealedForDate] = useState<string | null>(null);
+  const showSheet =
+    schedule.length === 0 ||
+    dayCheck.hasClass ||
+    !!d?.session ||
+    revealedForDate === date ||
+    (!!initialDate && date === initialDate);
   // Save stays disabled until every roster row has a status — the
   // server enforces the same full-roster rule, this is the honest
   // client-side mirror (a failed save keeps the local marks).
-  const allMarked = !!d && d.students.length > 0 && d.students.every((s) => marks[s.studentRef]);
+  const allMarked = !!d && students.length > 0 && students.every((s) => marks[s.studentRef]);
 
   async function act(fn: () => Promise<void>) {
     setBusy(true);
@@ -162,6 +221,22 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
     }
   }
 
+  function saveAttendance() {
+    if (!d) return;
+    void act(async () => {
+      const r = await facultyPut<{ present: number; late: number; absent: number }>(
+        `/faculty/sections/${id}/attendance`,
+        {
+          date,
+          records: students.map((s) => ({ studentRef: s.studentRef, status: marks[s.studentRef] })),
+        },
+      );
+      toast(`Saved: ${r.present} present, ${r.late} late, ${r.absent} absent`);
+    });
+  }
+
+  const saveDisabled = busy || !d || cancelled || d.locked || !allMarked;
+
   return (
     <div className="flex flex-col gap-6">
       <section className={CARD}>
@@ -170,27 +245,19 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
             Date{" "}
             <input type="date" value={date} onChange={(e) => e.target.value && setDate(e.target.value)} className={INPUT} />
           </label>
-          <span className="text-sm text-muted">
-            {!d ? "" : !d.session ? "No attendance recorded" : cancelled ? "Class cancelled" : d.session.hasRecords ? "Attendance saved" : "Reopened — not recorded yet"}
-            {d?.locked ? " · Locked: sheet submitted" : ""}
-          </span>
+          {showSheet ? (
+            <span className="text-sm text-muted">
+              {!d ? "" : !d.session ? "No attendance recorded" : cancelled ? "Class cancelled" : d.session.hasRecords ? "Attendance saved" : "Reopened — not recorded yet"}
+              {d?.locked ? " · Locked: sheet submitted" : ""}
+            </span>
+          ) : null}
           <div className="flex gap-2">
-            <button
-              className={BTN}
-              disabled={busy || !d || cancelled || d.locked || !allMarked}
-              onClick={() =>
-                act(async () => {
-                  const r = await facultyPut<{ present: number; late: number; absent: number }>(`/faculty/sections/${id}/attendance`, {
-                    date,
-                    records: d!.students.map((s) => ({ studentRef: s.studentRef, status: marks[s.studentRef] })),
-                  });
-                  toast(`Saved: ${r.present} present, ${r.late} late, ${r.absent} absent`);
-                })
-              }
-            >
-              Save attendance
-            </button>
-            {cancelled ? (
+            {showSheet ? (
+              <button className={BTN} disabled={saveDisabled} onClick={saveAttendance}>
+                Save attendance
+              </button>
+            ) : null}
+            {!showSheet ? null : cancelled ? (
               <button className={BTN_GHOST} disabled={busy || d?.locked} onClick={() => setDlg("reopen")}>
                 Reopen class…
               </button>
@@ -211,7 +278,24 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
           <p className="text-sm text-muted">Loading…</p>
         ) : day.error ? (
           <p className="text-sm text-danger">{day.error}</p>
-        ) : !d || d.students.length === 0 ? (
+        ) : !showSheet ? (
+          <div className="flex flex-col items-start gap-3 py-4">
+            <p className="type-lg font-semibold text-fg">
+              আজকে আপনার কোনো ক্লাস নেই (No classes scheduled for today)
+            </p>
+            {dayCheck.next ? (
+              <p className="text-sm text-muted">
+                Next class: {formatDayDate(dayCheck.next.date)} · {dayCheck.next.slot.startTime}
+                {dayCheck.next.slot.endTime ? `–${dayCheck.next.slot.endTime}` : ""} ·{" "}
+                {courseHeading(courseCode, courseTitle)} · {batch} · Section {section}
+                {dayCheck.next.slot.room ? ` · Room ${dayCheck.next.slot.room}` : ""}
+              </p>
+            ) : null}
+            <button className={BTN_GHOST} onClick={() => setRevealedForDate(date)}>
+              View past attendance
+            </button>
+          </div>
+        ) : !d || students.length === 0 ? (
           <EmptyState title="No enrolled students" body="" />
         ) : (
           <div className="overflow-x-auto">
@@ -224,16 +308,24 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
                 </tr>
               </thead>
               <tbody>
-                {d.students.map((s) => (
+                {students.map((s) => (
                   <tr key={s.studentRef} className="border-t border-line">
-                    <td className="py-2 pr-2">{s.studentId}</td>
+                    <td className="py-2 pr-2">{formatStudentId(s.studentId)}</td>
                     <td className="py-2 pr-2">{s.name}</td>
                     <td className="py-2">
                       <fieldset disabled={cancelled || d.locked} className="flex gap-2">
                         {(["PRESENT", "LATE", "ABSENT"] as const).map((v) => (
                           <label
                             key={v}
-                            className={`cursor-pointer r-md border px-3 py-1 transition-ui ${marks[s.studentRef] === v ? "border-accent bg-accent text-on-accent" : "border-line bg-bg hover:border-line-strong"}`}
+                            className={`cursor-pointer rounded-full border px-3 py-1 font-medium transition-ui focus-within:ring-2 focus-within:ring-accent ${
+                              marks[s.studentRef] !== v
+                                ? "border-line bg-surface text-fg hover:border-line-strong"
+                                : v === "PRESENT"
+                                  ? "border-emerald-800 bg-emerald-800 text-white"
+                                  : v === "LATE"
+                                    ? "border-amber-400 bg-amber-400 text-amber-950"
+                                    : "border-rose-700 bg-rose-700 text-white"
+                            }`}
                           >
                             <input
                               type="radio"
@@ -252,18 +344,21 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
               </tbody>
             </table>
             {!cancelled && !d.locked ? (
-              <div className="mt-3 flex gap-2">
+              <div className="mt-3 flex flex-wrap gap-2">
                 <button
                   className={BTN_GHOST}
-                  onClick={() => setMarks(Object.fromEntries(d.students.map((s) => [s.studentRef, "PRESENT" as const])))}
+                  onClick={() => setMarks(Object.fromEntries(students.map((s) => [s.studentRef, "PRESENT" as const])))}
                 >
                   Mark everyone present
                 </button>
                 <button
                   className={BTN_GHOST}
-                  onClick={() => setMarks(Object.fromEntries(d.students.map((s) => [s.studentRef, "ABSENT" as const])))}
+                  onClick={() => setMarks(Object.fromEntries(students.map((s) => [s.studentRef, "ABSENT" as const])))}
                 >
                   Mark everyone absent
+                </button>
+                <button className={BTN} disabled={saveDisabled} onClick={saveAttendance}>
+                  Save attendance
                 </button>
               </div>
             ) : null}
@@ -271,6 +366,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
         )}
       </section>
 
+      {showSheet ? (
       <section className={CARD}>
         <h2 className={`mb-3 ${SECTION_TITLE}`}>
           Attendance matrix{" "}
@@ -303,10 +399,10 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
                 </tr>
               </thead>
               <tbody>
-                {matrix.data.students.map((s) => (
+                {dedupeStudentsByRef(matrix.data.students).map((s) => (
                   <tr key={s.studentRef} className="border-t border-line">
                     <td className="py-2 pr-2">
-                      {s.studentId}
+                      {formatStudentId(s.studentId)}
                       <small className="block text-muted">{s.name}</small>
                     </td>
                     {s.cells.map((c, i) => (
@@ -325,6 +421,7 @@ function AttendanceTab({ id, initialDate }: { id: string; initialDate?: string }
           </div>
         )}
       </section>
+      ) : null}
 
       {dlg === "cancel" ? (
         <section className={CARD} role="dialog" aria-label="Cancel class">
@@ -533,9 +630,9 @@ function SheetTab({ id }: { id: string }) {
               </tr>
             </thead>
             <tbody>
-              {d.entries.map((e) => (
+              {dedupeStudentsByRef(d.entries).map((e) => (
                 <tr key={e.studentRef} className="border-t border-line">
-                  <td className="py-2 pr-2">{e.studentId}</td>
+                  <td className="py-2 pr-2">{formatStudentId(e.studentId)}</td>
                   <td className="py-2 pr-2">{e.studentName}</td>
                   {cols.map(([c, l]) => {
                     const k = `${e.studentRef}|${c}`;

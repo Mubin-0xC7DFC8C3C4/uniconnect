@@ -12,10 +12,37 @@ import { assertEditable, ensureSheet, recomputeSheet } from './marksSheet.ts';
 // attended everywhere attendance is totalled.
 const ATT = ['PRESENT', 'LATE', 'ABSENT'] as const;
 
+/**
+ * One row per student (owner fix 2026-12-16: student 232115310 was
+ * listed 6 times). Root cause: `enrollments` is per course offering
+ * (unique student+offering), while the directory roster query
+ * filters only batch+section — so a student enrolled in 6 courses
+ * in the same section comes back 6 times. Those enrollment rows are
+ * legitimate (verified in production: 6 rows, 6 distinct offerings,
+ * 1 batch/section, no exact duplicates), so nothing is deleted and
+ * no unique index is added; the roster is deduped here, at the
+ * service layer, for every attendance read/write. The directory
+ * adapter query itself should gain the same DISTINCT (flagged —
+ * adapters.ts is outside this change's ownership).
+ */
+export function dedupeRoster<T extends { studentRef: string }>(roster: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const student of roster) {
+    if (seen.has(student.studentRef)) continue;
+    seen.add(student.studentRef);
+    out.push(student);
+  }
+  return out;
+}
+
+const enrolledRoster = async (deps: Deps, course: { batchRef: string; sectionRef: string }) =>
+  dedupeRoster(await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef));
+
 export async function getDay(deps: Deps, p: Principal | null, courseId: string, dateIn: unknown) {
   const { course } = await requireOwnedSectionCourse(deps, p, courseId);
   const date = isoDate(dateIn);
-  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const roster = await enrolledRoster(deps, course);
   const session: any = await deps.db.get('SELECT * FROM fac_attendance_sessions WHERE section_course_id = ? AND session_date = ?', [courseId, date]);
   const recs = session ? await deps.db.all<any>('SELECT student_ref, status FROM fac_attendance_records WHERE session_id = ?', [session.id]) : [];
   const sheet: any = await deps.db.get('SELECT status FROM fac_marks_sheets WHERE section_course_id = ?', [courseId]);
@@ -33,7 +60,7 @@ export async function saveAttendance(deps: Deps, p: Principal | null, courseId: 
   const b = ensureObject(body);
   const date = isoDate(b.date);
   if (!Array.isArray(b.records) || b.records.length === 0) throw validation('records must be a non-empty array');
-  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const roster = await enrolledRoster(deps, course);
   const rosterRefs = new Set(roster.map((s) => s.studentRef));
   const seen = new Map<string, 'PRESENT' | 'LATE' | 'ABSENT'>();
   for (const [i, raw] of (b.records as unknown[]).entries()) {
@@ -71,7 +98,7 @@ export async function cancelClass(deps: Deps, p: Principal | null, courseId: str
   const b = ensureObject(body);
   const date = isoDate(b.date);
   const reason = str(b.reason, 'Reason', { optional: true, max: 300 }) || null;
-  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const roster = await enrolledRoster(deps, course);
   const now = deps.clock.now().toISOString();
   const id = await deps.db.transaction(async (tx) => {
     assertEditable(await ensureSheet(tx, courseId, now));
@@ -99,7 +126,7 @@ export async function reopenClass(deps: Deps, p: Principal | null, courseId: str
   const b = ensureObject(body);
   const date = isoDate(b.date);
   const reason = str(b.reason, 'Reason for reopening', { min: 3, max: 300 });
-  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const roster = await enrolledRoster(deps, course);
   const now = deps.clock.now().toISOString();
   const id = await deps.db.transaction(async (tx) => {
     assertEditable(await ensureSheet(tx, courseId, now));
@@ -160,7 +187,7 @@ export async function getHistory(deps: Deps, p: Principal | null, courseId: stri
 
 export async function getMatrix(deps: Deps, p: Principal | null, courseId: string) {
   const { course } = await requireOwnedSectionCourse(deps, p, courseId);
-  const roster = await deps.directory.listEnrolledStudents(course.batchRef, course.sectionRef);
+  const roster = await enrolledRoster(deps, course);
   const sessions = await deps.db.all<any>('SELECT id, session_date, status FROM fac_attendance_sessions WHERE section_course_id = ? ORDER BY session_date', [courseId]);
   const recs = await deps.db.all<any>(
     `SELECT r.session_id, r.student_ref, r.status FROM fac_attendance_records r JOIN fac_attendance_sessions s ON s.id = r.session_id WHERE s.section_course_id = ?`, [courseId]);

@@ -12,12 +12,13 @@ import {
   type EventNewsKind,
   type EventNewsStatus,
   type PublicEventNews,
+  type PublishedFeedKind,
 } from "@/lib/events-news/functions";
 
-export type { AdminEventNewsRow, EventNewsInput, EventNewsKind, EventNewsStatus, PublicEventNews };
+export type { AdminEventNewsRow, EventNewsInput, EventNewsKind, EventNewsStatus, PublicEventNews, PublishedFeedKind };
 
 export function fetchPublishedEventsNews(
-  kind: EventNewsKind,
+  kind: PublishedFeedKind,
   limit = 50,
 ): Promise<{ items: PublicEventNews[] }> {
   return listPublishedEventsNewsFn({ data: { kind, limit } });

@@ -2,15 +2,14 @@ import { Link } from "@tanstack/react-router";
 import {
   ArrowRight,
   ArrowUpRight,
-  BookOpen,
-  ChevronDown,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   GraduationCap,
   Menu,
   Moon,
+  ShieldCheck,
   Sun,
-  Users,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -33,22 +32,12 @@ function useResolvedTheme(theme: ThemeChoice) {
   return value;
 }
 
-function personInitials(name: string): string {
-  return name
-    .split(" ")
-    .filter((part) => !part.endsWith("."))
-    .slice(0, 2)
-    .map((p) => p[0])
-    .join("");
-}
-
 export function LandingPage() {
   const theme = useAppStore((state) => state.theme);
   const setTheme = useAppStore((state) => state.setTheme);
   const resolved = useResolvedTheme(theme);
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [expandedFacultyIndex, setExpandedFacultyIndex] = useState<number | null>(0);
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [catalogStatus, setCatalogStatus] = useState<CatalogStatus>("loading");
   const courseScrollerRef = useRef<HTMLDivElement | null>(null);
@@ -68,14 +57,6 @@ export function LandingPage() {
   useEffect(() => {
     loadCatalog();
   }, []);
-
-  const counts = catalog?.counts;
-  const allCountsZero =
-    counts !== undefined &&
-    counts.departments === 0 &&
-    counts.courses === 0 &&
-    counts.faculty === 0 &&
-    counts.publishedItems === 0;
 
   function scrollToSection(sectionId: string) {
     setMobileMenuOpen(false);
@@ -138,7 +119,7 @@ export function LandingPage() {
                 onClick={() => scrollToSection("instructors")}
                 className="type-sm text-muted transition-ui hover:text-fg"
               >
-                Instructor
+                Faculty
               </button>
 
               <div className="h-4 w-px bg-line" aria-hidden />
@@ -208,7 +189,7 @@ export function LandingPage() {
                   onClick={() => scrollToSection("instructors")}
                   className="py-1.5 text-left type-sm text-fg"
                 >
-                  Instructor
+                  Faculty
                 </button>
                 <div className="mt-2 flex gap-2 border-t border-line pt-3">
                   <Link
@@ -271,12 +252,12 @@ export function LandingPage() {
             <p className="type-label">About Us</p>
             <h2 className="mt-2 type-2xl text-fg">UniConnect at a glance</h2>
             <p className="mt-3 type-base text-muted">
-              Built as a focused academic hub connecting students, faculty instructors, and departmental schedules in
-              one structured environment.
+              Built as a focused academic hub connecting students, faculty, and departmental schedules in one
+              structured environment.
             </p>
           </div>
 
-          <div className="mt-12 grid items-center gap-10 md:grid-cols-2">
+          <div className="mt-12 grid gap-10 md:grid-cols-2 md:items-stretch">
             <div className="border border-line bg-sunken p-8 r-lg">
               <div className="flex items-center gap-3 text-fg">
                 <GraduationCap size={26} strokeWidth={1.75} />
@@ -289,62 +270,52 @@ export function LandingPage() {
               </p>
               <div className="mt-6 grid grid-cols-2 gap-3 border-t border-line pt-6">
                 <div className="border border-line bg-surface p-3.5 r-md">
-                  <BookOpen size={18} className="text-fg" />
-                  <p className="mt-2 type-sm font-medium text-fg">Course Catalogue</p>
-                  <p className="mt-0.5 type-xs text-muted">Credit &amp; syllabus tracking</p>
+                  <CalendarDays size={18} className="text-fg" />
+                  <p className="mt-2 type-sm font-medium text-fg">Automated Routines</p>
+                  <p className="mt-0.5 type-xs text-muted">Section-wise schedules &amp; lab timings</p>
                 </div>
                 <div className="border border-line bg-surface p-3.5 r-md">
-                  <Users size={18} className="text-fg" />
-                  <p className="mt-2 type-sm font-medium text-fg">Faculty Mentorship</p>
-                  <p className="mt-0.5 type-xs text-muted">Direct instructor updates</p>
+                  <ShieldCheck size={18} className="text-fg" />
+                  <p className="mt-2 type-sm font-medium text-fg">ID-Verified Access</p>
+                  <p className="mt-0.5 type-xs text-muted">Authentic student &amp; faculty portal</p>
                 </div>
               </div>
             </div>
 
-            {catalogStatus === "loading" ? (
-              <p className="type-sm text-muted" role="status">
-                Loading catalogue figures…
-              </p>
-            ) : catalogStatus === "error" ? (
-              <div>
+            <ol className="flex h-full flex-col divide-y divide-line border-y border-line">
+              <li className="flex flex-1 items-start gap-4 py-5">
+                <span className="inline-flex shrink-0 items-center justify-center border border-line bg-surface px-2 py-1 type-xs font-medium tabular-nums text-fg r-sm">
+                  01
+                </span>
                 <p className="type-sm text-muted">
-                  Catalogue figures could not be loaded. Please try again.
+                  <span className="font-medium text-fg">Smart Class &amp; Exam Routines</span> — Automated section-wise class schedules, sessional lab timings, and exam calendars.
                 </p>
-                <button
-                  type="button"
-                  onClick={loadCatalog}
-                  className="mt-4 inline-flex h-10 items-center justify-center border border-line bg-surface px-4 type-sm font-medium text-fg r-md transition-ui hover:bg-sunken"
-                >
-                  Try again
-                </button>
-              </div>
-            ) : counts ? (
-              <div>
-                <dl className="divide-y divide-line border-y border-line">
-                  <div className="py-5">
-                    <dt className="type-2xl tabular-nums text-fg">{counts.departments}</dt>
-                    <dd className="mt-1 type-sm text-muted">Departments in the catalogue</dd>
-                  </div>
-                  <div className="py-5">
-                    <dt className="type-2xl tabular-nums text-fg">{counts.courses}</dt>
-                    <dd className="mt-1 type-sm text-muted">Courses offered in the current session</dd>
-                  </div>
-                  <div className="py-5">
-                    <dt className="type-2xl tabular-nums text-fg">{counts.faculty}</dt>
-                    <dd className="mt-1 type-sm text-muted">Approved faculty members</dd>
-                  </div>
-                  <div className="py-5">
-                    <dt className="type-2xl tabular-nums text-fg">{counts.publishedItems}</dt>
-                    <dd className="mt-1 type-sm text-muted">Published routines and results</dd>
-                  </div>
-                </dl>
-                {allCountsZero ? (
-                  <p className="mt-4 type-sm text-muted">
-                    Catalogue data is still being added — check back soon.
-                  </p>
-                ) : null}
-              </div>
-            ) : null}
+              </li>
+              <li className="flex flex-1 items-start gap-4 py-5">
+                <span className="inline-flex shrink-0 items-center justify-center border border-line bg-surface px-2 py-1 type-xs font-medium tabular-nums text-fg r-sm">
+                  02
+                </span>
+                <p className="type-sm text-muted">
+                  <span className="font-medium text-fg">Verified Academic Network</span> — Student ID card verification ensuring an authentic campus community for students and faculty.
+                </p>
+              </li>
+              <li className="flex flex-1 items-start gap-4 py-5">
+                <span className="inline-flex shrink-0 items-center justify-center border border-line bg-surface px-2 py-1 type-xs font-medium tabular-nums text-fg r-sm">
+                  03
+                </span>
+                <p className="type-sm text-muted">
+                  <span className="font-medium text-fg">Result &amp; Transcript Parsing</span> — Instant semester result sheet parsing with GPA and credit progress tracking.
+                </p>
+              </li>
+              <li className="flex flex-1 items-start gap-4 py-5">
+                <span className="inline-flex shrink-0 items-center justify-center border border-line bg-surface px-2 py-1 type-xs font-medium tabular-nums text-fg r-sm">
+                  04
+                </span>
+                <p className="type-sm text-muted">
+                  <span className="font-medium text-fg">Direct Faculty Announcements</span> — Centralized course updates, lab notices, and academic advisories in one place.
+                </p>
+              </li>
+            </ol>
           </div>
         </div>
       </section>
@@ -406,8 +377,8 @@ export function LandingPage() {
           ) : catalog && catalog.courses.length === 0 ? (
             <div className="mt-8">
               <EmptyState
-                title="No courses published yet"
-                body="The course catalogue is empty for now. New offerings will appear here once they are published."
+                title="Upcoming Session Catalogue"
+                body="Course listings and syllabi for the current semester are being finalized by faculty."
               />
             </div>
           ) : catalog ? (
@@ -415,7 +386,7 @@ export function LandingPage() {
               ref={courseScrollerRef}
               className="mt-8 flex snap-x snap-mandatory gap-5 overflow-x-auto pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
-              {catalog.courses.map((course) => {
+              {catalog.courses.slice(0, 6).map((course) => {
                 const detailParts: string[] = [];
                 if (course.credit !== null) {
                   detailParts.push(`${course.credit} credit${course.credit === 1 ? "" : "s"}`);
@@ -467,7 +438,7 @@ export function LandingPage() {
                 <span className="inline-flex size-12 items-center justify-center border border-line bg-surface text-fg r-pill transition-ui group-hover:translate-x-1">
                   <ArrowRight size={20} strokeWidth={1.75} />
                 </span>
-                <span className="mt-4 type-base font-medium text-fg">Show All Courses</span>
+                <span className="mt-4 type-base font-medium text-fg">Show all courses</span>
                 <span className="mt-1 type-xs text-muted">Sign in to view full catalogue</span>
               </Link>
             </div>
@@ -476,7 +447,7 @@ export function LandingPage() {
       </section>
 
       {/* =========================================================
-          4. INSTRUCTOR SPOTLIGHT SECTION
+          4. FACULTY SPOTLIGHT SECTION
          ========================================================= */}
       <section
         id="instructors"
@@ -485,10 +456,9 @@ export function LandingPage() {
         <div className="container-app px-4 md:px-8">
           <div className="mx-auto max-w-2xl text-center">
             <p className="type-label text-[#A9A69C]">Faculty Directory</p>
-            <h2 className="mt-2 type-2xl text-[#F5F4F0]">Instructor spotlight</h2>
+            <h2 className="mt-2 type-2xl text-[#F5F4F0]">Faculty spotlight</h2>
             <p className="mt-3 type-base text-[#A9A69C]">
-              We enable students to unlock their academic potential with structured courses and dedicated faculty
-              instructors.
+              We enable students to unlock their academic potential with structured courses and dedicated faculty.
             </p>
           </div>
 
@@ -518,59 +488,23 @@ export function LandingPage() {
             </div>
           ) : catalog ? (
             <>
-              <div className="mx-auto mt-10 flex max-w-3xl flex-col gap-3">
-                {catalog.faculty.map((person, index) => {
-                  const isOpen = expandedFacultyIndex === index;
-                  const subtitle = [person.designation, person.department]
-                    .filter((part): part is string => part !== null && part !== "")
-                    .join(" · ");
-
-                  return (
-                    <div key={`${person.name}-${index}`} className="overflow-hidden border border-line bg-surface text-fg r-md">
-                      <button
-                        type="button"
-                        onClick={() => setExpandedFacultyIndex(isOpen ? null : index)}
-                        aria-expanded={isOpen}
-                        className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition-ui hover:bg-sunken/60"
-                      >
-                        <div className="flex items-center gap-4">
-                          <span className="inline-flex size-11 shrink-0 items-center justify-center border border-line bg-sunken type-sm font-medium text-fg r-md">
-                            {personInitials(person.name)}
-                          </span>
-                          <div>
-                            <p className="type-base font-medium text-fg">{person.name}</p>
-                            {subtitle ? <p className="type-xs text-muted">{subtitle}</p> : null}
-                          </div>
-                        </div>
-                        <ChevronDown
-                          size={18}
-                          className={`shrink-0 text-muted transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`}
-                        />
-                      </button>
-
-                      {isOpen ? (
-                        <div className="border-t border-line bg-bg px-5 py-4">
-                          {person.coursesTaught.length > 0 ? (
-                            <p className="type-xs text-faint">
-                              <strong className="font-medium text-fg">Courses:</strong>{" "}
-                              {person.coursesTaught.join(", ")}
-                            </p>
-                          ) : (
-                            <p className="type-sm text-muted">No courses listed yet.</p>
-                          )}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
+              <ul className="mx-auto mt-10 flex max-w-3xl flex-col gap-3">
+                {catalog.faculty.map((person, index) => (
+                  <li
+                    key={`${person.name}-${index}`}
+                    className="border border-line bg-surface px-5 py-4 text-fg r-md"
+                  >
+                    <p className="type-base font-medium text-fg">{person.name}</p>
+                  </li>
+                ))}
+              </ul>
 
               <div className="mt-12 flex justify-center">
                 <Link
                   to="/login"
                   className="group inline-flex h-11 items-center gap-2 border border-white/20 bg-white/10 px-6 type-sm font-medium text-[#F5F4F0] r-pill transition-ui hover:bg-[#F5F4F0] hover:text-[#14140F]"
                 >
-                  <span>Show all instructors</span>
+                  <span>Show all faculty</span>
                   <ArrowUpRight
                     size={16}
                     strokeWidth={1.75}

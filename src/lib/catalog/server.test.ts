@@ -117,6 +117,34 @@ describe("public catalogue", () => {
     assert.equal(catalog.counts.publishedItems, 1);
   });
 
+
+  it("distinct courses come from the current published routine when no session is active", async () => {
+    await seedAcademic();
+    // No active session and no scheduled/active offering: before the
+    // routine fallback this rendered the empty state despite a
+    // published routine.
+    await t.pg.exec(`
+      update academic_sessions set status = 'closed';
+      update course_offerings set status = 'completed';
+      insert into routine_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, status, published_at)
+        values ('ru-cat','${FAC_APPROVED}','routine.pdf','k-cat','sess-autumn','published', now());
+      insert into routine_versions(id, academic_session_id, routine_upload_id, version_no, published_by, is_current)
+        values ('rv-cat','sess-autumn','ru-cat',1,'${FAC_APPROVED}',true);
+      insert into routine_entries(id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time, match_status, course_code_raw)
+        values ('re-cat-1','ru-cat','o-ai',0,'09:00','10:00','matched','CSE-421'),
+               ('re-cat-2','ru-cat','o-ai',1,'09:00','10:00','matched','CSE-421'),
+               ('re-cat-3','ru-cat',null,2,'09:00','10:00','matched','CSE-311'),
+               ('re-cat-4','ru-cat','o-se',3,'09:00','10:00','removed','CSE-418');
+    `);
+    const catalog = await getPublicCatalogImpl({ db });
+    // Distinct by code; removed entries excluded; the printed-code
+    // fallback resolves CSE-311 with no offering link.
+    assert.deepEqual(catalog.courses.map((c) => c.code), ["CSE 311", "CSE 421"]);
+    assert.equal(catalog.courses.find((c) => c.code === "CSE 421")?.facultyName, "Dr. Approved One");
+    assert.equal(catalog.session?.name, "Autumn 2026");
+    assert.equal(catalog.counts.courses, 2);
+  });
+
   it("faculty directory lists APPROVED profiles only, with courses taught", async () => {
     await seedAcademic();
     const catalog = await getPublicCatalogImpl({ db });

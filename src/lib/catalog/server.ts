@@ -18,9 +18,14 @@
  *   courses, resolved from `enrollments` (the source of truth). No
  *   student, batch or section parameter exists to manipulate.
  *
- * If there is no active academic session, or no offering in it, the
- * catalogue is empty — the landing page renders its empty state
- * rather than invented courses. (CB-1: more than one session can be
+ * Courses are the distinct courses of the active session's offerings
+ * merged with the distinct courses in the CURRENT published routine
+ * (routine entries → offering → course, falling back to the printed
+ * course code). A published routine therefore populates the landing
+ * Courses section even when no session is marked active or its
+ * offerings are not in a scheduled/active state. Only when neither
+ * source has a course is the catalogue empty — the landing page then
+ * renders its empty state rather than invented courses. (CB-1: more than one session can be
  * `active` today; the catalogue deterministically picks the latest by
  * year, then start date, then name. The real fix is P-1 / 0030.)
  */
@@ -130,7 +135,7 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
       }
     : null;
 
-  const [courseRows, facultyRows, taughtRows, countRows] = await Promise.all([
+  const [courseRows, routineCourseRows, facultyRows, taughtRows, countRows] = await Promise.all([
     session
       ? db.query(
           `select c.code, c.title, c.credit, c.type,
@@ -148,6 +153,45 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
           [session.id],
         )
       : Promise.resolve([] as Record<string, unknown>[]),
+    // Distinct courses in the current published routine. The current
+    // version is authoritative; the latest published upload is only a
+    // legacy fallback when no version row is marked current.
+    db.query(
+      `with current_routine as (
+         select routine_upload_id, academic_session_id
+         from routine_versions where is_current
+         union all
+         select id, academic_session_id from (
+           select id, academic_session_id, published_at, created_at
+           from routine_uploads
+           where status = 'published'
+             and not exists (select 1 from routine_versions where is_current)
+           order by published_at desc nulls last, created_at desc limit 1
+         ) legacy
+       )
+       select distinct on (c.code)
+              c.code, c.title, c.credit, c.type,
+              d.name as department_name, sess.name as session_name,
+              sess.id as session_id, sess.term as session_term, sess.year as session_year,
+              u.name as faculty_name, fp.designation as faculty_designation
+       from current_routine cr
+       join routine_entries re
+         on re.routine_upload_id = cr.routine_upload_id
+        and re.match_status <> 'removed'
+       left join course_offerings o on o.id = re.course_offering_id
+       join courses c
+         on c.id = o.course_id
+         or (o.id is null and re.course_code_raw is not null
+             and upper(regexp_replace(c.code, '[^A-Za-z0-9]', '', 'g'))
+               = upper(regexp_replace(re.course_code_raw, '[^A-Za-z0-9]', '', 'g')))
+       left join departments d on d.id = c.department_id
+       left join academic_sessions sess on sess.id = cr.academic_session_id
+       left join faculty_profiles fp
+         on fp.id = coalesce(re.faculty_profile_id, o.faculty_profile_id)
+        and fp.approval_status = 'APPROVED'
+       left join "user" u on u.id = fp.user_id
+       order by c.code, (u.name is null), u.name`,
+    ),
     db.query(
       `select u.id as user_id, u.name as name,
               coalesce(hp.designation, mp.designation) as designation,
@@ -196,7 +240,7 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
     taughtByUser.set(userId, list);
   }
 
-  const courses: PublicCourse[] = courseRows.map((r) => ({
+  const toCourse = (r: Record<string, unknown>): PublicCourse => ({
     code: String(r.code),
     title: String(r.title),
     credit: asNum(r.credit),
@@ -205,7 +249,33 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
     sessionName: asStr(r.session_name),
     facultyName: asStr(r.faculty_name),
     facultyDesignation: asStr(r.faculty_designation),
-  }));
+  });
+  // Distinct by course code (one course runs in many sections):
+  // active-session offerings win, published-routine courses fill in
+  // the rest, and a row naming approved faculty beats one without.
+  const courseByCode = new Map<string, PublicCourse>();
+  for (const course of [...routineCourseRows.map(toCourse), ...courseRows.map(toCourse)]) {
+    const existing = courseByCode.get(course.code);
+    if (!existing || (existing.facultyName === null && course.facultyName !== null)) {
+      courseByCode.set(course.code, course);
+    }
+  }
+  const courses: PublicCourse[] = [...courseByCode.values()].sort((a, b) =>
+    a.code.localeCompare(b.code),
+  );
+  // No active session but a published routine: label the catalogue
+  // with the routine's session instead of showing none.
+  const routineSessionRow = routineCourseRows.find((r) => r.session_id != null);
+  const effectiveSession: PublicSession | null =
+    session ??
+    (routineSessionRow
+      ? {
+          id: String(routineSessionRow.session_id),
+          name: String(routineSessionRow.session_name),
+          term: String(routineSessionRow.session_term),
+          year: Number(routineSessionRow.session_year),
+        }
+      : null);
 
   // The public shape carries no internal ids: the query above selects
   // user_id only to join the courses-taught map, and it is dropped
@@ -224,7 +294,7 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
     publishedItems: toNum(countRows[1][0]?.n),
   };
 
-  return { session, courses, faculty, counts };
+  return { session: effectiveSession, courses, faculty, counts };
 }
 
 export async function getMyCoursesImpl(

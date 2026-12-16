@@ -135,8 +135,11 @@ describe("student dashboard", () => {
     assert.deepEqual(dash.attendance.courses, []);
     assert.equal(dash.notifications.unreadCount, 2);
     assert.equal(dash.notifications.notifications.length, 2);
-    assert.equal(dash.notices.length, 1);
-    assert.equal(dash.notices[0].title, "Midterm routine published");
+    // Notice feed = published notices + routine publications (E13):
+    // the seeded notice and the seeded published routine version.
+    assert.equal(dash.notices.length, 2);
+    assert.ok(dash.notices.some((n) => n.title === "Midterm routine published"));
+    assert.ok(dash.notices.some((n) => n.kind === "routine"));
     assert.equal(dash.events.length, 1);
     assert.equal(dash.events[0].title, "Programming contest");
   });
@@ -154,8 +157,9 @@ describe("student dashboard", () => {
     // per-student), while the draft notice never does.
     assert.deepEqual(dash.results.semesters, []);
     assert.deepEqual(dash.attendance.courses, []);
-    assert.equal(dash.notices.length, 1);
-    assert.equal(dash.notices[0].title, "Midterm routine published");
+    assert.equal(dash.notices.length, 2);
+    assert.ok(dash.notices.some((n) => n.title === "Midterm routine published"));
+    assert.ok(dash.notices.some((n) => n.kind === "routine"));
     assert.equal(dash.events.length, 1);
     assert.equal(dash.events[0].title, "Programming contest");
   });

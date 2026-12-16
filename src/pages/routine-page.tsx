@@ -4,7 +4,7 @@
 // current published version for their enrollment's batch + section.
 // There is no batch/section/student parameter to manipulate — the
 // server resolves everything from the session's student record.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
@@ -12,6 +12,8 @@ import { fetchMyRoutine, type MyRoutine } from "@/lib/routine/routine-client";
 import { fetchMyProfile, type MyProfile } from "@/lib/student/client";
 import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
 import { formatDateLabel } from "@/lib/format";
+import { Button } from "@/components/ui/button";
+import { downloadMyRoutinePdf } from "@/lib/downloads/downloads-client";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"];
 
@@ -25,16 +27,38 @@ export function RoutinePage() {
   // wrong one.
   const [profile, setProfile] = useState<MyProfile | null>(null);
 
-  useEffect(() => {
+  const [downloading, setDownloading] = useState(false);
+
+  // Always read the current published routine (D12): no caching, and
+  // the page re-reads when it regains focus, so a routine published
+  // while the page is open appears without a manual reload.
+  const load = useCallback((silent: boolean) => {
     fetchMyRoutine()
-      .then(setData)
+      .then((fresh) => {
+        setData(fresh);
+        setError(null);
+      })
       .catch((err: unknown) => {
+        if (silent) return; // keep showing the last good routine
         const message = err instanceof Error ? err.message : "Failed to load your routine.";
         setError(message);
         toast.error(message);
       })
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    load(false);
+    const refresh = () => {
+      if (document.visibilityState === "visible") load(true);
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [load]);
 
   useEffect(() => {
     let cancelled = false;
@@ -62,6 +86,25 @@ export function RoutinePage() {
         kicker="Routine"
         title="Master Class Routine"
         lede={lede}
+        actions={
+          data && data.entries.length > 0 ? (
+            <Button
+              variant="secondary"
+              className="h-9 px-3.5 text-xs font-medium"
+              disabled={downloading}
+              onClick={() => {
+                setDownloading(true);
+                downloadMyRoutinePdf()
+                  .catch((err: unknown) =>
+                    toast.error(err instanceof Error ? err.message : "Download failed."),
+                  )
+                  .finally(() => setDownloading(false));
+              }}
+            >
+              {downloading ? "Downloading…" : "Download routine (PDF)"}
+            </Button>
+          ) : undefined
+        }
       />
 
       {/* Phase 2F (D-9): non-blocking prompt for students approved
