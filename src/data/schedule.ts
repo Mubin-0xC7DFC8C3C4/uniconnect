@@ -1,4 +1,5 @@
 import { courseById, sessions, DAY_NAMES, type ClassSession, type SessionStatus } from "@/data/demo";
+import { formatTime12h, formatTimeRange12h } from "@/lib/time-format";
 
 export { DAY_NAMES };
 
@@ -68,20 +69,11 @@ export function courseOf(item: ScheduledClass) {
 }
 
 export function formatClock(hhmm: string) {
-  const [hourText, minute] = hhmm.split(":");
-  let hour = Number(hourText);
-  const suffix = hour >= 12 ? "PM" : "AM";
-  hour = hour % 12 || 12;
-  return `${hour}:${minute} ${suffix}`;
+  return formatTime12h(hhmm);
 }
 
 export function formatRange(start: string, end: string) {
-  const startLabel = formatClock(start);
-  const endLabel = formatClock(end);
-  if (startLabel.slice(-2) === endLabel.slice(-2)) {
-    return `${startLabel.slice(0, -3)}–${endLabel}`;
-  }
-  return `${startLabel} – ${endLabel}`;
+  return formatTimeRange12h(start, end);
 }
 
 export function weekRangeLabel(sunday: Date) {

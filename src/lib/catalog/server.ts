@@ -12,8 +12,10 @@
  *   internal ids, emails, phones or any other private field is
  *   returned: courses are keyed by their (unique) code and faculty by
  *   name. A faculty assignment pointing at a non-APPROVED profile
- *   never surfaces a name — the course shows "faculty assignment
- *   pending" instead.
+ *   never surfaces a name. When the published routine's teacher
+ *   initial resolves to exactly one APPROVED faculty member through
+ *   the shared variant short-form matching, that name is shown;
+ *   otherwise the landing card omits the faculty line entirely.
  * - `getMyCoursesImpl` — the authenticated student's own enrolled
  *   courses, resolved from `enrollments` (the source of truth). No
  *   student, batch or section parameter exists to manipulate.
@@ -31,6 +33,10 @@
  */
 import type { DbPort } from "../registration/register.server.ts";
 import { requireActiveStudent } from "../registration/student-status.server.ts";
+import {
+  initialHolders,
+  loadApprovedFaculty,
+} from "../faculty/approved-faculty.ts";
 
 export type { DbPort };
 
@@ -135,7 +141,8 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
       }
     : null;
 
-  const [courseRows, routineCourseRows, facultyRows, taughtRows, countRows] = await Promise.all([
+  const [courseRows, routineCourseRows, facultyRows, taughtRows, countRows, approvedFaculty] =
+    await Promise.all([
     session
       ? db.query(
           `select c.code, c.title, c.credit, c.type,
@@ -169,11 +176,12 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
            order by published_at desc nulls last, created_at desc limit 1
          ) legacy
        )
-       select distinct on (c.code)
+       select distinct
               c.code, c.title, c.credit, c.type,
               d.name as department_name, sess.name as session_name,
               sess.id as session_id, sess.term as session_term, sess.year as session_year,
-              u.name as faculty_name, fp.designation as faculty_designation
+              u.name as faculty_name, fp.designation as faculty_designation,
+              re.faculty_short_form_raw as faculty_initial
        from current_routine cr
        join routine_entries re
          on re.routine_upload_id = cr.routine_upload_id
@@ -190,7 +198,7 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
          on fp.id = coalesce(re.faculty_profile_id, o.faculty_profile_id)
         and fp.approval_status = 'APPROVED'
        left join "user" u on u.id = fp.user_id
-       order by c.code, (u.name is null), u.name`,
+       order by code, faculty_name nulls last, faculty_initial`,
     ),
     db.query(
       `select u.id as user_id, u.name as name,
@@ -229,7 +237,8 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
       db.query(`select count(*)::int as n from departments`),
       db.query(`select count(*)::int as n from events_news where status = 'published'`),
     ]),
-  ]);
+    loadApprovedFaculty((text, params) => db.query(text, params)),
+    ]);
 
   const taughtByUser = new Map<string, string[]>();
   for (const r of taughtRows) {
@@ -259,6 +268,39 @@ export async function getPublicCatalogImpl(deps: { db?: DbPort } = {}): Promise<
     if (!existing || (existing.facultyName === null && course.facultyName !== null)) {
       courseByCode.set(course.code, course);
     }
+  }
+  // Published-routine teacher initials are the fallback faculty
+  // source for landing cards. Resolve them through the shared
+  // variant short-form candidates and sole-approved-holder guard:
+  // exactly one distinct approved holder across the course's
+  // routine entries may be named. Unknown, ambiguous, or multiple
+  // distinct holders leave facultyName null, and the landing page
+  // omits the faculty line rather than inventing an assignment.
+  const initialsByCode = new Map<string, Set<string>>();
+  for (const row of routineCourseRows) {
+    const initial = asStr(row.faculty_initial)?.trim().toUpperCase();
+    if (!initial) continue;
+    const code = String(row.code);
+    const initials = initialsByCode.get(code) ?? new Set<string>();
+    initials.add(initial);
+    initialsByCode.set(code, initials);
+  }
+  const designationByUserId = new Map(
+    facultyRows.map((row) => [String(row.user_id), asStr(row.designation)]),
+  );
+  for (const course of courseByCode.values()) {
+    if (course.facultyName !== null) continue;
+    const holders = new Map<string, (typeof approvedFaculty)[number]>();
+    for (const initial of initialsByCode.get(course.code) ?? []) {
+      const matches = initialHolders(initial, approvedFaculty);
+      if (matches.length === 1) holders.set(matches[0].userId, matches[0]);
+    }
+    if (holders.size !== 1) continue;
+    const [holder] = holders.values();
+    if (!holder.fullName) continue;
+    course.facultyName = holder.fullName;
+    course.facultyDesignation =
+      designationByUserId.get(holder.userId) ?? course.facultyDesignation;
   }
   const courses: PublicCourse[] = [...courseByCode.values()].sort((a, b) =>
     a.code.localeCompare(b.code),

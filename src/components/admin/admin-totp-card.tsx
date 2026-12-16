@@ -19,6 +19,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Field, TextInput } from "@/components/ui/field";
+import { formatDateClock12h, formatDateTime12h } from "@/lib/time-format";
 import {
   beginTotpEnrollment,
   confirmTotpEnrollment,
@@ -136,7 +137,7 @@ export function AdminTotpCard() {
           </p>
           {lockedUntil ? (
             <p className="type-sm text-danger">
-              Locked until {new Date(lockedUntil).toLocaleString()} after too many incorrect codes.
+              Locked until {formatDateTime12h(lockedUntil)} after too many incorrect codes.
               A recovery code still signs in.
             </p>
           ) : null}
@@ -180,7 +181,7 @@ export function AdminTotpCard() {
         <div className="mt-4 space-y-3">
           <p className="type-sm text-muted">
             Scan this code with your authenticator app, then enter the 6-digit code it shows.
-            {qrExpiresAt ? ` This code expires ${new Date(qrExpiresAt).toLocaleTimeString()}.` : ""}
+            {qrExpiresAt ? ` This code expires ${formatDateClock12h(new Date(qrExpiresAt))}.` : ""}
           </p>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img

@@ -12,14 +12,14 @@
  * batch/section/offering parameter and never filters client-side —
  * the Batch/Section selectors offer only the faculty member's own
  * assigned courses. Aggregates only: no per-student marks appear on
- * this page (per-student marks remain the marks-sheet surface).
+ * this page.
  *
  * Pass/fail is BLOCKED, not invented: until the grading policy is
  * configured, the cards show totals and the distribution from stored
  * grades, with "Passed / Failed" replaced by the blocked notice.
  *
  * Download: a single top-level Download button (one workbook per
- * batch/section, one sheet per course) downloads the `.xlsx`
+ * batch/section, one worksheet per course) downloads the `.xlsx`
  * workbook for the selected batch + section (Phase 2E,
  * `GET /faculty/sections/:id/results.xlsx`, anchored on the first
  * shown course's section-course id) — aggregate-only, generated

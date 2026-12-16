@@ -61,13 +61,20 @@ describe("faculty frontend — no Google/Classroom UI", () => {
     }
   });
 
-  it("workspace has Attendance + Marks sheet tabs only", () => {
+  it("workspace is Attendance only; legacy tab values fall back to it", () => {
     const ws = read("src/pages/faculty/faculty-workspace-page.tsx");
     assert.ok(!ws.includes("SubmissionsTab"));
-    assert.ok(ws.includes('["attendance", "Attendance"]'));
-    assert.ok(ws.includes('["sheet", "Marks sheet"]'));
-    // Marks sheet submission to admin must keep working.
-    assert.ok(ws.includes("/marks-sheet/submit"));
+    assert.ok(ws.includes("<AttendanceTab"));
+    assert.ok(!ws.includes('role="tablist"'));
+    assert.ok(!ws.includes('search.get("tab")'));
+  });
+
+  it("no faculty page or shell mentions the removed marks-sheet UI", () => {
+    for (const [file, src] of facultyPages) {
+      assert.ok(!/marks[ -]?sheet|marksheet/i.test(src), `${file} mentions marks sheet`);
+    }
+    const shell = read("src/components/faculty/faculty-shell.tsx");
+    assert.ok(!/marks[ -]?sheet|marksheet/i.test(shell), "faculty shell mentions marks sheet");
   });
 
   it("dashboard has no connect card or ?google= banners", () => {
@@ -135,10 +142,7 @@ describe("faculty frontend — colours readable in both themes", () => {
 });
 
 describe("faculty frontend — no internal codes in copy", () => {
-  it("sheet status and cancelled state use plain labels", () => {
-    const ws = read("src/pages/faculty/faculty-workspace-page.tsx");
-    assert.ok(ws.includes("sheetStatusLabel(d.sheet.status)"));
-    assert.ok(!ws.includes("{d.sheet.status}"));
+  it("cancelled state uses a plain label", () => {
     const att = read("src/pages/faculty/faculty-attendance-page.tsx");
     assert.ok(!att.includes(">CANCELLED<") && !att.includes("CANCELLED{"));
   });

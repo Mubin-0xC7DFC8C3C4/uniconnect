@@ -21,6 +21,7 @@
  */
 import type { MatchedRoutineEntry } from "./match.server.ts";
 import type { RoutineEntry } from "./extract.server.ts";
+import { formatTime12h, formatTimeRange12h } from "../time-format.ts";
 
 export type RoutineIssueSeverity = "error" | "warning";
 
@@ -196,7 +197,7 @@ export function validateRoutineEntries(
       issues.push({
         type: "invalid_time",
         severity: "error",
-        message: `end time ${e.endTime} is not after start time ${e.startTime} for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1})`,
+        message: `end time ${formatTime12h(e.endTime)} is not after start time ${formatTime12h(e.startTime)} for ${describeBatchSection(e)} (${e.dayName} slot ${e.slotIndex + 1})`,
         entryIndexes: [i],
       });
     }
@@ -294,7 +295,7 @@ export function validateRoutineEntries(
   // batch-section above remain errors and still block publishing.
   reportGroup(byKey, "duplicate", "warning", (idxs) => {
     const e = entries[idxs[0]];
-    return `duplicate entry: ${describeBatchSection(e)} appears ${idxs.length}x on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime})`;
+    return `duplicate entry: ${describeBatchSection(e)} appears ${idxs.length}x on ${e.dayName} slot ${e.slotIndex + 1} (${formatTimeRange12h(e.startTime, e.endTime)})`;
   });
   // Room double-booking: same room+time, different courses. Entries that
   // agree on course (a joint class across sections) are one class.
@@ -306,7 +307,7 @@ export function validateRoutineEntries(
     issues.push({
       type: "overlap_room",
       severity: "warning",
-      message: `room ${e.room} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm})`).join(", ")}`,
+      message: `room ${e.room} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${formatTimeRange12h(e.startTime, e.endTime)}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm})`).join(", ")}`,
       entryIndexes: indexes,
     });
   }
@@ -321,7 +322,7 @@ export function validateRoutineEntries(
     issues.push({
       type: "overlap_faculty",
       severity: "warning",
-      message: `faculty ${e.facultyShortForm} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${e.startTime}–${e.endTime}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm}, ${entries[i].room})`).join(", ")}`,
+      message: `faculty ${e.facultyShortForm} is double-booked on ${e.dayName} slot ${e.slotIndex + 1} (${formatTimeRange12h(e.startTime, e.endTime)}): ${indexes.map((i) => `${describeBatchSection(entries[i])} (${entries[i].courseShortForm}, ${entries[i].room})`).join(", ")}`,
       entryIndexes: indexes,
     });
   }

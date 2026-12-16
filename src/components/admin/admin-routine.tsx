@@ -5,6 +5,7 @@ import { Modal } from "@/components/ui/modal";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { formatDateLabel } from "@/lib/format";
+import { formatTimeRange12h } from "@/lib/time-format";
 import {
   correctRoutineEntry,
   fetchRoutineUpload,
@@ -566,7 +567,7 @@ export function AdminRoutinePage() {
                               key={entry.id}
                               variant="secondary"
                               className="h-7 px-2.5 text-[11px]"
-                              onClick={() => setConflictEntry({ id: entry.id, label: `${entry.batchLabel ?? ""} ${entry.dayOfWeek !== undefined ? DAYS[entry.dayOfWeek] : ""} ${entry.startTime}–${entry.endTime} ${entry.courseShortForm ?? ""} ${entry.room ?? ""}` })}
+                              onClick={() => setConflictEntry({ id: entry.id, label: `${entry.batchLabel ?? ""} ${entry.dayOfWeek !== undefined ? DAYS[entry.dayOfWeek] : ""} ${formatTimeRange12h(entry.startTime, entry.endTime)} ${entry.courseShortForm ?? ""} ${entry.room ?? ""}` })}
                             >
                               Resolve entry
                             </Button>
@@ -658,7 +659,7 @@ export function AdminRoutinePage() {
                 <thead>
                   <tr className="border-b border-line text-xs font-semibold uppercase tracking-wider text-muted">
                     <th className="px-3 py-2.5">Day</th>
-                    {(slots ?? []).map((s) => <th key={s.index} className="px-3 py-2.5">{s.label}</th>)}
+                    {(slots ?? []).map((s) => <th key={s.index} className="px-3 py-2.5">{formatTimeRange12h(s.startTime, s.endTime)}</th>)}
                   </tr>
                 </thead>
                 <tbody>
@@ -711,7 +712,7 @@ export function AdminRoutinePage() {
                 <tbody className="divide-y divide-line">
                   {pageEntries.map((e) => (
                     <tr key={e.id} className="transition-ui hover:bg-sunken/40">
-                      <td className="px-4 py-3.5 whitespace-nowrap">{DAYS[e.dayOfWeek]} · {e.startTime}–{e.endTime}</td>
+                      <td className="px-4 py-3.5 whitespace-nowrap">{DAYS[e.dayOfWeek]} · {formatTimeRange12h(e.startTime, e.endTime)}</td>
                       <td className="px-4 py-3.5 whitespace-nowrap">{e.batchLabel ?? "—"}</td>
                       <td className="px-4 py-3.5">{e.courseShortForm ?? "—"}{e.matchNotes ? <span className="block type-xs text-muted">{e.matchNotes}</span> : null}</td>
                       <td className="px-4 py-3.5">{e.room ?? "—"}</td>

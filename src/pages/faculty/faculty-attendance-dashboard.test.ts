@@ -170,8 +170,7 @@ describe("page wiring", () => {
     const ws = read("faculty-workspace-page.tsx");
     assert.ok(ws.includes("title={courseHeading(c.courseCode, c.courseTitle)}"));
     assert.ok(!ws.includes("${c.courseCode} — ${c.courseTitle}"));
-    assert.ok(ws.includes("formatStudentId(s.studentId)"));
-    assert.ok(ws.includes("formatStudentId(e.studentId)"));
+    assert.ok(ws.split("formatStudentId(s.studentId)").length - 1 >= 2);
     // Top save and bottom save (beside mark-everyone) share one handler.
     assert.equal(ws.split("onClick={saveAttendance}").length - 1, 2);
     assert.ok(ws.includes("Mark everyone present"));

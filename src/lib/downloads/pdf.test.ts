@@ -5,6 +5,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { buildPdf, bytesToBase64, sanitizePdfText } from "./pdf.ts";
+import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import {
   buildFacultyRoutinePdf,
   buildStudentResultPdf,
@@ -13,6 +14,26 @@ import {
 
 function text(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("latin1");
+}
+
+async function extractedItems(bytes: Uint8Array) {
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(bytes) });
+  const doc = await loadingTask.promise;
+  const items: { text: string; x: number; y: number; page: number }[] = [];
+  try {
+    for (let pageNo = 1; pageNo <= doc.numPages; pageNo += 1) {
+      const page = await doc.getPage(pageNo);
+      const content = await page.getTextContent();
+      for (const item of content.items) {
+        if (!("str" in item) || typeof item.str !== "string" || !item.str) continue;
+        const transform = item.transform as unknown as number[];
+        items.push({ text: item.str, x: transform[4], y: transform[5], page: pageNo });
+      }
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
+  return items;
 }
 
 describe("buildPdf", () => {
@@ -65,6 +86,29 @@ describe("buildPdf", () => {
     assert.ok(shown.every((s) => s.length <= 100));
   });
 
+  it("draws a bordered landscape table with the header once", () => {
+    const bytes = buildPdf({
+      title: "Timetable",
+      lines: [],
+      orientation: "landscape",
+      blocks: [
+        {
+          kind: "table",
+          columns: [{ header: "Day" }, { header: "1:00 PM-2:30 PM" }],
+          rows: [
+            ["Sunday", "CSE-401"],
+            ["Monday", "CSE-402"],
+          ],
+          firstColumnBold: true,
+        },
+      ],
+    });
+    const pdf = text(bytes);
+    assert.ok(pdf.includes("/MediaBox [0 0 841.89 595.28]"));
+    assert.equal(pdf.match(/\(Day\)/g)?.length, 1);
+    assert.ok((pdf.match(/ re B/g) ?? []).length >= 6, "header and body cells are bordered");
+  });
+
   it("base64 round-trips", () => {
     const bytes = buildPdf({ title: "X", lines: [{ text: "hello" }] });
     assert.deepEqual(Buffer.from(bytesToBase64(bytes), "base64"), Buffer.from(bytes));
@@ -72,7 +116,7 @@ describe("buildPdf", () => {
 });
 
 describe("document builders", () => {
-  it("student routine PDF covers the whole week", () => {
+  it("student routine PDF is a weekly timetable grid with 12-hour slots", async () => {
     const file = buildStudentRoutinePdf({
       studentId: "232-115-001",
       name: "Student A",
@@ -93,6 +137,16 @@ describe("document builders", () => {
           room: "503",
           facultyShortForm: "GMN",
         },
+        {
+          dayOfWeek: 1,
+          dayName: "Monday",
+          startTime: "13:00",
+          endTime: "14:30",
+          courseCode: "CSE-402",
+          courseTitle: "Database Systems",
+          room: "408",
+          facultyShortForm: "TJN",
+        },
       ],
     });
     assert.equal(file.filename, "routine-232-115-001.pdf");
@@ -100,8 +154,23 @@ describe("document builders", () => {
     for (const day of ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"]) {
       assert.ok(pdf.includes(`(${day})`), day);
     }
+    assert.ok(pdf.includes("(Day)"));
+    assert.ok(pdf.includes("(9:00 AM-10:30 AM)"));
+    assert.ok(pdf.includes("(1:00 PM-2:30 PM)"));
+    assert.equal(pdf.includes("13:00"), false);
     assert.ok(pdf.includes("CSE-401 - Artificial Intelligence"));
-    assert.ok(pdf.includes("No classes."));
+    assert.ok(pdf.includes("Room 503 | Teacher GMN"));
+
+    const items = await extractedItems(file.bytes);
+    const find = (value: string) => items.find((item) => item.text === value);
+    const dayHeader = find("Day");
+    const morning = find("9:00 AM-10:30 AM");
+    const afternoon = find("1:00 PM-2:30 PM");
+    const sunday = find("Sunday");
+    const monday = find("Monday");
+    assert.ok(dayHeader && morning && afternoon && sunday && monday);
+    assert.ok(dayHeader.x < morning.x && morning.x < afternoon.x, "slot columns run left to right");
+    assert.ok(dayHeader.y > sunday.y && sunday.y > monday.y, "day rows run top to bottom");
   });
 
   it("student result PDF carries CGPA and per-semester grades", () => {
@@ -142,11 +211,14 @@ describe("document builders", () => {
     assert.equal(file.filename, "result-232-115-001.pdf");
     const pdf = text(file.bytes);
     assert.ok(pdf.includes("Overall CGPA: 3.38"));
+    assert.ok(pdf.includes("(Course)"));
+    assert.ok(pdf.includes("(Credit)"));
+    assert.ok(pdf.includes("(Grade)"));
     assert.ok(pdf.includes("CSE-134 - Data Structure Lab"));
-    assert.ok(pdf.includes("Grade A-"));
+    assert.ok(pdf.includes("(A-)"));
   });
 
-  it("faculty routine PDF lists own classes by day", () => {
+  it("faculty routine PDF is a timetable grid with 12-hour slots", () => {
     const file = buildFacultyRoutinePdf({
       hostFacultyProfileId: "fp1",
       linkedOfferingIds: [],
@@ -180,6 +252,9 @@ describe("document builders", () => {
     });
     assert.equal(file.filename, "faculty-routine-GMN.pdf");
     const pdf = text(file.bytes);
+    assert.ok(pdf.includes("(Day)"));
+    assert.ok(pdf.includes("(12:00 PM-1:30 PM)"));
+    assert.equal(pdf.includes("13:30"), false);
     assert.ok(pdf.includes("(Tuesday)"));
     assert.ok(pdf.includes("Batch 60 \\(A\\)"));
     assert.ok(pdf.includes("Room 408"));

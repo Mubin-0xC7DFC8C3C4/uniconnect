@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { fetchPublishedEventsNews, type PublicEventNews } from "@/lib/events-news/client";
 import { formatDateLabel } from "@/lib/format";
+import { formatDateClock12h } from "@/lib/time-format";
 import { cn } from "@/lib/cn";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
@@ -192,7 +193,7 @@ function compareDates(a: string | null, b: string | null): number {
 function formatTime(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return formatDateClock12h(date);
 }
 
 function formatWhen(startsAt: string | null, endsAt: string | null): string {

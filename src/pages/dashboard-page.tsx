@@ -30,6 +30,7 @@ import {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { formatDateLabel, initials } from "@/lib/format";
+import { formatTime12h, formatTimeRange12h } from "@/lib/time-format";
 import { useNow } from "@/lib/use-now";
 import { EmptyState } from "@/components/empty-state";
 import { fetchMyDashboard, type MyDashboard } from "@/lib/student/client";
@@ -122,7 +123,7 @@ function minutesOfDay(time: string): number {
 }
 
 function formatTimeRange(start: string, end: string): string {
-  return `${start}–${end}`;
+  return formatTimeRange12h(start, end);
 }
 
 export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettingsOpen?: boolean }) {
@@ -654,7 +655,7 @@ export function DashboardPage({ defaultSettingsOpen = false }: { defaultSettings
                   className="grid gap-1 py-4 sm:grid-cols-[9rem_1fr]"
                 >
                   <p className="type-sm text-muted">
-                    {entry.dayName}, {entry.startTime}
+                    {entry.dayName}, {formatTime12h(entry.startTime)}
                   </p>
                   <div>
                     <p className="type-sm font-medium text-fg">

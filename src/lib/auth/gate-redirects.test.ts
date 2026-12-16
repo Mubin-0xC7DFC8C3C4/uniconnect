@@ -39,8 +39,8 @@ import {
  *   2026-12-12 — after a logout nothing about expiry is shown)
  * - `/admin/login` — admin login, plain: the page detects the live
  *   student session and explains the account has no admin access
- * - `/register`, `/faculty/register` — as named
- * - `/` — the landing page: a wrong-role (admin) session on a
+ * - `/` — the landing page: a wrong-role session (admin, faculty on a
+ *   student page, or student on a faculty page) on a
  *   student/faculty page, or a presented credential whose session
  *   row is gone (account deleted/revoked) on any protected page —
  *   plain, no account-state notice (owner directive 2026-12-13)
@@ -94,9 +94,9 @@ describe("gate redirect mapping (each route guard's destination)", () => {
     );
     // Decisions the admin area never produces still fail closed
     // instead of admitting the visitor.
-    assert.equal(adminAreaRedirect("register"), "/admin/login");
+    assert.equal(adminAreaRedirect("wrong-role"), "/admin/login");
     assert.equal(
-      adminAreaRedirect("register", { sessionExpired: true }),
+      adminAreaRedirect("wrong-role", { sessionExpired: true }),
       SESSION_EXPIRED_ADMIN_LOGIN_HREF,
     );
     assert.equal(adminAreaRedirect("admin"), "/admin/login");
@@ -106,9 +106,9 @@ describe("gate redirect mapping (each route guard's destination)", () => {
     );
   });
 
-  it("student area: allow renders; register -> /register; admin -> landing page; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
+  it("student area: allow renders; wrong-role -> landing page; admin -> landing page; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(studentAreaRedirect("allow"), null);
-    assert.equal(studentAreaRedirect("register"), "/register");
+    assert.equal(studentAreaRedirect("wrong-role"), "/");
     assert.equal(studentAreaRedirect("admin"), "/");
     assert.equal(studentAreaRedirect("login"), "/login");
     assert.equal(studentAreaRedirect("login", { sessionExpired: true }), SESSION_EXPIRED_LOGIN_HREF);
@@ -119,10 +119,10 @@ describe("gate redirect mapping (each route guard's destination)", () => {
     );
   });
 
-  it("faculty area: allow renders; admin -> landing page; register -> /faculty/register; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
+  it("faculty area: allow renders; admin -> landing page; wrong-role -> landing page; a signed-out visitor goes to the plain /login, and only a genuinely expired session gets the notice flag", () => {
     assert.equal(facultyAreaRedirect("allow"), null);
     assert.equal(facultyAreaRedirect("admin"), "/");
-    assert.equal(facultyAreaRedirect("register"), "/faculty/register");
+    assert.equal(facultyAreaRedirect("wrong-role"), "/");
     assert.equal(facultyAreaRedirect("login"), "/login");
     assert.equal(facultyAreaRedirect("login", { sessionExpired: true }), SESSION_EXPIRED_LOGIN_HREF);
   });
@@ -201,9 +201,9 @@ describe("authorization matrix: session type x student/admin area", () => {
       postLogin: "sign-out-denial",
     },
     {
-      label: "signed-in user with no student profile",
+      label: "faculty session on a student page (signed-in, no student profile)",
       gate: { signedIn: true, userId: "u1", studentStatus: null },
-      studentArea: "/register",
+      studentArea: "/",
       adminArea: "/admin/login",
       postLogin: "register",
     },
@@ -369,9 +369,9 @@ describe("authorization matrix: session type x faculty area", () => {
       postLogin: "sign-out-admin",
     },
     {
-      label: "signed-in user with no faculty profile",
+      label: "student session on a faculty page (signed-in, no faculty profile)",
       input: { signedIn: true },
-      facultyArea: "/faculty/register",
+      facultyArea: "/",
       postLogin: "register",
     },
     {
@@ -516,6 +516,15 @@ describe("bfcache restore destinations (Back behaves like refresh)", () => {
     assert.equal(bfcacheRedirectForPath("/admin", student), "/admin/login");
     // Admin session restored onto a student page: landing page.
     assert.equal(bfcacheRedirectForPath("/dashboard", admin), "/");
+    // Owner report 2026-12-16: one browser holds one session cookie,
+    // so logging in as faculty replaces the student session. Refresh
+    // or Back on the student page must land on `/`, never sign-up;
+    // the reverse wrong-role restore behaves the same.
+    assert.equal(bfcacheRedirectForPath("/dashboard", faculty), "/");
+    assert.equal(
+      bfcacheRedirectForPath("/faculty/dashboard", student, "wrong-role"),
+      "/",
+    );
     // Signed-in restore of an unknown path stays (guards re-check
     // on the next navigation); signed-out fails closed to /login.
     assert.equal(bfcacheRedirectForPath("/bogus", student), null);

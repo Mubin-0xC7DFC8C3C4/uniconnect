@@ -4,6 +4,7 @@
  * header. All calls go to `/api/faculty`.
  */
 import { useCallback, useEffect, useState } from "react";
+import { formatDateTime12h } from "@/lib/time-format";
 
 export const FACULTY_API_BASE = "/api/faculty";
 
@@ -109,5 +110,5 @@ export function useFacultyLoad<T>(fn: () => Promise<T>, deps: unknown[]): LoadSt
 export function fmtDate(value: string | null | undefined): string {
   if (!value) return "—";
   const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? value : d.toLocaleString();
+  return Number.isNaN(d.getTime()) ? value : formatDateTime12h(d);
 }

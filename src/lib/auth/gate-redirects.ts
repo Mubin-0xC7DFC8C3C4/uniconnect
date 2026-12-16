@@ -36,8 +36,11 @@ import type { FacultyGateDecision } from "../faculty/route-gate.server.ts";
  *   expired session (owner directive 2026-12-12).
  * - Student area (`/_app/*`): a signed-in non-active student goes to
  *   the plain `/login`, where the login page signs the stale session
- *   out and shows the specific denial; a signed-in user with no
- *   student profile goes to `/register`; an admin (who is not also an
+ *   out and shows the specific denial; a signed-in wrong-role user
+ *   with no student profile (for example, a faculty session in the
+ *   browser's single session cookie) goes to the plain landing page
+ *   `/`, never sign-up (owner report 2026-12-16); an admin (who is
+ *   not also an
  *   active student) goes to the landing page `/` — admins are never
  *   admitted to a student portal, and a wrong-role session on a
  *   protected page lands on `/`, never on another area's dashboard
@@ -45,9 +48,10 @@ import type { FacultyGateDecision } from "../faculty/route-gate.server.ts";
  * - Faculty area (`/faculty/*`): a signed-in admin with no faculty
  *   profile goes to the landing page `/` (2026-12-13 — refreshing a
  *   faculty page while the browser holds an admin session must not
- *   land in the admin area); a signed-in user with no faculty
- *   profile goes to `/faculty/register` (where they apply); anyone
- *   else unauthenticated goes to the plain `/login`.
+ *   land in the admin area); a signed-in wrong-role user with no
+ *   faculty profile (for example, a student session) likewise goes
+ *   to the plain landing page `/`, never sign-up; anyone else
+ *   unauthenticated goes to the plain `/login`.
  * - The `?session=expired` notice appears ONLY when the visitor's
  *   session genuinely expired (`sessionExpired` — the session row
  *   survives, only its expiry passed). A visitor who never signed
@@ -87,7 +91,7 @@ export function studentAreaRedirect(
   flags: SessionNoticeFlags = {},
 ): string | null {
   if (decision === "allow") return null;
-  if (decision === "register") return "/register";
+  if (decision === "wrong-role") return "/";
   if (decision === "admin") return "/";
   if (flags.sessionGone) return "/";
   return flags.sessionExpired ? SESSION_EXPIRED_LOGIN_HREF : "/login";
@@ -100,7 +104,7 @@ export function facultyAreaRedirect(
 ): string | null {
   if (decision === "allow") return null;
   if (decision === "admin") return "/";
-  if (decision === "register") return "/faculty/register";
+  if (decision === "wrong-role") return "/";
   if (flags.sessionGone) return "/";
   return flags.sessionExpired ? SESSION_EXPIRED_LOGIN_HREF : "/login";
 }

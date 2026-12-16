@@ -11,7 +11,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
  * a SUSPENDED requester must still see their pending deletion request,
  * so the page does NOT use `FacultyGate`). Signed-out visitors go to
  * `/login`; signed-in admins with no faculty profile go to the landing page `/`;
- * signed-in users with no faculty profile go to `/faculty/register`.
+ * signed-in wrong-role users with no faculty profile go to the plain landing page `/`, never sign-up.
  *
  * No faculty shell exists (Phase 1 §1.5; Phases 2A–2F built none): the
  * page is a bare top-level route like the other faculty pages, with

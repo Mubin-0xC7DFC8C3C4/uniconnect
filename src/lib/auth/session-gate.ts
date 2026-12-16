@@ -27,7 +27,10 @@
  *   not verified — `requireEmailVerification: true` — so a stale
  *   session is the only way to reach this branch, and the login page
  *   signs it out with a specific message); signed in but no student
- *   profile at all (e.g. an OAuth-only account) -> `/register`. An admin
+ *   profile at all (for example, the browser's one session cookie now
+ *   holds a faculty login) -> `wrong-role`, which the redirect mapper
+ *   sends to the plain landing page `/`, never sign-up (owner report
+ *   2026-12-16). An admin
  *   is NOT admitted to the student area at all: admins must not open or
  *   navigate to any student's personal portal/dashboard, and must not
  *   impersonate students. An admin hitting a student route gets the
@@ -104,7 +107,7 @@ export type GateArea = "student" | "admin";
 export type GateDecision =
   | "allow"
   | "login"
-  | "register"
+  | "wrong-role"
   | "admin-login"
   | "admin";
 
@@ -141,7 +144,7 @@ export function classifyGate(gate: SessionGate, area: GateArea): GateDecision {
   // cannot arise through registration or bootstrap.)
   if (gate.isAdmin && gate.studentStatus !== "active") return "admin";
   if (gate.studentStatus === "active") return "allow";
-  if (gate.studentStatus === null) return "register";
+  if (gate.studentStatus === null) return "wrong-role";
   // A signed-in non-active student: there is no verification page any
   // more (removed 2026-11-29), and sign-in itself is denied for
   // unverified users — so this branch is only reachable with a stale

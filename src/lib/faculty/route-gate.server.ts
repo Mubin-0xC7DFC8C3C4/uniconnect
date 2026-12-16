@@ -31,14 +31,15 @@
  *   redirect mapper sends them to the landing page `/` — admins
  *   must not enter faculty tools as faculty, and a wrong-role
  *   session never lands on another area's dashboard).
- * - signed-in, no faculty profile, not admin -> `register`
- *   (`/faculty/register` — where they apply).
+ * - signed-in, no faculty profile, not admin -> `wrong-role`
+ *   (the redirect mapper sends them to the plain landing page `/`,
+ *   never sign-up — owner report 2026-12-16).
  */
 import type { SessionGate } from "../auth/session-gate.ts";
 
 export type FacultyStatus = "PENDING" | "APPROVED" | "REJECTED" | "SUSPENDED";
 
-export type FacultyGateDecision = "allow" | "login" | "admin" | "register";
+export type FacultyGateDecision = "allow" | "login" | "admin" | "wrong-role";
 
 export type FacultyGateInput = {
   devMode: boolean;
@@ -56,7 +57,7 @@ export function classifyFacultyGate(input: FacultyGateInput): FacultyGateDecisio
   if (!input.signedIn) return "login";
   if (input.facultyStatus !== null) return "allow";
   if (input.isAdmin) return "admin";
-  return "register";
+  return "wrong-role";
 }
 
 /**

@@ -95,15 +95,16 @@ describe("PDF downloads are own-data-only (D10)", () => {
     const a = await downloadMyResultPdfImpl("stu-a", { db });
     assert.equal(a.filename, "result-232-115-001.pdf");
     const textA = pdfText(a);
-    assert.ok(textA.includes("Grade A-"));
+    assert.ok(textA.includes("(Grade)"));
+    assert.ok(textA.includes("(A-)"));
     assert.ok(textA.includes("Overall CGPA: 3.50"));
-    assert.ok(!textA.includes("Grade C"), "B's grade must not leak into A's file");
+    assert.ok(!textA.includes("(C)"), "B's grade must not leak into A's file");
     assert.ok(!textA.includes("232-115-002"));
 
     const b = await downloadMyResultPdfImpl("stu-b", { db });
     const textB = pdfText(b);
-    assert.ok(textB.includes("Grade C"));
-    assert.ok(!textB.includes("Grade A-"));
+    assert.ok(textB.includes("(C)"));
+    assert.ok(!textB.includes("(A-)"));
     await t.pg.close();
   });
 

@@ -38,6 +38,7 @@ import {
 } from "@/lib/routine/day-nav";
 import type { FacultyRoutine } from "@/lib/faculty/services/routine-read";
 import { downloadMyFacultyRoutinePdf } from "@/lib/downloads/downloads-client";
+import { formatTimeRange12h } from "@/lib/time-format";
 
 
 export function FacultyRoutinePage() {
@@ -189,7 +190,7 @@ export function FacultyRoutinePage() {
                         Time
                       </span>
                       <span className="font-medium text-fg">
-                        {e.startTime}–{e.endTime}
+                        {formatTimeRange12h(e.startTime, e.endTime)}
                       </span>
                     </div>
                     <div>

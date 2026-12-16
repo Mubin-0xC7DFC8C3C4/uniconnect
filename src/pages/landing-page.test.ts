@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sessionLabel } from "../lib/catalog/session-label.ts";
 
 const LANDING = join(fileURLToPath(new URL(".", import.meta.url)), "landing-page.tsx");
 
@@ -92,4 +93,36 @@ describe("landing page copy (2026-12-16)", () => {
       ),
     );
   });
+
+  it("renders the session name once in the hero and Courses heading", async () => {
+    assert.equal(
+      sessionLabel({ name: "Autumn 2026", term: "Autumn", year: 2026 }),
+      "Autumn 2026",
+    );
+    assert.equal(
+      sessionLabel({ name: "Autumn", term: "Autumn", year: 2026 }),
+      "Autumn 2026",
+    );
+    assert.equal(
+      sessionLabel({ name: "2026 Autumn", term: "Autumn", year: 2026 }),
+      "2026 Autumn",
+    );
+    assert.equal(
+      sessionLabel({ name: "Main Session", term: "Autumn", year: 2026 }),
+      "Main Session · Autumn 2026",
+    );
+
+    const src = await renderedSource();
+    assert.equal(src.match(/sessionLabel\(catalog\.session\)/g)?.length, 2);
+    assert.equal(src.includes("catalog.session.term"), false);
+    assert.equal(src.includes("catalog.session.year"), false);
+  });
+
+  it("omits the course faculty line instead of showing assignment pending", async () => {
+    const src = await renderedSource();
+    assert.equal(src.includes("Faculty assignment pending"), false);
+    assert.ok(src.includes("{course.facultyName ? ("));
+    assert.ok(src.includes("{course.facultyName}"));
+  });
+
 });

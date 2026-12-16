@@ -56,8 +56,8 @@ describe("classifyFacultyGate", () => {
     assert.equal(classifyFacultyGate(input({ signedIn: true, isAdmin: true })), "admin");
   });
 
-  it("a signed-in user with no faculty profile -> register", () => {
-    assert.equal(classifyFacultyGate(input({ signedIn: true })), "register");
+  it("a signed-in user with no faculty profile -> wrong-role", () => {
+    assert.equal(classifyFacultyGate(input({ signedIn: true })), "wrong-role");
   });
 });
 

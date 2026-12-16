@@ -1,8 +1,7 @@
 /**
- * Faculty section workspace — Attendance and Marks sheet for one
- * assigned section-course. Marks are typed directly on the sheet and
- * submitted to the administrator; attendance marks and totals are
- * calculated automatically.
+ * Faculty section workspace — Attendance for one assigned
+ * section-course. Attendance marks and totals are calculated
+ * automatically.
  *
  * The section id comes from the `sectionId` prop (the route param
  * from /faculty/sections/$id); it falls back to the last path segment
@@ -15,11 +14,9 @@ import { EmptyState } from "@/components/empty-state";
 import { FacultyGate } from "./faculty-register-page";
 import {
   errMsg,
-  facultyDownload,
   facultyGet,
   facultyPost,
   facultyPut,
-  fmtDate,
   useFacultyLoad,
 } from "./faculty-api";
 import {
@@ -27,10 +24,10 @@ import {
   BTN_DANGER,
   BTN_GHOST,
   CARD,
-  CELL_INPUT,
   INPUT,
   SECTION_TITLE,
 } from "./faculty-ui";
+import { formatTimeRange12h } from "@/lib/time-format";
 import {
   attendanceDayCheck,
   courseHeading,
@@ -60,16 +57,13 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
     [id],
   );
   // Deep links from the attendance index (`/faculty/attendance`):
-  // `?tab=attendance` opens the Attendance tab and `?date=YYYY-MM-DD`
-  // preselects that session's date (e.g. a history row's Update).
-  // Anything unrecognised falls back to the Attendance tab / today.
+  // `?date=YYYY-MM-DD` preselects that session's date (e.g. a
+  // history row's Update). Attendance is the only workspace view,
+  // so any legacy `tab` value is ignored and lands here cleanly.
   const search = new URLSearchParams(window.location.search);
-  const tabParam = search.get("tab");
-  const initialTab = tabParam === "sheet" ? "sheet" : "attendance";
   const dateParam = search.get("date");
   const initialDate =
     dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : undefined;
-  const [tab, setTab] = useState(initialTab);
   const c = course.data;
 
   return (
@@ -84,36 +78,17 @@ export function FacultyWorkspacePage({ sectionId }: { sectionId?: string }) {
             <PageHeader
               kicker="Faculty workspace"
               title={courseHeading(c.courseCode, c.courseTitle)}
-              lede={`${c.batch} · Section ${c.section} · ${c.schedule.map((s) => `${s.day.slice(0, 3)} ${s.startTime}–${s.endTime} (${s.room})`).join(" · ") || "No schedule set"}`}
+              lede={`${c.batch} · Section ${c.section} · ${c.schedule.map((s) => `${s.day.slice(0, 3)} ${formatTimeRange12h(s.startTime, s.endTime)} (${s.room})`).join(" · ") || "No schedule set"}`}
             />
-            <div className="flex flex-wrap gap-2" role="tablist" aria-label="Section workspace">
-              {[
-                ["attendance", "Attendance"],
-                ["sheet", "Marks sheet"],
-              ].map(([key, label]) => (
-                <button
-                  key={key}
-                  role="tab"
-                  aria-selected={tab === key}
-                  className={tab === key ? BTN : BTN_GHOST}
-                  onClick={() => setTab(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            {tab === "attendance" ? (
-              <AttendanceTab
-                id={id}
-                initialDate={initialDate}
-                schedule={c.schedule}
-                courseCode={c.courseCode}
-                courseTitle={c.courseTitle}
-                batch={c.batch}
-                section={c.section}
-              />
-            ) : null}
-            {tab === "sheet" ? <SheetTab id={id} /> : null}
+            <AttendanceTab
+              id={id}
+              initialDate={initialDate}
+              schedule={c.schedule}
+              courseCode={c.courseCode}
+              courseTitle={c.courseTitle}
+              batch={c.batch}
+              section={c.section}
+            />
           </>
         )}
       </div>
@@ -248,7 +223,7 @@ function AttendanceTab({
           {showSheet ? (
             <span className="text-sm text-muted">
               {!d ? "" : !d.session ? "No attendance recorded" : cancelled ? "Class cancelled" : d.session.hasRecords ? "Attendance saved" : "Reopened — not recorded yet"}
-              {d?.locked ? " · Locked: sheet submitted" : ""}
+              {d?.locked ? " · Locked" : ""}
             </span>
           ) : null}
           <div className="flex gap-2">
@@ -285,8 +260,8 @@ function AttendanceTab({
             </p>
             {dayCheck.next ? (
               <p className="text-sm text-muted">
-                Next class: {formatDayDate(dayCheck.next.date)} · {dayCheck.next.slot.startTime}
-                {dayCheck.next.slot.endTime ? `–${dayCheck.next.slot.endTime}` : ""} ·{" "}
+                Next class: {formatDayDate(dayCheck.next.date)} ·{" "}
+                {formatTimeRange12h(dayCheck.next.slot.startTime, dayCheck.next.slot.endTime)} ·{" "}
                 {courseHeading(courseCode, courseTitle)} · {batch} · Section {section}
                 {dayCheck.next.slot.room ? ` · Room ${dayCheck.next.slot.room}` : ""}
               </p>
@@ -483,209 +458,6 @@ function AttendanceTab({
         </section>
       ) : null}
     </div>
-  );
-}
-
-/** Plain-language sheet status — internal codes never reach the page. */
-function sheetStatusLabel(status: string): string {
-  switch (status) {
-    case "SUBMITTED_TO_ADMIN":
-      return "Submitted to Admin";
-    case "RETURNED_FOR_CORRECTION":
-      return "Returned for correction";
-    case "APPROVED":
-      return "Approved";
-    default:
-      return "Draft";
-  }
-}
-
-function SheetTab({ id }: { id: string }) {
-  const s = useFacultyLoad(
-    () =>
-      facultyGet<{
-        course: { maximums: { assignment: string; project: string; others: string; attendance: string } };
-        sheet: { status: string; version: number; submittedAt: string | null };
-        editable: boolean;
-        entries: {
-          studentRef: string;
-          studentId: string;
-          studentName: string;
-          assignment: string | null;
-          project: string | null;
-          others: string | null;
-          assignmentSource: string;
-          projectSource: string;
-          othersSource: string;
-          attendance: string | null;
-          total: string;
-        }[];
-      }>(`/faculty/sections/${id}/marks-sheet`),
-    [id],
-  );
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState(false);
-  const d = s.data;
-  const keys = Object.keys(drafts);
-
-  async function act(fn: () => Promise<void>) {
-    setBusy(true);
-    try {
-      await fn();
-      await s.reload();
-    } catch (e) {
-      toast(errMsg(e));
-    } finally {
-      setBusy(false);
-      setConfirm(false);
-    }
-  }
-
-  if (s.loading && !d) return <EmptyState title="Loading marks sheet…" body="" />;
-  if (s.error || !d) return <p className="text-sm text-danger">{s.error ?? "Could not load the marks sheet."}</p>;
-
-  const cols: Array<["assignment" | "project" | "others", string]> = [
-    ["assignment", "Assignment"],
-    ["project", "Project"],
-    ["others", "Others"],
-  ];
-  return (
-    <section className={CARD}>
-      <div className="mb-3 flex flex-wrap items-center gap-3">
-        <h2 className={SECTION_TITLE}>Marks distribution</h2>
-        <span className="text-sm text-muted">{sheetStatusLabel(d.sheet.status)}</span>
-        {d.sheet.submittedAt ? <span className="text-sm text-muted">Submitted {fmtDate(d.sheet.submittedAt)}</span> : null}
-      </div>
-      {!d.editable ? (
-        <p className="mb-3 r-md border border-line bg-sunken px-3 py-2 text-sm">
-          This sheet was submitted to Admin and is locked. An administrator must return it for correction before you
-          can change anything.
-        </p>
-      ) : null}
-      {d.sheet.status === "RETURNED_FOR_CORRECTION" ? (
-        <p className="mb-3 r-md border border-line bg-sunken px-3 py-2 text-sm text-danger">
-          The administrator returned this sheet for correction. Make your changes and submit it again.
-        </p>
-      ) : null}
-      <p className="mb-3 text-sm text-muted">
-        Maximums — Assignment {d.course.maximums.assignment}, Project {d.course.maximums.project}, Others{" "}
-        {d.course.maximums.others}, Attendance {d.course.maximums.attendance}. Type each student’s
-        Assignment, Project and Others marks; Attendance and Total are calculated automatically.
-      </p>
-      <div className="mb-3 flex flex-wrap gap-2">
-        <button
-          className={BTN}
-          disabled={busy || keys.length === 0 || !d.editable}
-          onClick={() =>
-            act(async () => {
-              const by: Record<string, Record<string, unknown>> = {};
-              keys.forEach((k) => {
-                const [ref, col] = k.split("|");
-                (by[ref] ??= { studentRef: ref })[col] = drafts[k].trim() === "" ? null : drafts[k].trim();
-              });
-              await facultyPut(`/faculty/sections/${id}/marks-sheet`, {
-                entries: Object.values(by),
-                expectedVersion: d.sheet.version,
-              });
-              setDrafts({});
-              toast("Marks sheet saved");
-            })
-          }
-        >
-          Save changes{keys.length ? ` (${keys.length})` : ""}
-        </button>
-        <button
-          className={BTN_GHOST}
-          disabled={busy}
-          onClick={() => facultyDownload(`/faculty/sections/${id}/marks-sheet.csv`, "marks.csv").catch((e) => toast(errMsg(e)))}
-        >
-          Download CSV
-        </button>
-        <button
-          className={BTN_DANGER}
-          disabled={busy || !d.editable || keys.length > 0}
-          title={keys.length ? "Save your changes first" : undefined}
-          onClick={() => setConfirm(true)}
-        >
-          Submit sheet to Admin
-        </button>
-      </div>
-      {d.entries.length === 0 ? (
-        <EmptyState title="No students on this sheet" body="" />
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-muted">
-                <th className="py-2 pr-2">Student ID</th>
-                <th className="py-2 pr-2">Student Name</th>
-                {cols.map(([, l]) => (
-                  <th key={l} className="py-2 text-right">
-                    {l}
-                  </th>
-                ))}
-                <th className="py-2 text-right">Attendance (Auto)</th>
-                <th className="py-2 text-right">Total</th>
-              </tr>
-            </thead>
-            <tbody>
-              {dedupeStudentsByRef(d.entries).map((e) => (
-                <tr key={e.studentRef} className="border-t border-line">
-                  <td className="py-2 pr-2">{formatStudentId(e.studentId)}</td>
-                  <td className="py-2 pr-2">{e.studentName}</td>
-                  {cols.map(([c, l]) => {
-                    const k = `${e.studentRef}|${c}`;
-                    return (
-                      <td key={c} className="py-2 text-right">
-                        <input
-                          aria-label={`${l} marks for ${e.studentName}`}
-                          inputMode="decimal"
-                          disabled={!d.editable}
-                          value={drafts[k] ?? e[c] ?? ""}
-                          className={CELL_INPUT}
-                          onChange={(ev) => setDrafts((x) => ({ ...x, [k]: ev.target.value }))}
-                        />
-                      </td>
-                    );
-                  })}
-                  <td className="py-2 text-right">{e.attendance ?? "0.00"}</td>
-                  <td className="py-2 text-right">
-                    <strong>{e.total}</strong>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {confirm ? (
-        <section className="mt-4 r-md border border-line bg-sunken p-4" role="dialog" aria-label="Submit marks sheet">
-          <h3 className="mb-2 font-semibold">Submit marks sheet to Admin?</h3>
-          <p className="mb-3 text-sm text-muted">
-            After submission the sheet, attendance and marks are locked. Only an administrator can return it to you for
-            correction.
-          </p>
-          <div className="flex gap-2">
-            <button className={BTN_GHOST} onClick={() => setConfirm(false)}>
-              Not yet
-            </button>
-            <button
-              className={BTN_DANGER}
-              disabled={busy}
-              onClick={() =>
-                act(async () => {
-                  await facultyPost(`/faculty/sections/${id}/marks-sheet/submit`);
-                  toast("Marks sheet submitted to Admin");
-                })
-              }
-            >
-              Submit
-            </button>
-          </div>
-        </section>
-      ) : null}
-    </section>
   );
 }
 

@@ -31,6 +31,7 @@ import { errMsg, facultyDownload, facultyGet, useFacultyLoad } from "./faculty-a
 import { BTN, BTN_GHOST, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
 import { attendanceDayCheck, courseHeading, type WeeklyClassSlot } from "./faculty-format";
 import { formatDayDate, todayIso } from "@/lib/routine/day-nav";
+import { formatTimeRange12h } from "@/lib/time-format";
 
 
 interface AssignedCourse {
@@ -167,8 +168,8 @@ export function FacultyAttendancePage() {
               </p>
               {dayCheck.next ? (
                 <p className="text-sm text-muted">
-                  Next class: {formatDayDate(dayCheck.next.date)} · {dayCheck.next.slot.startTime}
-                  {dayCheck.next.slot.endTime ? `–${dayCheck.next.slot.endTime}` : ""} ·{" "}
+                  Next class: {formatDayDate(dayCheck.next.date)} ·{" "}
+                  {formatTimeRange12h(dayCheck.next.slot.startTime, dayCheck.next.slot.endTime)} ·{" "}
                   {courseHeading(dayCheck.next.slot.courseCode, dayCheck.next.slot.courseTitle)}
                   {dayCheck.next.slot.batch ? ` · ${dayCheck.next.slot.batch}` : ""}
                   {dayCheck.next.slot.section ? ` · Section ${dayCheck.next.slot.section}` : ""}

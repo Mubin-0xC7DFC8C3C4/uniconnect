@@ -12,6 +12,7 @@ import { fetchMyRoutine, type MyRoutine } from "@/lib/routine/routine-client";
 import { fetchMyProfile, type MyProfile } from "@/lib/student/client";
 import { AcademicCompletionPrompt } from "@/components/student/academic-completion-prompt";
 import { formatDateLabel } from "@/lib/format";
+import { formatTimeRange12h } from "@/lib/time-format";
 import { Button } from "@/components/ui/button";
 import { downloadMyRoutinePdf } from "@/lib/downloads/downloads-client";
 
@@ -145,7 +146,7 @@ export function RoutinePage() {
                 <tr className="border-b border-line text-xs font-semibold uppercase tracking-wider text-muted">
                   <th className="px-3 py-3">Day</th>
                   {slots.map((s) => (
-                    <th key={`${s.startTime}-${s.endTime}`} className="px-3 py-3">{s.startTime}–{s.endTime}</th>
+                    <th key={`${s.startTime}-${s.endTime}`} className="px-3 py-3">{formatTimeRange12h(s.startTime, s.endTime)}</th>
                   ))}
                 </tr>
               </thead>

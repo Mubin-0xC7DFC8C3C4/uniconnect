@@ -36,6 +36,7 @@ import {
   revokeIdentityReference,
 } from "@/lib/admin/identity-references.functions";
 import { grantSelfDeletionCycle } from "@/lib/registration/self-deletion-client";
+import { formatDateTime12h } from "@/lib/time-format";
 
 const BTN = "rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50";
 const BTN_GHOST = "rounded-md border border-line px-4 py-2 text-sm font-medium disabled:opacity-50";
@@ -48,7 +49,7 @@ const FILTERS: Filter[] = ["all", "pending", "approved", "rejected"];
 function fmtDate(value: string | null): string {
   if (!value) return "—";
   const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? value : d.toLocaleString();
+  return Number.isNaN(d.getTime()) ? value : formatDateTime12h(d);
 }
 
 function StatusBadge({ status }: { status: string }) {

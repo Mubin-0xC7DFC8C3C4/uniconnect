@@ -145,6 +145,38 @@ describe("public catalogue", () => {
     assert.equal(catalog.counts.courses, 2);
   });
 
+  it("resolves published-routine teacher initials through variant short-form matching", async () => {
+    await seedAcademic();
+    await t.pg.exec(`
+      insert into "user"(id, name, email, "emailVerified")
+        values ('fac-tj','Tajbin Jahan','tj@e2e-test.example', true);
+      insert into faculty_profiles(id, user_id, designation, department_id, short_form, approval_status)
+        values ('fp-tj','fac-tj','Lecturer','d1','TJ','APPROVED');
+      insert into courses(id, code, title, credit, type, department_id) values
+        ('c-variant','CSE 999','Variant Matching',3,'theory','d1'),
+        ('c-unknown','CSE 998','Unknown Teacher',3,'theory','d1');
+      insert into routine_uploads(id, uploaded_by, original_filename, storage_key, academic_session_id, status, published_at)
+        values ('ru-variant','fac-tj','routine.pdf','k-variant','sess-autumn','published', now());
+      insert into routine_versions(id, academic_session_id, routine_upload_id, version_no, published_by, is_current)
+        values ('rv-variant','sess-autumn','ru-variant',1,'fac-tj',true);
+      insert into routine_entries(
+        id, routine_upload_id, course_offering_id, day_of_week, start_time, end_time,
+        match_status, course_code_raw, faculty_short_form_raw
+      ) values
+        ('re-variant','ru-variant',null,0,'09:00','10:00','matched','CSE-999','TJN'),
+        ('re-unknown','ru-variant',null,1,'09:00','10:00','matched','CSE-998','ZZZ');
+    `);
+
+    const catalog = await getPublicCatalogImpl({ db });
+    const variant = catalog.courses.find((c) => c.code === "CSE 999");
+    assert.equal(variant?.facultyName, "Tajbin Jahan");
+    assert.equal(variant?.facultyDesignation, "Lecturer");
+    // No approved holder for ZZZ: no invented/pending faculty name.
+    const unknown = catalog.courses.find((c) => c.code === "CSE 998");
+    assert.equal(unknown?.facultyName, null);
+    assert.equal(unknown?.facultyDesignation, null);
+  });
+
   it("faculty directory lists APPROVED profiles only, with courses taught", async () => {
     await seedAcademic();
     const catalog = await getPublicCatalogImpl({ db });

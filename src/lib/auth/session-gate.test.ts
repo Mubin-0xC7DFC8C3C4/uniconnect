@@ -47,7 +47,7 @@ describe("classifyGate", () => {
     assert.equal(classifyGate(gate({}), "admin"), "login");
   });
 
-  it("student routes: active -> allow; admin -> /admin; no profile -> /register", () => {
+  it("student routes: active -> allow; admin -> /admin; no profile -> wrong-role (landing page, never sign-up)", () => {
     assert.equal(
       classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: "active" }), "student"),
       "allow",
@@ -65,7 +65,7 @@ describe("classifyGate", () => {
     );
     assert.equal(
       classifyGate(gate({ signedIn: true, userId: "u1", studentStatus: null }), "student"),
-      "register",
+      "wrong-role",
     );
   });
 

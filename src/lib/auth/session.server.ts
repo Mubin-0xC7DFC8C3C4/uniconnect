@@ -19,8 +19,9 @@
  *   route ever shares one dev user on a real database (mirrors
  *   `verify.server.ts`).
  * - Auth on: the real session. A signed-in user with no student profile
- *   gets `studentStatus: null` (the gate sends them to `/register` on
- *   student routes); an admin without a student profile is still an admin
+ *   gets `studentStatus: null` (the student-route gate treats that as
+ *   wrong-role and sends them to the plain landing page, never
+ *   sign-up); an admin without a student profile is still an admin
  *   on `/admin` and may look around `/_app` (admins are not students).
  */
 import { getSql } from "../db";

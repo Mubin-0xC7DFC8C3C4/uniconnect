@@ -8,8 +8,8 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
  * Route-level faculty guard (server-side, not component-only):
  * `/faculty/dashboard` requires a signed-in faculty user. Signed-out
  * visitors go to `/login`; signed-in admins with no faculty profile go
- * to the landing page `/`; signed-in users with no faculty profile go to
- * `/faculty/register` (where they apply). A faculty profile in any
+ * to the landing page `/`; signed-in wrong-role users with no faculty
+ * profile also go to `/`, never sign-up. A faculty profile in any
  * state is admitted — `FacultyGate` inside the page shows the exact
  * state ("Awaiting approval", "Account suspended") instead of a
  * redirect loop.

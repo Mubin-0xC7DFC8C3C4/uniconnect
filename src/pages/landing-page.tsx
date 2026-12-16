@@ -15,6 +15,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { EmptyState } from "@/components/empty-state";
 import { fetchPublicCatalog, type PublicCatalog } from "@/lib/catalog/client";
+import { sessionLabel } from "@/lib/catalog/session-label";
 import { useAppStore } from "@/lib/store";
 import { resolvedTheme, type ThemeChoice } from "@/lib/theme";
 
@@ -221,7 +222,7 @@ export function LandingPage() {
             </p>
             {catalog?.session ? (
               <p className="mt-4 type-sm text-muted">
-                Current session: {catalog.session.name} · {catalog.session.term} {catalog.session.year}
+                Current session: {sessionLabel(catalog.session)}
               </p>
             ) : null}
 
@@ -331,7 +332,7 @@ export function LandingPage() {
               <h2 className="mt-1 type-2xl text-fg">Courses</h2>
               {catalog?.session ? (
                 <p className="mt-1 type-sm text-muted">
-                  {catalog.session.name} · {catalog.session.term} {catalog.session.year}
+                  {sessionLabel(catalog.session)}
                 </p>
               ) : null}
             </div>
@@ -418,15 +419,15 @@ export function LandingPage() {
                       ) : null}
                     </div>
 
-                    <div className="mt-5 border-t border-line pt-3">
-                      <p className="type-xs text-faint">Faculty</p>
-                      <p className="mt-0.5 type-sm text-fg">
-                        {course.facultyName ?? "Faculty assignment pending"}
-                      </p>
-                      {course.facultyDesignation ? (
-                        <p className="mt-0.5 type-xs text-muted">{course.facultyDesignation}</p>
-                      ) : null}
-                    </div>
+                    {course.facultyName ? (
+                      <div className="mt-5 border-t border-line pt-3">
+                        <p className="type-xs text-faint">Faculty</p>
+                        <p className="mt-0.5 type-sm text-fg">{course.facultyName}</p>
+                        {course.facultyDesignation ? (
+                          <p className="mt-0.5 type-xs text-muted">{course.facultyDesignation}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </article>
                 );
               })}

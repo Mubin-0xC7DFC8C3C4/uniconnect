@@ -22,6 +22,7 @@ import type { DeletionRequestView } from "@/lib/faculty/deletion-constants";
 import { errMsg, facultyGet, facultyPost, useFacultyLoad } from "./faculty-api";
 import { ApprovalState } from "./faculty-register-page";
 import { BTN, BTN_DANGER, CARD, INPUT, SECTION_TITLE } from "./faculty-ui";
+import { formatDateTime12h } from "@/lib/time-format";
 
 
 const THEME_OPTIONS = [
@@ -77,7 +78,7 @@ function DeletionStatusCard({ request }: { request: DeletionRequestView }) {
       <div className="r-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
         <p className="font-medium">Deletion request pending review</p>
         <p className="mt-1 text-muted">
-          Requested {new Date(request.requestedAt).toLocaleString()}. An administrator will review it. Your
+          Requested {formatDateTime12h(request.requestedAt)}. An administrator will review it. Your
           account is suspended while the request is pending: your classes, attendance and marks are preserved,
           but you cannot use faculty tools and you cannot sign in again until the review is decided.
         </p>
@@ -98,7 +99,7 @@ function DeletionStatusCard({ request }: { request: DeletionRequestView }) {
       <div className="r-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
         <p className="font-medium">Deletion request rejected — your account is active again</p>
         <p className="mt-1 text-muted">
-          Reviewed {request.reviewedAt ? new Date(request.reviewedAt).toLocaleString() : "recently"}. You can
+          Reviewed {request.reviewedAt ? formatDateTime12h(request.reviewedAt) : "recently"}. You can
           sign in and use faculty tools as before.
         </p>
         {request.reviewReason ? (
@@ -113,7 +114,7 @@ function DeletionStatusCard({ request }: { request: DeletionRequestView }) {
     <div className="r-md border border-line bg-sunken px-4 py-3 text-sm" role="status">
       <p className="font-medium">Deletion request approved — your account has been anonymized</p>
       <p className="mt-1 text-muted">
-        Reviewed {request.reviewedAt ? new Date(request.reviewedAt).toLocaleString() : "recently"}. Your
+        Reviewed {request.reviewedAt ? formatDateTime12h(request.reviewedAt) : "recently"}. Your
         personal details were removed; your teaching history (attendance, marks, routines) is preserved under
         an anonymized account.
       </p>
@@ -194,7 +195,7 @@ function DeletionSection({
                     Your name, email address, phone number and ID images are removed.
                   </li>
                   <li>
-                    Your teaching history is preserved exactly as it is: attendance records, marks sheets,
+                    Your teaching history is preserved exactly as it is: attendance records,
                     assigned courses, routines and the audit trail.
                   </li>
                   <li>

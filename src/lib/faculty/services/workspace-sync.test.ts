@@ -17,7 +17,8 @@
  * - a workspace transfers to the routine's teacher only with no
  *   academic history; with attendance recorded it is never stolen;
  * - attendance accepts Present/Late/Absent, Late counts as
- *   attended in history.
+ *   attended in history, and saving attendance never touches
+ *   Better Auth session rows (owner report 2026-12-16).
  *
  * All data is synthetic (*.e2e-test.example). No production data.
  */
@@ -335,6 +336,21 @@ describe("course-workspace auto-provisioning", () => {
     const workspaceId = (courses.json as { id: string }[])[0].id;
     assert.ok(workspaceId);
 
+    // Auth sessions for the faculty member and a student must be
+    // byte-for-byte untouched by an attendance save: the save writes
+    // attendance rows only, never session/cookie/auth state.
+    await h.pg.query(
+      `insert into "session"(id,"expiresAt",token,"createdAt","updatedAt","userId")
+       values('auth-session-faculty',now() + interval '7 days','faculty-token',now(),now(),$1),
+              ('auth-session-student',now() + interval '7 days','student-token',now(),now(),'stu1')`,
+      [golam.userId],
+    );
+    const authSessionsBefore = (
+      await h.pg.query(
+        `select id, token, "userId", "expiresAt", "updatedAt" from "session" order by id`,
+      )
+    ).rows;
+
     const save = await h.call(
       "PUT",
       `/faculty/sections/${workspaceId}/attendance`,
@@ -356,6 +372,13 @@ describe("course-workspace auto-provisioning", () => {
       },
       { present: 0, late: 1, absent: 1 },
     );
+
+    const authSessionsAfter = (
+      await h.pg.query(
+        `select id, token, "userId", "expiresAt", "updatedAt" from "session" order by id`,
+      )
+    ).rows;
+    assert.deepEqual(authSessionsAfter, authSessionsBefore);
 
     const history = await h.call(
       "GET",

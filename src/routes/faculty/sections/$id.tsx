@@ -9,7 +9,7 @@ import { facultyAreaRedirect } from "@/lib/auth/gate-redirects";
  * rule as `/faculty/dashboard`: a signed-in faculty user (any approval
  * state; `FacultyGate` shows the state). Signed-out visitors go to
  * `/login`; signed-in admins with no faculty profile go to the landing page `/`;
- * signed-in users with no faculty profile go to `/faculty/register`.
+ * signed-in wrong-role users with no faculty profile go to the plain landing page `/`, never sign-up.
  * Section ownership itself is enforced by the API (`/api/faculty`
  * returns 403/404 for another faculty member's section).
  */

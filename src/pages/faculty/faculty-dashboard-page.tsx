@@ -16,6 +16,7 @@ import { Badge, BTN_GHOST, CARD, SECTION_TITLE } from "./faculty-ui";
 import { facultyGet, useFacultyLoad } from "./faculty-api";
 import { formatShortDate } from "@/lib/routine/day-nav";
 import { courseCardLines, courseHeading } from "./faculty-format";
+import { formatTimeRange12h } from "@/lib/time-format";
 
 interface DashboardClass {
   /** Null for routine-derived classes (teacher-initial match, no course workspace). */
@@ -135,7 +136,7 @@ export function FacultyDashboardPage() {
                 <li key={(c.sectionCourseId ?? c.courseCode) + c.courseCode + c.startTime + c.endTime + c.batch + c.section}>
                   <ClassCard c={c}>
                     <strong>
-                      {c.startTime}–{c.endTime}
+                      {formatTimeRange12h(c.startTime, c.endTime)}
                     </strong>{" "}
                     {courseHeading(c.courseCode, c.courseTitle)} · {c.batch} / {c.section}{" "}
                     {c.room ? <span className="text-muted">Room {c.room}</span> : null}{" "}
@@ -176,7 +177,7 @@ export function FacultyDashboardPage() {
                           {c.batch} · Sec {c.section}
                         </span>
                         <span className="block">
-                          {c.startTime}–{c.endTime}
+                          {formatTimeRange12h(c.startTime, c.endTime)}
                           {c.room ? ` · ${c.room}` : ""}
                         </span>
                         {c.sessionStatus === "CANCELLED" ? <em className="text-danger">Cancelled</em> : null}

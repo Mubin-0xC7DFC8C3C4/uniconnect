@@ -15,7 +15,7 @@ import { useAppStore } from "@/lib/store";
  * fresh sign-in is denied for unverified users) is redirected to
  * `/login`, where the login page signs the stale session out and shows
  * the specific denial; signed-out visitors to `/login`, and a signed-in
- * user with no student profile to `/register`.
+ * wrong-role user with no student profile to the plain landing page `/`, never sign-up.
  * An admin is NOT admitted to the student area at all — admins must not
  * open or navigate to any student's personal portal/dashboard, and must
  * not impersonate students — so an admin is sent to the landing page `/`.
